@@ -23,8 +23,9 @@ const LINE_HEIGHT_DELTA_KEY = 'rex_board_line_height_delta';
 const LINE_HEIGHT_STEP = 0.1;
 const MIN_LINE_HEIGHT = 0.8;
 const MAX_LINE_HEIGHT = 3.0;
-const FONT_SIZE_TOKENS = ['--terminal-font-size', '--editor-font-size', '--vscode-terminal-font-size', '--vscode-editor-font-size', '--font-size'];
-const LINE_HEIGHT_TOKENS = ['--terminal-line-height', '--editor-line-height', '--vscode-terminal-line-height', '--vscode-editor-line-height', '--line-height'];
+const ANTIGRAVITY_TERMINAL_FONT_SIZE = 13;
+const FONT_SIZE_TOKENS = ['--terminal-font-size', '--vscode-terminal-font-size', '--editor-font-size', '--vscode-editor-font-size', '--font-size'];
+const LINE_HEIGHT_TOKENS = ['--terminal-line-height', '--vscode-terminal-line-height', '--editor-line-height', '--vscode-editor-line-height', '--line-height'];
 let ghostty = null;
 let ghosttyPromise = null;
 
@@ -130,6 +131,10 @@ const state = {
   lastOwner: '',
   lastResizeKey: '',
   resizeTimer: 0,
+  resizeGen: 0,
+  reenterAt: 0,
+  reenterPromise: null,
+  hostCollapsed: false,
   lastCapture: null,
   captureLineCount: 0,
   captureTruncated: false,
@@ -372,7 +377,6 @@ function measureNativeFont(fontSize, fontFamily) {
 }
 
 function readHostFontSize(rootStyle, host) {
-  let baseSize = parseFloat(rootStyle.fontSize) || parseFloat(getComputedStyle(host).fontSize) || 16;
   for (const token of FONT_SIZE_TOKENS) {
     const raw = rootStyle.getPropertyValue(token).trim();
     if (!raw) continue;
@@ -385,12 +389,14 @@ function readHostFontSize(rootStyle, host) {
     document.documentElement.appendChild(probe);
     const size = parseFloat(getComputedStyle(probe).fontSize);
     probe.remove();
-    if (Number.isFinite(size) && size > 0) {
-      baseSize = size;
-      break;
-    }
+    if (Number.isFinite(size) && size > 0) return size;
   }
-  return baseSize;
+  const explicitInlineSize = host?.style?.fontSize || document.body?.style?.fontSize || document.documentElement?.style?.fontSize;
+  if (explicitInlineSize) {
+    const explicitPx = parseFloat(getComputedStyle(host).fontSize);
+    if (Number.isFinite(explicitPx) && explicitPx > 0) return explicitPx;
+  }
+  return ANTIGRAVITY_TERMINAL_FONT_SIZE;
 }
 
 function readHostLineHeight(rootStyle, baseFontSize) {
@@ -486,7 +492,7 @@ function applyTerminalTheme() {
   if (!term) return;
   const { theme } = buildTerminalTheme();
   const themeSig = JSON.stringify(theme);
-  const metricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellHeight}|${typo.baseline}`;
+  const metricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellWidth}|${typo.cellHeight}|${typo.baseline}`;
   if (themeSig !== state.termThemeSig) {
     const previousFocus = document.activeElement;
     const terminalFocused = term.element.contains(previousFocus);
@@ -533,6 +539,8 @@ new MutationObserver(() => syncScheme()).observe(document.documentElement, {
   attributeFilter: ['style'],
 });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => syncScheme());
+document.fonts?.addEventListener?.('loadingdone', () => applyTerminalTheme());
+document.fonts?.ready?.then(() => applyTerminalTheme()).catch(() => {});
 window.addEventListener('message', (event) => {
   if (event.data?.type === 'theme-change') {
     if (!window.sidecar && (event.source === window || event.source === window.parent)) {
@@ -556,7 +564,7 @@ function ensureTerminal() {
   const { theme } = buildTerminalTheme();
   const typo = readTerminalTypography();
   state.termThemeSig = JSON.stringify(theme);
-  state.termMetricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellHeight}|${typo.baseline}`;
+  state.termMetricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellWidth}|${typo.cellHeight}|${typo.baseline}`;
   const term = new Terminal({
     ghostty,
     scrollback: 5000,
@@ -707,8 +715,16 @@ function attachTerminalMouse(term) {
 }
 
 function handleTerminalResize() {
+  const host = $('terminal-host');
+  const visible = !!(host && host.clientWidth > 0 && host.clientHeight > 0);
+  const wasCollapsed = state.hostCollapsed;
+  state.hostCollapsed = !visible;
   const resized = fitTerminal();
   refreshCaptureStatus();
+  if (wasCollapsed && visible && state.selected) {
+    void reenterTerminalView({ force: true, restartStream: false });
+    return;
+  }
   scheduleSyncTerminalSize();
   if (resized && !state.streamMode && state.lastCapture && !state.term.hasSelection()) {
     paintVt(state.lastCapture, true);
@@ -722,24 +738,26 @@ function scheduleSyncTerminalSize(delayMs = 120) {
   }, Math.max(0, delayMs));
 }
 
-async function syncTerminalSize() {
+async function syncTerminalSize({ force = false, claim = true, rehydrateOnChange = true } = {}) {
   const agent = state.selected;
   const term = state.term;
   const host = $('terminal-host');
-  if (!agent || !term || !agent.alive || agent.status === 'exited') return;
-  if (document.hidden || !host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+  if (!agent || !term || !agent.alive || agent.status === 'exited') return { skipped: true };
+  if (document.hidden || !host || host.clientWidth <= 0 || host.clientHeight <= 0) return { skipped: true };
   const columns = term.cols;
   const rows = term.rows;
-  if (!columns || !rows) return;
+  if (!columns || !rows) return { skipped: true };
   const cell = term.renderer.getMetrics();
   const cellWidthPx = cell.width;
   const cellHeightPx = cell.height;
   const { theme, scheme } = buildTerminalTheme();
   const key = `${agent.blockId}:${columns}x${rows}:${cellWidthPx}x${cellHeightPx}:${scheme}:${theme.background}:${theme.foreground}:${theme.cursor}`;
-  if (key === state.lastResizeKey) return;
+  const sizeMismatch = !!(state.lastSourceCols && state.lastSourceCols !== columns);
+  if (!force && !sizeMismatch && key === state.lastResizeKey) return { skipped: true };
   state.lastResizeKey = key;
 
   const targetBlockId = agent.blockId;
+  const resizeGen = ++state.resizeGen;
   try {
     const res = await postJson(API.resize, {
       blockId: targetBlockId,
@@ -748,6 +766,7 @@ async function syncTerminalSize() {
       rows,
       cellWidthPx,
       cellHeightPx,
+      claim,
       theme: {
         scheme,
         foreground: theme.foreground,
@@ -755,14 +774,75 @@ async function syncTerminalSize() {
         cursor: theme.cursor,
       },
     });
-    if (res?.applied && state.selectedId === targetBlockId && !state.streamMode) {
-      setTimeout(() => {
-        if (state.selectedId === targetBlockId && !state.streamMode) void pollCapture();
-      }, 180);
+    if (state.selectedId !== targetBlockId || resizeGen !== state.resizeGen) return res;
+    if (!res?.applied) {
+      if (state.lastResizeKey === key) state.lastResizeKey = '';
+      return res;
     }
+    state.lastOwner = res.owner || '';
+    state.lastSourceCols = columns;
+    refreshCaptureStatus();
+
+    const changed = !!(res.claimed || res.sizeChanged || sizeMismatch);
+    if (rehydrateOnChange && changed) {
+      if (state.streamMode) {
+        setTimeout(() => {
+          if (state.selectedId === targetBlockId && resizeGen === state.resizeGen && !document.hidden) {
+            void startStreamLoop();
+          }
+        }, 140);
+      } else {
+        setTimeout(() => {
+          if (state.selectedId === targetBlockId && resizeGen === state.resizeGen && !document.hidden) {
+            void pollCapture();
+          }
+        }, 160);
+      }
+    }
+    return res;
   } catch {
     if (state.lastResizeKey === key) state.lastResizeKey = '';
+    return null;
   }
+}
+
+async function reenterTerminalView({ force = true, restartStream = false } = {}) {
+  const agent = state.selected;
+  const host = $('terminal-host');
+  if (!agent || !state.term || document.hidden || !host || host.clientWidth <= 0 || host.clientHeight <= 0) {
+    return;
+  }
+  const now = Date.now();
+  if (state.reenterPromise && now - state.reenterAt < 250) {
+    return state.reenterPromise;
+  }
+  state.reenterAt = now;
+  const targetBlockId = agent.blockId;
+  const run = (async () => {
+    if (fitTerminal()) refreshCaptureStatus();
+    if (!agent.alive || agent.status === 'exited') return;
+    const prevSourceCols = state.lastSourceCols;
+    const res = await syncTerminalSize({ force, claim: true, rehydrateOnChange: false });
+    if (state.selectedId !== targetBlockId || document.hidden) return;
+    const changed = !!(res?.applied && (res.claimed || res.sizeChanged || (prevSourceCols && prevSourceCols !== state.term?.cols)));
+    if (changed) {
+      await new Promise((r) => setTimeout(r, 140));
+      if (state.selectedId !== targetBlockId || document.hidden) return;
+      if (state.streamMode || restartStream) {
+        void startStreamLoop();
+      } else {
+        void pollCapture();
+      }
+      return;
+    }
+    if (restartStream) {
+      void startStreamLoop();
+    }
+  })().finally(() => {
+    if (state.reenterPromise === run) state.reenterPromise = null;
+  });
+  state.reenterPromise = run;
+  return run;
 }
 
 function setSettingsOpen(open) {
@@ -1313,11 +1393,14 @@ function stopStreamLoop() {
 async function selectAgent(blockId) {
   if (state.selectedId === blockId) {
     state.term?.focus();
+    void reenterTerminalView({ force: true, restartStream: false });
     return;
   }
   stopStreamLoop();
   clearBurstTimers();
   clearTimeout(state.resizeTimer);
+  state.resizeGen += 1;
+  state.reenterPromise = null;
   state.selectedId = blockId;
   state.selected = findAgent(blockId);
   state.selectedStale = false;
@@ -1363,7 +1446,12 @@ async function selectAgent(blockId) {
   fitTerminal();
   refreshCaptureStatus();
   term.focus();
-  scheduleSyncTerminalSize(0);
+  const resizeRes = await syncTerminalSize({ force: true, claim: true, rehydrateOnChange: false });
+  if (state.selectedId !== blockId) return;
+  if (resizeRes?.applied && (resizeRes.claimed || resizeRes.sizeChanged)) {
+    await new Promise((r) => setTimeout(r, 140));
+    if (state.selectedId !== blockId) return;
+  }
   void startStreamLoop();
 }
 
@@ -1669,6 +1757,24 @@ function bind() {
     if (state.term) handleTerminalResize();
   }).observe($('terminal-host'));
 
+  $('terminal-host').addEventListener('pointerdown', () => {
+    if (state.selected && state.term && state.lastSourceCols && state.lastSourceCols !== state.term.cols) {
+      void reenterTerminalView({ force: true, restartStream: false });
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (state.selected && !document.hidden) {
+      void reenterTerminalView({ force: true, restartStream: false });
+    }
+  });
+
+  window.addEventListener('pageshow', () => {
+    if (state.selected && !document.hidden) {
+      void reenterTerminalView({ force: true, restartStream: true });
+    }
+  });
+
   document.addEventListener('visibilitychange', () => {
     renderLive();
     if (document.hidden) {
@@ -1676,9 +1782,7 @@ function bind() {
     } else {
       void pollBoard();
       if (state.selected) {
-        if (fitTerminal()) refreshCaptureStatus();
-        scheduleSyncTerminalSize(40);
-        void startStreamLoop();
+        void reenterTerminalView({ force: true, restartStream: true });
       }
     }
   });

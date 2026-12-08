@@ -203,6 +203,7 @@ function makeRpcError(errorObj) {
 export function createRexRpc({ socketPath }) {
   let ctrl = null;
   let connecting = null;
+  let clientId = '';
   let nextReqId = 1;
   const pending = new Map();
   const attached = new Map();
@@ -230,6 +231,7 @@ export function createRexRpc({ socketPath }) {
         try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
         if (!welcomed && msg.type === 'welcome') {
           welcomed = true;
+          clientId = msg.client?.id || '';
           welcomeResolve(msg);
           return;
         }
@@ -244,7 +246,10 @@ export function createRexRpc({ socketPath }) {
       });
 
       ws.onClose(() => {
-        if (ctrl === ws) ctrl = null;
+        if (ctrl === ws) {
+          ctrl = null;
+          clientId = '';
+        }
         attached.clear();
         for (const [id, entry] of pending) {
           clearTimeout(entry.timer);
@@ -646,12 +651,31 @@ export function createRexRpc({ socketPath }) {
     };
   }
 
+  function invalidateStream(sessionId, blockId) {
+    const sid = ensurePrefix(sessionId, 'session');
+    const bid = ensurePrefix(blockId, 'block');
+    if (!sid || !bid) return;
+    const st = streams.get(`${sid}/${bid}`);
+    if (st) {
+      st.initialVt = null;
+    }
+  }
+
   function close() {
     disposed = true;
+    clientId = '';
     for (const key of [...streams.keys()]) cleanupStream(key);
     try { ctrl?.close(1000); } catch {}
     ctrl = null;
   }
 
-  return { call, blockCall, formatVt, pollStream, close };
+  return {
+    getClientId() { return clientId; },
+    call,
+    blockCall,
+    formatVt,
+    pollStream,
+    invalidateStream,
+    close,
+  };
 }

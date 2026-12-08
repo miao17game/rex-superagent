@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createRexRpc, resolveRexSocketPath } from './rex_rpc.mjs';
+import { createRexRpc, ensurePrefix, resolveRexSocketPath } from './rex_rpc.mjs';
 
 const executeFile = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -567,14 +567,54 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const sizeInfo = rpc && sessionId
       ? await rpc.blockCall(sessionId, blockId, 'size').catch(() => null)
       : await rexJson(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
-    if (rpc && sessionId) {
-      await rpc.blockCall(sessionId, blockId, 'resize', resizeArgs);
-    } else {
-      await command(binary, ['block', 'call', ...scope, '-b', blockId, 'resize', JSON.stringify(resizeArgs)], sessionId);
+    const myClientId = rpc?.getClientId?.() || '';
+    const previousOwner = sizeInfo?.owner || null;
+    let effectiveOwner = previousOwner;
+    let claimed = false;
+    let ownSucceeded = false;
+
+    if (rpc && sessionId && data.claim !== false && typeof rpc.call === 'function') {
+      const needOwn = !previousOwner || (myClientId ? previousOwner !== myClientId : true);
+      if (needOwn) {
+        const sid = ensurePrefix(sessionId, 'session');
+        const bid = ensurePrefix(blockId, 'block');
+        const ownRes = await rpc.call('session.own_block', {
+          session_id: sid,
+          block_ids: [bid],
+          mode: 'take',
+        }, sid).catch(() => null);
+        const ownedEntry = ownRes?.blocks?.find(b => b.block_id === bid) || ownRes?.blocks?.[0];
+        if (ownedEntry?.owner) {
+          ownSucceeded = true;
+          effectiveOwner = ownedEntry.owner;
+          claimed = previousOwner !== effectiveOwner;
+        }
+      }
     }
 
-    const hasOwner = !!(sizeInfo && sizeInfo.owner);
-    if (!hasOwner && data.theme && typeof data.theme === 'object' && !Array.isArray(data.theme)) {
+    const blockedByOther = !!(
+      effectiveOwner
+      && !ownSucceeded
+      && (!rpc || !myClientId || effectiveOwner !== myClientId)
+    );
+    const sizeChanged = !sizeInfo
+      || sizeInfo.columns !== columns
+      || sizeInfo.rows !== rows
+      || (Number.isInteger(cellWidthPx) && cellWidthPx >= 2 && sizeInfo.cell_width_px !== cellWidthPx)
+      || (Number.isInteger(cellHeightPx) && cellHeightPx >= 4 && sizeInfo.cell_height_px !== cellHeightPx);
+
+    if (sizeChanged || claimed || !rpc || !sessionId) {
+      if (rpc && sessionId) {
+        await rpc.blockCall(sessionId, blockId, 'resize', resizeArgs);
+      } else {
+        await command(binary, ['block', 'call', ...scope, '-b', blockId, 'resize', JSON.stringify(resizeArgs)], sessionId);
+      }
+      if (rpc && sessionId && typeof rpc.invalidateStream === 'function') {
+        rpc.invalidateStream(sessionId, blockId);
+      }
+    }
+
+    if (!blockedByOther && data.theme && typeof data.theme === 'object' && !Array.isArray(data.theme)) {
       const hexRe = /^#[0-9a-f]{6}$/i;
       const themePayload = {};
       if (data.theme.scheme === 'light' || data.theme.scheme === 'dark') themePayload.scheme = data.theme.scheme;
@@ -591,7 +631,18 @@ export async function createBackend({ conversationId, getConversationId = () => 
         }
       }
     }
-    return { ok: true, blockId, sessionId, columns, rows, owner: sizeInfo?.owner || null, applied: !hasOwner };
+    return {
+      ok: true,
+      blockId,
+      sessionId,
+      columns,
+      rows,
+      owner: effectiveOwner,
+      previousOwner,
+      claimed,
+      sizeChanged: !!sizeChanged,
+      applied: !blockedByOther,
+    };
   }
 
   async function input(data) {

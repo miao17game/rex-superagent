@@ -27,7 +27,7 @@ rex-superagent/
     └── rex-superagent-ui-antigravity/     # @bigmogician/rex-superagent-ui-antigravity（Antigravity 专用）
         ├── plugin.json                    # Antigravity 插件清单（name: rex-superagent-ui）
         ├── assets/logo.svg                # 插件图标
-        ├── rules/AGENTS.md                # 对话提示胶囊引导规则
+        ├── rules/AGENTS.md                # 默认后台启动与胶囊引导规则
         ├── scripts/sync-vendor.mjs        # 同步 ghostty-web 产物到 web/vendor/
         ├── sidecars/rex_board/            # Node.js 后端 + Web 前端 + Rex Unix Socket RPC
         ├── tests/                         # 服务端单测（10 组测试）与 Ghostty 浏览器 E2E

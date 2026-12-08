@@ -490,6 +490,40 @@ async function runTests() {
     const rpcResize = JSON.parse((await rpcBackend.handle('POST', '/api/resize', { blockId: BID, sessionId: SID, columns: 108, rows: 28, cellWidthPx: 8, cellHeightPx: 20 })).body);
     assert.equal(rpcResize.applied, true);
     assert.ok(fakeRpcCalls.some(c => c.method === 'resize' && c.args.columns === 108 && c.args.rows === 28 && c.args.cell_width_px === 8 && c.args.cell_height_px === 20));
+    const ownedRpcCalls = [];
+    let currentOwner = 'client:desktop';
+    let invalidated = 0;
+    const ownedRpcBackend = await createBackend({
+      rexBin: '/mock/rex',
+      execute: mock.execute,
+      rpc: {
+        getClientId() { return 'client:board'; },
+        async call(method, payload) {
+          ownedRpcCalls.push({ method, payload });
+          if (method === 'session.own_block') {
+            currentOwner = 'client:board';
+            return { blocks: [{ block_id: payload.block_ids[0], owner: currentOwner }] };
+          }
+          return {};
+        },
+        async blockCall(sid, bid, method, args) {
+          ownedRpcCalls.push({ sid, bid, method, args });
+          if (method === 'size') return { columns: 194, rows: 47, cell_width_px: 14, cell_height_px: 37, owner: currentOwner };
+          return {};
+        },
+        invalidateStream() { invalidated += 1; },
+        close() {},
+      },
+    });
+    const reclaimed = JSON.parse((await ownedRpcBackend.handle('POST', '/api/resize', { blockId: BID, sessionId: SID, columns: 122, rows: 45, cellWidthPx: 8, cellHeightPx: 18 })).body);
+    assert.equal(reclaimed.applied, true);
+    assert.equal(reclaimed.claimed, true);
+    assert.equal(reclaimed.sizeChanged, true);
+    assert.equal(reclaimed.previousOwner, 'client:desktop');
+    assert.equal(reclaimed.owner, 'client:board');
+    assert.equal(invalidated, 1);
+    assert.ok(ownedRpcCalls.some(c => c.method === 'session.own_block' && c.payload.mode === 'take' && c.payload.block_ids[0] === BID));
+    assert.ok(ownedRpcCalls.some(c => c.method === 'resize' && c.args.columns === 122 && c.args.rows === 45));
     const failing = await createBackend({ rexBin: '/mock/rex', execute: async () => { throw new Error('upstream failed'); } });
     const failure = await failing.handle('POST', '/api/action', { action: 'approve', blockId: BID });
     assert.equal(failure.status, 502);

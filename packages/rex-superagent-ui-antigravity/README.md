@@ -11,7 +11,7 @@ packages/rex-superagent-ui-antigravity/
 ├── package.json                    # 依赖 ghostty-web ^0.4.0 及 build / dev / test 脚本
 ├── plugin.json                     # Antigravity 插件元信息（name: rex-superagent-ui）与推荐提示词
 ├── assets/logo.svg                 # 插件图标
-├── rules/AGENTS.md                 # 主代理输出直达胶囊的引导规则
+├── rules/AGENTS.md                 # 默认后台启动与直达胶囊引导规则
 ├── scripts/
 │   └── sync-vendor.mjs             # 同步 ghostty-web 产物到 web/vendor/
 ├── sidecars/rex_board/
@@ -31,7 +31,7 @@ packages/rex-superagent-ui-antigravity/
 ```
 
 - `plugin.json` 注册了插件名 `rex-superagent-ui`、显示名 `Rex Subagents`、图标 `assets/logo.svg` 以及 3 条快捷提示词（`suggestedPrompts`）。
-- `rules/AGENTS.md` 约定：主代理通过 `rex-superagent` 启动或恢复受管子代理后，可在当前对话中输出一次直达链接 `[Rex Subagents](sidecar://rex-superagent-ui/rex_board/)`，同时保持以 `subagent_ctl.py`（`--auto-done` + 后台 `watch`）作为完成判定依据。
+- `rules/AGENTS.md` 约定：启用本插件时，主代理调用 `subagent_ctl.py spawn` 默认传 `--detached` 作为后台块运行（不在 Rex 桌面窗口开 Tab/分屏，除非用户明确要求），启动或恢复受管子代理后在当前对话中输出一次直达链接 `[Rex Subagents](sidecar://rex-superagent-ui/rex_board/)`，同时保持以 `subagent_ctl.py`（`--auto-done` + 后台 `watch`）作为完成判定依据。
 
 ## Sidecar 双视图与双运行模式
 
