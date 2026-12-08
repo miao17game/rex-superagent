@@ -1,0 +1,11 @@
+node_modules/
+.pnpm-store/
+dist/
+.tmp/
+.temp/
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+packages/rex-superagent-ui/sidecars/rex_board/web/vendor/
+packages/rex-superagent-ui/sidecars/rex_board/node_modules/

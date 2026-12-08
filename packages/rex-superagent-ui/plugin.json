@@ -1,0 +1,12 @@
+{
+  "name": "rex-superagent-ui",
+  "displayName": "Rex Subagents",
+  "version": "0.1.0",
+  "description": "Live sidebar and auxiliary pane monitor for rex-superagent CLI subagents with real-time Rex terminal output and interactive controls.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Rex Subagents panel and check running CLI subagents",
+    "Inspect the live Rex terminal output for my active subagents",
+    "Approve or send a follow-up instruction to a waiting Rex subagent"
+  ]
+}

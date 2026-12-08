@@ -1,0 +1,1723 @@
+(() => {
+'use strict';
+
+const { Ghostty, Terminal } = window.GhosttyWeb || {};
+
+/*
+ * Rex Subagents — simplified interactive terminal board for rex_board sidecar.
+ *
+ * Endpoints:
+ *   GET  /api/board?scope=conv|managed|all&etag=...&conversationId=...
+ *   GET  /api/capture?mode=vt&blockId=...&sessionId=...
+ *   POST /api/input   { blockId, sessionId, data }
+ */
+
+const POLL_MS = 1500;
+const HIDDEN_POLL_MS = 15000;
+const CAPTURE_MS = 850;
+const STALE_AFTER_MS = 6000;
+const MIN_FONT_SIZE = 6;
+const MAX_FONT_SIZE = 72;
+const FONT_SIZE_DELTA_KEY = 'rex_board_font_size_delta';
+const LINE_HEIGHT_DELTA_KEY = 'rex_board_line_height_delta';
+const LINE_HEIGHT_STEP = 0.1;
+const MIN_LINE_HEIGHT = 0.8;
+const MAX_LINE_HEIGHT = 3.0;
+const FONT_SIZE_TOKENS = ['--terminal-font-size', '--editor-font-size', '--vscode-terminal-font-size', '--vscode-editor-font-size', '--font-size'];
+const LINE_HEIGHT_TOKENS = ['--terminal-line-height', '--editor-line-height', '--vscode-terminal-line-height', '--vscode-editor-line-height', '--line-height'];
+let ghostty = null;
+let ghosttyPromise = null;
+
+async function ensureGhostty() {
+  if (ghostty) return ghostty;
+  if (!ghosttyPromise) {
+    ghosttyPromise = (async () => {
+      if (!Ghostty || typeof Terminal !== 'function') {
+        throw new Error('ghostty-web 未加载');
+      }
+      try {
+        const res = await apiFetch('/vendor/ghostty-vt.wasm', { method: 'GET' });
+        if (res.ok) {
+          const bytes = await res.arrayBuffer();
+          if (bytes.byteLength > 0) {
+            const mod = await WebAssembly.compile(bytes);
+            let instance;
+            instance = await WebAssembly.instantiate(mod, {
+              env: {
+                log: (ptr, len) => {
+                  const buf = new Uint8Array(instance.exports.memory.buffer, ptr, len);
+                  console.log('[ghostty-vt]', new TextDecoder().decode(buf));
+                },
+              },
+            });
+            ghostty = new Ghostty(instance);
+            return ghostty;
+          }
+        }
+      } catch {}
+      ghostty = await Ghostty.load();
+      return ghostty;
+    })().catch((err) => {
+      ghosttyPromise = null;
+      throw err;
+    });
+  }
+  return ghosttyPromise;
+}
+
+function loadDelta(key, precision = 0) {
+  try {
+    const raw = window.localStorage?.getItem(key);
+    if (raw === null || raw === '') return 0;
+    const val = Number(raw);
+    if (!Number.isFinite(val)) return 0;
+    const factor = 10 ** precision;
+    return Math.round(val * factor) / factor;
+  } catch {
+    return 0;
+  }
+}
+
+function saveDelta(key, delta) {
+  try {
+    if (!delta) window.localStorage?.removeItem(key);
+    else window.localStorage?.setItem(key, String(delta));
+  } catch {}
+}
+
+const API = {
+  board: '/api/board',
+  capture: '/api/capture',
+  stream: '/api/stream',
+  input: '/api/input',
+  resize: '/api/resize',
+};
+
+const STATUS = {
+  busy: { label: '运行中', cls: 'busy' },
+  waiting_approval: { label: '等待审批', cls: 'waiting_approval' },
+  idle: { label: '空闲', cls: 'idle' },
+  exited: { label: '已退出', cls: 'exited' },
+  error: { label: '错误', cls: 'error' },
+  unknown: { label: '未知', cls: 'unknown' },
+  'non-agent': { label: '非代理', cls: 'exited' },
+};
+const statusInfo = (st) => STATUS[st] || { label: st || '未知', cls: 'unknown' };
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const getConversationId = () => window.sidecar?.conversationId || params.get('conversationId') || '';
+
+const state = {
+  scope: 'conv',
+  etag: '',
+  agents: [],
+  counts: { conv: 0, managed: 0, all: 0 },
+  selectedId: '',
+  selected: null,
+  selectedStale: false,
+  follow: true,
+  boardInFlight: false,
+  pendingForce: false,
+  captureInFlight: false,
+  streamMode: false,
+  streamSeq: 0,
+  streamGen: 0,
+  streamAbort: null,
+  lastVt: '',
+  lastCols: 0,
+  lastSourceCols: 0,
+  lastOwner: '',
+  lastResizeKey: '',
+  resizeTimer: 0,
+  lastCapture: null,
+  captureLineCount: 0,
+  captureTruncated: false,
+  captureAt: 0,
+  lastOk: 0,
+  lastError: '',
+  loaded: false,
+  cardNodes: new Map(),
+  cardSig: '',
+  toastTimer: 0,
+  term: null,
+  fontSizeDelta: loadDelta(FONT_SIZE_DELTA_KEY, 0),
+  lineHeightDelta: loadDelta(LINE_HEIGHT_DELTA_KEY, 2),
+  settingsOpen: false,
+  termWriting: false,
+  termThemeSig: '',
+  termMetricsSig: '',
+  streamUpdatedAt: 0,
+  pendingPaint: null,
+  pendingInput: '',
+  inputInFlight: false,
+  hoverTimer: 0,
+  pendingHover: '',
+  lastHoverSent: '',
+  wheelAcc: 0,
+  burstTimers: [],
+};
+
+/* ------------------------------------------------------------------ */
+/* Utilities                                                           */
+/* ------------------------------------------------------------------ */
+const apiFetch = (path, options) =>
+  (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch)(path, options);
+
+async function getJson(path, { timeoutMs = 12000, signal: externalSignal } = {}) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : 0;
+  const onAbort = () => controller?.abort();
+  if (externalSignal && controller) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    const res = await apiFetch(path, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (res.status === 304) return { unchanged: true };
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(body ? `${res.status} ${body.slice(0, 160)}` : `HTTP ${res.status}`);
+    }
+    return res.json();
+  } catch (err) {
+    if (timedOut) throw new Error('请求超时');
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function postJson(path, payload) {
+  const res = await apiFetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+const toMs = (v) => {
+  if (typeof v === 'string' && !/^\d+$/.test(v)) {
+    const parsed = Date.parse(v);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return n < 1e12 ? n * 1000 : n;
+};
+
+function timeAgo(v) {
+  const ms = toMs(v);
+  if (!ms) return '';
+  const diff = Date.now() - ms;
+  if (diff < 45_000) return '刚刚';
+  const min = Math.round(diff / 60_000);
+  if (min < 60) return `${min} 分钟前`;
+  const hr = Math.round(diff / 3_600_000);
+  if (hr < 24) return `${hr} 小时前`;
+  return `${Math.round(diff / 86_400_000)} 天前`;
+}
+
+function clockTime(v) {
+  const ms = toMs(v);
+  if (!ms) return '';
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function toast(message, kind = '') {
+  const el = $('toast');
+  el.textContent = message;
+  el.className = `toast${kind ? ` ${kind}` : ''}`;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => el.classList.add('hidden'), 2800);
+}
+
+const GENERIC_LABELS = new Set(['shell', 'bash', 'zsh', 'sh', 'terminal', 'main', 'window']);
+const agentLabel = (a) => {
+  const label = String(a?.label || '').trim();
+  const topic = String(a?.topic || '').trim();
+  const title = String(a?.title || '').trim();
+  if (label && !GENERIC_LABELS.has(label.toLowerCase())) return label;
+  return topic || title || label || a?.agentType || a?.blockId || '';
+};
+const agentTask = (a) => {
+  const summary = String(a?.taskSummary || '').trim();
+  if (summary) return summary;
+  const title = String(a?.title || '').trim();
+  return title && title !== agentLabel(a) ? title : '';
+};
+
+/* ------------------------------------------------------------------ */
+/* Theme                                                               */
+/* ------------------------------------------------------------------ */
+const colorCanvas = document.createElement('canvas');
+colorCanvas.width = 1;
+colorCanvas.height = 1;
+const colorCtx = colorCanvas.getContext('2d', { willReadFrequently: true });
+
+function resolveCssColor(expr, baseHex = '') {
+  const probe = document.createElement('span');
+  probe.style.cssText = `position:absolute;visibility:hidden;color:${expr}`;
+  document.documentElement.appendChild(probe);
+  const computed = getComputedStyle(probe).color;
+  probe.remove();
+  if (!colorCtx) {
+    return { hex: baseHex || '#1d1f21', r: 29, g: 31, b: 33 };
+  }
+  colorCtx.clearRect(0, 0, 1, 1);
+  if (baseHex) {
+    colorCtx.fillStyle = baseHex;
+    colorCtx.fillRect(0, 0, 1, 1);
+  }
+  colorCtx.fillStyle = computed || baseHex || '#1d1f21';
+  colorCtx.fillRect(0, 0, 1, 1);
+  const [r, g, b] = colorCtx.getImageData(0, 0, 1, 1).data;
+  const toHex = (n) => n.toString(16).padStart(2, '0');
+  return { hex: `#${toHex(r)}${toHex(g)}${toHex(b)}`, r, g, b };
+}
+
+function buildTerminalTheme() {
+  const bg = resolveCssColor('var(--rx-bg, #fafafa)');
+  const termBg = resolveCssColor('var(--term-bg, var(--rx-card, #ffffff))', bg.hex);
+  const termFg = resolveCssColor('var(--term-fg, var(--rx-fg, #1d1f21))', termBg.hex);
+  const mutedFg = resolveCssColor('var(--rx-muted-fg, #5d676f)', termBg.hex);
+  const primary = resolveCssColor('var(--rx-primary, #0a66c2)', termBg.hex);
+  const primaryFg = resolveCssColor('var(--rx-primary-fg, #ffffff)', primary.hex);
+
+  const lum = (0.2126 * termBg.r + 0.7152 * termBg.g + 0.0722 * termBg.b) / 255;
+  const isDark = lum < 0.45;
+
+  const palette = isDark
+    ? {
+        black: '#484f58',
+        red: '#ff7b72',
+        green: '#7ee787',
+        yellow: '#e3b341',
+        blue: '#79c0ff',
+        magenta: '#d2a8ff',
+        cyan: '#76e3ea',
+        white: '#d0d7de',
+        brightBlack: mutedFg.hex,
+        brightRed: '#ffa198',
+        brightGreen: '#a5f3ab',
+        brightYellow: '#f2cc60',
+        brightBlue: '#a5d6ff',
+        brightMagenta: '#e2c5ff',
+        brightCyan: '#a5f3fc',
+        brightWhite: termFg.hex,
+      }
+    : {
+        black: '#1f2328',
+        red: '#cf222e',
+        green: '#1a7f37',
+        yellow: '#9a6700',
+        blue: '#0969da',
+        magenta: '#8250df',
+        cyan: '#0e7490',
+        white: mutedFg.hex,
+        brightBlack: '#6e7781',
+        brightRed: '#a40e26',
+        brightGreen: '#116329',
+        brightYellow: '#7d4e00',
+        brightBlue: '#0550ae',
+        brightMagenta: '#6639ba',
+        brightCyan: '#155e75',
+        brightWhite: termFg.hex,
+      };
+
+  const theme = {
+    background: termBg.hex,
+    foreground: termFg.hex,
+    cursor: primary.hex,
+    cursorAccent: primaryFg.hex,
+    selectionBackground: `rgba(${primary.r}, ${primary.g}, ${primary.b}, ${isDark ? 0.32 : 0.22})`,
+    ...palette,
+  };
+
+  return { theme, scheme: isDark ? 'dark' : 'light' };
+}
+
+const measureCanvas = document.createElement('canvas');
+const measureCtx = measureCanvas.getContext('2d');
+
+function measureNativeFont(fontSize, fontFamily) {
+  if (!measureCtx) {
+    return {
+      width: Math.ceil(fontSize * 0.6),
+      height: Math.ceil(fontSize) + 2,
+      baseline: Math.ceil(fontSize * 0.8) + 1,
+    };
+  }
+  measureCtx.font = `${fontSize}px ${fontFamily}`;
+  const m = measureCtx.measureText('M');
+  const width = Math.ceil(m.width);
+  const ascent = m.actualBoundingBoxAscent || fontSize * 0.8;
+  const descent = m.actualBoundingBoxDescent || fontSize * 0.2;
+  const height = Math.ceil(ascent + descent) + 2;
+  const baseline = Math.ceil(ascent) + 1;
+  return { width, height, baseline };
+}
+
+function readHostFontSize(rootStyle, host) {
+  let baseSize = parseFloat(rootStyle.fontSize) || parseFloat(getComputedStyle(host).fontSize) || 16;
+  for (const token of FONT_SIZE_TOKENS) {
+    const raw = rootStyle.getPropertyValue(token).trim();
+    if (!raw) continue;
+    const numeric = Number(raw);
+    const value = Number.isFinite(numeric) ? `${numeric}px` : raw;
+    if (!CSS.supports('font-size', value)) continue;
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:absolute;visibility:hidden';
+    probe.style.fontSize = value;
+    document.documentElement.appendChild(probe);
+    const size = parseFloat(getComputedStyle(probe).fontSize);
+    probe.remove();
+    if (Number.isFinite(size) && size > 0) {
+      baseSize = size;
+      break;
+    }
+  }
+  return baseSize;
+}
+
+function readHostLineHeight(rootStyle, baseFontSize) {
+  for (const token of LINE_HEIGHT_TOKENS) {
+    const raw = rootStyle.getPropertyValue(token).trim();
+    if (!raw || raw === 'normal') continue;
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return { ratio: numeric <= 4 ? numeric : numeric / baseFontSize, source: 'token' };
+    }
+    if (CSS.supports('line-height', raw)) {
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden';
+      probe.style.fontSize = `${baseFontSize}px`;
+      probe.style.lineHeight = raw;
+      document.documentElement.appendChild(probe);
+      const px = parseFloat(getComputedStyle(probe).lineHeight);
+      probe.remove();
+      if (Number.isFinite(px) && px > 0) {
+        return { ratio: px / baseFontSize, source: 'token' };
+      }
+    }
+  }
+  if (rootStyle.lineHeight && rootStyle.lineHeight !== 'normal') {
+    const px = parseFloat(rootStyle.lineHeight);
+    const rootPx = parseFloat(rootStyle.fontSize) || baseFontSize;
+    if (Number.isFinite(px) && px > 0 && Number.isFinite(rootPx) && rootPx > 0) {
+      return { ratio: px / rootPx, source: 'host' };
+    }
+  }
+  return { ratio: null, source: 'native' };
+}
+
+function readTerminalTypography(nativeMetrics = null) {
+  const host = $('terminal-host');
+  const hostStyle = getComputedStyle(host);
+  const rootStyle = getComputedStyle(document.documentElement);
+  const fontFamily = hostStyle.fontFamily;
+  const baseFontSize = Math.round(readHostFontSize(rootStyle, host) * 100) / 100;
+  const fontSize = Math.max(
+    MIN_FONT_SIZE,
+    Math.min(MAX_FONT_SIZE, Math.round((baseFontSize + state.fontSizeDelta) * 100) / 100),
+  );
+
+  const metrics = nativeMetrics || measureNativeFont(fontSize, fontFamily);
+  const hostLine = readHostLineHeight(rootStyle, baseFontSize);
+  const baseLineHeight = hostLine.ratio !== null ? hostLine.ratio : (metrics.height / fontSize);
+  const lineHeight = Math.max(
+    MIN_LINE_HEIGHT,
+    Math.min(MAX_LINE_HEIGHT, Math.round((baseLineHeight + state.lineHeightDelta) * 1000) / 1000),
+  );
+  const useNative = hostLine.source === 'native' && state.lineHeightDelta === 0;
+  const cellHeight = useNative ? metrics.height : Math.max(4, Math.round(fontSize * lineHeight));
+  const extra = cellHeight - metrics.height;
+  const baseline = useNative
+    ? metrics.baseline
+    : Math.max(1, Math.min(cellHeight - 1, Math.round(metrics.baseline + extra / 2)));
+
+  return {
+    fontFamily,
+    baseFontSize,
+    fontSize,
+    fontSizeDelta: state.fontSizeDelta,
+    baseLineHeight,
+    baseLineHeightSource: hostLine.source,
+    lineHeight,
+    lineHeightDelta: state.lineHeightDelta,
+    cellWidth: metrics.width,
+    cellHeight,
+    baseline,
+  };
+}
+
+function installLineHeightPatch(term) {
+  const renderer = term?.renderer;
+  if (!renderer || typeof renderer.measureFont !== 'function') return;
+  const baseMeasureFont = renderer.measureFont.bind(renderer);
+  renderer.measureFont = () => {
+    const nativeMetrics = baseMeasureFont();
+    const typo = readTerminalTypography(nativeMetrics);
+    return {
+      width: typo.cellWidth,
+      height: typo.cellHeight,
+      baseline: typo.baseline,
+    };
+  };
+}
+
+function applyTerminalTheme() {
+  const typo = readTerminalTypography();
+  renderSettingsControls(typo);
+  const term = state.term;
+  if (!term) return;
+  const { theme } = buildTerminalTheme();
+  const themeSig = JSON.stringify(theme);
+  const metricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellHeight}|${typo.baseline}`;
+  if (themeSig !== state.termThemeSig) {
+    const previousFocus = document.activeElement;
+    const terminalFocused = term.element.contains(previousFocus);
+    stopStreamLoop();
+    term.dispose();
+    state.term = null;
+    state.pendingPaint = null;
+    ensureTerminal();
+    if (!terminalFocused) previousFocus?.focus();
+    fitTerminal();
+    if (state.lastCapture && !state.streamMode) {
+      paintVt(state.lastCapture, true);
+      scheduleCapture(CAPTURE_MS);
+    } else if (state.selected) void startStreamLoop();
+  } else if (metricsSig !== state.termMetricsSig) {
+    const fontChanged = term.options.fontFamily !== typo.fontFamily || term.options.fontSize !== typo.fontSize;
+    if (term.options.fontFamily !== typo.fontFamily) term.options.fontFamily = typo.fontFamily;
+    if (term.options.fontSize !== typo.fontSize) term.options.fontSize = typo.fontSize;
+    if (!fontChanged && term.renderer) {
+      term.renderer.remeasureFont();
+      term.handleFontChange();
+    }
+  }
+  state.termMetricsSig = metricsSig;
+  handleTerminalResize();
+}
+
+function syncScheme() {
+  const root = document.documentElement;
+  const hostBg = root.style.getPropertyValue('--background').trim();
+  if (!hostBg && matchMedia('(prefers-color-scheme: dark)').matches) {
+    if (root.dataset.theme !== 'dark') root.dataset.theme = 'dark';
+  } else {
+    const bg = resolveCssColor('var(--background, #fafafa)');
+    const lum = (0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b) / 255;
+    const scheme = lum < 0.45 ? 'dark' : 'light';
+    if (root.dataset.theme !== scheme) root.dataset.theme = scheme;
+  }
+  applyTerminalTheme();
+}
+
+new MutationObserver(() => syncScheme()).observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ['style'],
+});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => syncScheme());
+window.addEventListener('message', (event) => {
+  if (event.data?.type === 'theme-change') {
+    if (!window.sidecar && (event.source === window || event.source === window.parent)) {
+      for (const [key, value] of Object.entries(event.data.payload?.cssVariables || {})) {
+        if (key.startsWith('--')) document.documentElement.style.setProperty(key, value);
+      }
+    }
+    requestAnimationFrame(syncScheme);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Interactive terminal                                                */
+/* ------------------------------------------------------------------ */
+function ensureTerminal() {
+  if (state.term) return state.term;
+  const host = $('terminal-host');
+  const surface = document.createElement('div');
+  surface.className = 'terminal-surface';
+  host.replaceChildren(surface);
+  const { theme } = buildTerminalTheme();
+  const typo = readTerminalTypography();
+  state.termThemeSig = JSON.stringify(theme);
+  state.termMetricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellHeight}|${typo.baseline}`;
+  const term = new Terminal({
+    ghostty,
+    scrollback: 5000,
+    cursorBlink: true,
+    fontSize: typo.fontSize,
+    fontFamily: typo.fontFamily,
+    theme,
+  });
+  term.open(surface);
+  installLineHeightPatch(term);
+  term.renderer.remeasureFont();
+  term.handleFontChange();
+  state.term = term;
+
+  attachTerminalMouse(term);
+
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.code === 'KeyC' && term.hasSelection()) {
+      if (!document.execCommand('copy')) {
+        void navigator.clipboard?.writeText(term.getSelection()).catch(() => toast('无法写入剪贴板', 'error'));
+      }
+      return true;
+    }
+    return false;
+  });
+  surface.addEventListener('copy', (event) => {
+    const selection = term.getSelection();
+    if (!selection || !event.clipboardData) return;
+    event.clipboardData.setData('text/plain', selection);
+    event.preventDefault();
+  });
+  surface.addEventListener('paste', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const data = event.clipboardData?.getData('text/plain');
+    if (data) term.paste(data);
+  }, { capture: true });
+
+  term.onData((data) => {
+    sendTerminalInput(data);
+  });
+
+  term.onScroll(() => {
+    if (state.termWriting) return;
+    if (term.buffer.active.type === 'alternate') return;
+    const atBottom = term.getViewportY() === 0;
+    if (atBottom !== state.follow) {
+      state.follow = atBottom;
+      $('autoscroll').checked = atBottom;
+    }
+    updateToBottom();
+  });
+
+  term.onSelectionChange(() => {
+    if (!term.hasSelection() && state.pendingPaint && !state.streamMode) {
+      const next = state.pendingPaint;
+      state.pendingPaint = null;
+      paintVt(next);
+    }
+  });
+
+  return term;
+}
+
+function attachTerminalMouse(term) {
+  const canvas = term.renderer.getCanvas();
+  let pressed = -1;
+  const tracking = (event) => !event.shiftKey && term.hasMouseTracking();
+  const inLiveView = () => term.getViewportY() === 0;
+
+  function reportMouse(event, button, release = false, clamp = false) {
+    const rect = canvas.getBoundingClientRect();
+    const cell = term.renderer.getMetrics();
+    const pixelMode = term.getMode(1016);
+    const unitWidth = pixelMode ? 1 : cell.width;
+    const unitHeight = pixelMode ? 1 : cell.height;
+    const maxX = pixelMode ? rect.width : term.cols;
+    const maxY = pixelMode ? rect.height : term.rows;
+    let column = Math.floor((event.clientX - rect.left) / unitWidth) + 1;
+    let row = Math.floor((event.clientY - rect.top) / unitHeight) + 1;
+    if (!clamp && (column < 1 || column > maxX || row < 1 || row > maxY)) return false;
+    column = Math.max(1, Math.min(maxX, column));
+    row = Math.max(1, Math.min(maxY, row));
+    const modifiers = (event.altKey ? 8 : 0) | (event.ctrlKey ? 16 : 0);
+    if (pixelMode || term.getMode(1006)) {
+      sendTerminalInput(`\x1b[<${button | modifiers};${column};${row}${release ? 'm' : 'M'}`);
+    } else {
+      const code = (release ? 3 : button) | modifiers;
+      if (term.getMode(1015)) sendTerminalInput(`\x1b[${code + 32};${column};${row}M`);
+      else if (term.getMode(1005) || (column <= 223 && row <= 223)) {
+        sendTerminalInput('\x1b[M' + String.fromCodePoint(code + 32, column + 32, row + 32));
+      }
+    }
+    return true;
+  }
+
+  canvas.addEventListener('mousedown', (event) => {
+    term.focus();
+    if (!tracking(event) || !inLiveView() || event.button > 2) return;
+    pressed = event.button;
+    if (reportMouse(event, pressed)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, { capture: true });
+  canvas.addEventListener('mousemove', (event) => {
+    if (!tracking(event) || !inLiveView()) return;
+    if (!event.buttons) pressed = -1;
+    if (term.getMode(1003) || (pressed !== -1 && term.getMode(1002))) {
+      reportMouse(event, 32 + (pressed === -1 ? 3 : pressed));
+    }
+  });
+  canvas.addEventListener('contextmenu', (event) => {
+    if (tracking(event) && inLiveView()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, { capture: true });
+  const onMouseUp = (event) => {
+    if (event.button !== pressed) return;
+    pressed = -1;
+    if (tracking(event) && inLiveView() && !term.getMode(9)) reportMouse(event, event.button, true, true);
+  };
+  document.addEventListener('mouseup', onMouseUp);
+  term.loadAddon({ activate() {}, dispose: () => document.removeEventListener('mouseup', onMouseUp) });
+
+  term.attachCustomWheelEventHandler((event) => {
+    if (!term.wasmTerm.isAlternateScreen()) return false;
+    if (!event.deltaY || event.shiftKey) return true;
+    const step = term.renderer.getMetrics().height;
+    const delta = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * step
+      : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? event.deltaY * step * term.rows : event.deltaY;
+    if (Math.sign(state.wheelAcc) !== Math.sign(delta)) state.wheelAcc = 0;
+    state.wheelAcc += delta;
+    const up = state.wheelAcc < 0;
+    const count = Math.min(5, Math.floor(Math.abs(state.wheelAcc) / step));
+    if (count) {
+      state.wheelAcc %= step;
+      if (term.hasMouseTracking()) {
+        for (let tick = 0; tick < count; tick++) reportMouse(event, up ? 64 : 65);
+      } else {
+        const seq = `\x1b${term.getMode(1) ? 'O' : '['}${up ? 'A' : 'B'}`;
+        sendTerminalInput(seq.repeat(count));
+      }
+    }
+    return true;
+  });
+}
+
+function handleTerminalResize() {
+  const resized = fitTerminal();
+  refreshCaptureStatus();
+  scheduleSyncTerminalSize();
+  if (resized && !state.streamMode && state.lastCapture && !state.term.hasSelection()) {
+    paintVt(state.lastCapture, true);
+  }
+}
+
+function scheduleSyncTerminalSize(delayMs = 120) {
+  clearTimeout(state.resizeTimer);
+  state.resizeTimer = setTimeout(() => {
+    void syncTerminalSize();
+  }, Math.max(0, delayMs));
+}
+
+async function syncTerminalSize() {
+  const agent = state.selected;
+  const term = state.term;
+  const host = $('terminal-host');
+  if (!agent || !term || !agent.alive || agent.status === 'exited') return;
+  if (document.hidden || !host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+  const columns = term.cols;
+  const rows = term.rows;
+  if (!columns || !rows) return;
+  const cell = term.renderer.getMetrics();
+  const cellWidthPx = cell.width;
+  const cellHeightPx = cell.height;
+  const { theme, scheme } = buildTerminalTheme();
+  const key = `${agent.blockId}:${columns}x${rows}:${cellWidthPx}x${cellHeightPx}:${scheme}:${theme.background}:${theme.foreground}:${theme.cursor}`;
+  if (key === state.lastResizeKey) return;
+  state.lastResizeKey = key;
+
+  const targetBlockId = agent.blockId;
+  try {
+    const res = await postJson(API.resize, {
+      blockId: targetBlockId,
+      sessionId: agent.sessionId || '',
+      columns,
+      rows,
+      cellWidthPx,
+      cellHeightPx,
+      theme: {
+        scheme,
+        foreground: theme.foreground,
+        background: theme.background,
+        cursor: theme.cursor,
+      },
+    });
+    if (res?.applied && state.selectedId === targetBlockId && !state.streamMode) {
+      setTimeout(() => {
+        if (state.selectedId === targetBlockId && !state.streamMode) void pollCapture();
+      }, 180);
+    }
+  } catch {
+    if (state.lastResizeKey === key) state.lastResizeKey = '';
+  }
+}
+
+function setSettingsOpen(open) {
+  state.settingsOpen = !!open;
+  $('settings-popover').classList.toggle('hidden', !state.settingsOpen);
+  $('settings-btn').setAttribute('aria-expanded', String(state.settingsOpen));
+  if (state.settingsOpen) renderSettingsControls();
+}
+
+function formatPx(value) {
+  return Number.isInteger(value) ? `${value}px` : `${Number(value.toFixed(1))}px`;
+}
+
+function formatFontDelta(delta) {
+  if (!delta) return '默认';
+  return `${delta > 0 ? '+' : ''}${Number.isInteger(delta) ? delta : Number(delta.toFixed(1))}px`;
+}
+
+function formatLineHeightDelta(delta) {
+  if (!delta) return '默认';
+  return `${delta > 0 ? '+' : ''}${delta.toFixed(1)}`;
+}
+
+function renderSettingsControls(typo = readTerminalTypography()) {
+  const fontChanged = typo.fontSizeDelta !== 0;
+  const lineChanged = typo.lineHeightDelta !== 0;
+  const customized = fontChanged || lineChanged;
+
+  $('settings-btn').dataset.customized = String(customized);
+  $('settings-reset-all').disabled = !customized;
+
+  $('setting-font-meta').textContent = `App ${formatPx(typo.baseFontSize)} · 当前 ${formatPx(typo.fontSize)}`;
+  $('font-dec').disabled = typo.fontSize <= MIN_FONT_SIZE;
+  $('font-inc').disabled = typo.fontSize >= MAX_FONT_SIZE;
+  $('font-reset').textContent = formatFontDelta(typo.fontSizeDelta);
+  $('font-reset').disabled = !fontChanged;
+  $('font-reset').dataset.modified = String(fontChanged);
+
+  $('setting-line-meta').textContent = `App ${typo.baseLineHeight.toFixed(2)} · 当前 ${typo.lineHeight.toFixed(2)} (${typo.cellHeight}px)`;
+  $('line-dec').disabled = typo.lineHeight <= MIN_LINE_HEIGHT;
+  $('line-inc').disabled = typo.lineHeight >= MAX_LINE_HEIGHT;
+  $('line-reset').textContent = formatLineHeightDelta(typo.lineHeightDelta);
+  $('line-reset').disabled = !lineChanged;
+  $('line-reset').dataset.modified = String(lineChanged);
+}
+
+function adjustFontSize(step) {
+  const typo = readTerminalTypography();
+  if (step === null) {
+    state.fontSizeDelta = 0;
+  } else {
+    if ((step < 0 && typo.fontSize <= MIN_FONT_SIZE) || (step > 0 && typo.fontSize >= MAX_FONT_SIZE)) return;
+    state.fontSizeDelta = Math.round(state.fontSizeDelta + step);
+  }
+  saveDelta(FONT_SIZE_DELTA_KEY, state.fontSizeDelta);
+  applyTerminalTheme();
+}
+
+function adjustLineHeight(step) {
+  const typo = readTerminalTypography();
+  if (step === null) {
+    state.lineHeightDelta = 0;
+  } else {
+    if ((step < 0 && typo.lineHeight <= MIN_LINE_HEIGHT) || (step > 0 && typo.lineHeight >= MAX_LINE_HEIGHT)) return;
+    const next = Math.round((state.lineHeightDelta + step) * 100) / 100;
+    state.lineHeightDelta = Math.abs(next) < 0.001 ? 0 : next;
+  }
+  saveDelta(LINE_HEIGHT_DELTA_KEY, state.lineHeightDelta);
+  applyTerminalTheme();
+}
+
+function resetAllSettings() {
+  state.fontSizeDelta = 0;
+  state.lineHeightDelta = 0;
+  saveDelta(FONT_SIZE_DELTA_KEY, 0);
+  saveDelta(LINE_HEIGHT_DELTA_KEY, 0);
+  applyTerminalTheme();
+}
+
+function fitTerminal() {
+  const term = state.term;
+  if (!term) return false;
+  const surface = term.element;
+  if (surface.clientWidth <= 0 || surface.clientHeight <= 0) return false;
+  const cell = term.renderer.getMetrics();
+  const cols = Math.max(10, Math.min(500, Math.floor(surface.clientWidth / cell.width)));
+  const rows = Math.max(4, Math.min(200, Math.floor(surface.clientHeight / cell.height)));
+  if (term.cols !== cols || term.rows !== rows) {
+    term.resize(cols, rows);
+    return true;
+  }
+  return false;
+}
+
+function normalizeVt(vt) {
+  if (!vt) return '';
+  const trailRe = /(?:\x1b\[[0-9;?]*[mCKXG]|\s)+$/;
+  return String(vt)
+    .split(/\r?\n/)
+    .map((line) => {
+      const cleaned = line.replace(trailRe, '');
+      if (!cleaned) return '';
+      return cleaned.includes('\x1b[') ? `${cleaned}\x1b[0m` : cleaned;
+    })
+    .join('\n')
+    .replace(/\n+$/, '');
+}
+
+function clearBurstTimers() {
+  while (state.burstTimers.length) {
+    clearTimeout(state.burstTimers.pop());
+  }
+  clearTimeout(state.hoverTimer);
+  state.hoverTimer = 0;
+  state.pendingHover = '';
+}
+
+function scheduleInputBursts() {
+  if (state.streamMode) return;
+  clearBurstTimers();
+  for (const ms of [120, 380, 900]) {
+    state.burstTimers.push(setTimeout(() => {
+      if (state.selected && !state.streamMode) void pollCapture();
+    }, ms));
+  }
+}
+
+const PURE_MOUSE_HOVER_RE = /^(?:\x1b\[<35;\d+;\d+[Mm])+$/;
+
+function extractLastHover(seq) {
+  const matches = seq.match(/\x1b\[<35;\d+;\d+[Mm]/g);
+  return matches ? matches[matches.length - 1] : '';
+}
+
+async function flushPendingInput() {
+  if (state.inputInFlight) return;
+  state.inputInFlight = true;
+  try {
+    while (state.pendingInput) {
+      const agent = state.selected;
+      if (!agent || agent.status === 'exited' || !agent.alive) {
+        state.pendingInput = '';
+        break;
+      }
+      const chunk = state.pendingInput;
+      state.pendingInput = '';
+      const targetBlockId = agent.blockId;
+      const targetSessionId = agent.sessionId || '';
+      try {
+        await postJson(API.input, {
+          blockId: targetBlockId,
+          sessionId: targetSessionId,
+          data: chunk,
+        });
+        if (!state.streamMode && state.selectedId === targetBlockId) {
+          scheduleInputBursts();
+        }
+      } catch (err) {
+        toast(`输入发送失败：${String(err.message || err).slice(0, 100)}`, 'error');
+      }
+    }
+  } finally {
+    state.inputInFlight = false;
+  }
+}
+
+function sendTerminalInput(data) {
+  const agent = state.selected;
+  if (!agent || !data) return;
+  if (agent.status === 'exited' || !agent.alive) {
+    toast('该终端已退出', 'error');
+    return;
+  }
+  // Mode 1003 (any-event mouse tracking, e.g. opencode) emits continuous hover
+  // packets on cursor motion. Throttle pure hover packets to the latest cell so
+  // clicks, typing, and wheel scrolling stay instantaneous.
+  if (PURE_MOUSE_HOVER_RE.test(data)) {
+    const last = extractLastHover(data);
+    if (!last || last === state.lastHoverSent) return;
+    state.pendingHover = last;
+    if (!state.hoverTimer) {
+      state.hoverTimer = setTimeout(() => {
+        state.hoverTimer = 0;
+        const hover = state.pendingHover;
+        state.pendingHover = '';
+        if (hover && hover !== state.lastHoverSent) {
+          state.lastHoverSent = hover;
+          state.pendingInput += hover;
+          void flushPendingInput();
+        }
+      }, 90);
+    }
+    return;
+  }
+  if (state.pendingHover) {
+    clearTimeout(state.hoverTimer);
+    state.hoverTimer = 0;
+    state.pendingHover = '';
+  }
+  state.pendingInput += data;
+  void flushPendingInput();
+}
+
+function writeTerminal(term, data, reset = false, preserveView = true) {
+  const wasNormal = term.buffer.active.type === 'normal';
+  const savedOffset = wasNormal && preserveView ? term.getViewportY() : 0;
+  const oldHistory = wasNormal ? term.getScrollbackLength() : 0;
+  state.termWriting = true;
+  try {
+    if (reset) {
+      state.wheelAcc = 0;
+      state.pendingPaint = null;
+      term.clearSelection();
+    }
+    term.write(reset ? '\x1bc' + data : data);
+    if (term.buffer.active.type === 'normal' && wasNormal && preserveView && !state.follow) {
+      const history = term.getScrollbackLength();
+      const added = reset ? 0 : Math.max(0, history - oldHistory);
+      if (reset || added || savedOffset) setTerminalViewport(term, Math.round(savedOffset) + added);
+    } else if (reset || term.buffer.active.type === 'alternate') {
+      setTerminalViewport(term, 0);
+    }
+  } finally {
+    state.termWriting = false;
+  }
+  updateToBottom();
+}
+
+function setTerminalViewport(term, offset) {
+  const smoothDuration = term.options.smoothScrollDuration;
+  term.options.smoothScrollDuration = 0;
+  term.smoothScrollTo(offset);
+  term.options.smoothScrollDuration = smoothDuration;
+}
+
+function renderStreamStatus(owner, sourceCols, capturedAt) {
+  if (capturedAt) state.streamUpdatedAt = capturedAt;
+  const bits = [];
+  if (state.term?.cols) {
+    bits.push(
+      owner && sourceCols && sourceCols !== state.term.cols
+        ? `${state.term.cols}c (桌面 ${sourceCols}c)`
+        : `${state.term.cols}c`,
+    );
+  }
+  bits.push('实时');
+  const ts = capturedAt || state.streamUpdatedAt;
+  if (ts) bits.push(clockTime(ts));
+  $('capture-status').textContent = bits.join(' · ');
+}
+
+function renderCaptureFallbackStatus() {
+  const cols = state.term?.cols || state.lastCols;
+  const bits = [];
+  if (cols) {
+    bits.push(
+      state.lastOwner && state.lastSourceCols && state.lastSourceCols !== cols
+        ? `${cols}c (桌面 ${state.lastSourceCols}c)`
+        : `${cols}c`,
+    );
+  }
+  if (state.captureLineCount) bits.push(`${state.captureLineCount} 行`);
+  if (clockTime(state.captureAt)) bits.push(clockTime(state.captureAt));
+  $('capture-status').textContent = bits.join(' · ');
+}
+
+function refreshCaptureStatus() {
+  if (!state.selected) return;
+  if (state.streamMode) {
+    renderStreamStatus(state.lastOwner, state.lastSourceCols, state.streamUpdatedAt);
+  } else if (state.lastCapture || state.captureAt) {
+    renderCaptureFallbackStatus();
+  }
+}
+
+function paintVt(data, force = false) {
+  const term = ensureTerminal();
+  const raw = typeof data.vt === 'string' ? data.vt : '';
+  const hasModesOrCursor = /\x1b\[\?[0-9;]+[hl]|\x1b\[\d+;\d+H/.test(raw);
+  const vt = hasModesOrCursor ? raw.replace(/\r?\n$/, '') : normalizeVt(raw).replace(/\n/g, '\r\n');
+
+  if (term.hasSelection()) {
+    state.pendingPaint = data;
+    return;
+  }
+  state.lastCapture = data;
+  state.lastSourceCols = Number(data.cols) || 0;
+  state.lastOwner = data.owner || '';
+  if (fitTerminal()) {
+    scheduleSyncTerminalSize(80);
+  }
+  const cols = term.cols;
+  if (!force && vt === state.lastVt && cols === state.lastCols) {
+    return;
+  }
+
+  state.lastVt = vt;
+  state.lastCols = cols;
+  writeTerminal(term, vt, true);
+
+  $('terminal-empty').classList.toggle('hidden', vt.length > 0);
+  if (!vt) $('terminal-empty').textContent = '终端暂无输出';
+}
+
+/* ------------------------------------------------------------------ */
+/* Board polling                                                       */
+/* ------------------------------------------------------------------ */
+function scheduleBoard(delay) {
+  clearTimeout(scheduleBoard.timer);
+  scheduleBoard.timer = setTimeout(pollBoard, delay);
+}
+
+async function pollBoard(force = false) {
+  if (state.boardInFlight) {
+    if (force) state.pendingForce = true;
+    return;
+  }
+  state.boardInFlight = true;
+  if (force) {
+    state.etag = '';
+    const btn = $('refresh-btn');
+    btn.classList.remove('spinning');
+    void btn.offsetWidth;
+    btn.classList.add('spinning');
+  }
+  const query = new URLSearchParams({ scope: state.scope });
+  const convId = getConversationId();
+  if (convId) query.set('conversationId', convId);
+  if (state.etag) query.set('etag', state.etag);
+
+  try {
+    const data = await getJson(`${API.board}?${query.toString()}`);
+    state.lastOk = Date.now();
+    state.lastError = '';
+    if (!data || data.unchanged) {
+      state.loaded = true;
+      renderLive();
+      renderEmptyStates();
+      return;
+    }
+    state.etag = data.etag || '';
+    state.loaded = true;
+    state.counts = {
+      conv: Number(data.counts?.conv) || 0,
+      managed: Number(data.counts?.managed) || 0,
+      all: Number(data.counts?.all) || 0,
+    };
+    state.agents = Array.isArray(data.agents) ? data.agents : [];
+    renderCounts();
+    renderCards();
+    syncSelection();
+    renderEmptyStates();
+    renderLive();
+  } catch (err) {
+    state.lastError = err?.message || String(err);
+    renderLive();
+    renderEmptyStates();
+    if (!state.selectedId) renderDetail();
+  } finally {
+    state.boardInFlight = false;
+    if (force) {
+      clearTimeout(pollBoard.spinTimer);
+      pollBoard.spinTimer = setTimeout(() => $('refresh-btn').classList.remove('spinning'), 700);
+    }
+    if (state.pendingForce) {
+      state.pendingForce = false;
+      void pollBoard(true);
+    } else {
+      scheduleBoard(document.hidden ? HIDDEN_POLL_MS : POLL_MS);
+    }
+  }
+}
+
+function renderLive() {
+  const live = $('live');
+  const label = $('live-label');
+  const hidden = document.hidden;
+  const stale = !hidden && (!state.lastOk || Date.now() - state.lastOk > STALE_AFTER_MS);
+  live.classList.toggle('paused', hidden);
+  live.classList.toggle('stale', stale && !hidden);
+  label.textContent = hidden ? '暂停' : stale ? '重连中' : 'Live';
+  live.title = hidden
+    ? '页面不可见，刷新已降频'
+    : stale
+      ? `连接异常${state.lastError ? `：${state.lastError}` : ''}`
+      : '自动刷新中';
+}
+
+function renderCounts() {
+  $('count-conv').textContent = String(state.counts.conv);
+  $('count-managed').textContent = String(state.counts.managed);
+  $('count-all').textContent = String(state.counts.all);
+  $('empty-count-managed').textContent = String(state.counts.managed);
+  $('empty-count-all').textContent = String(state.counts.all);
+  for (const btn of document.querySelectorAll('.scope-btn')) {
+    btn.setAttribute('aria-pressed', btn.dataset.scope === state.scope ? 'true' : 'false');
+  }
+  $('list-meta').textContent = state.agents.length ? `${state.agents.length} 个` : '';
+}
+
+function doneMark() {
+  const span = document.createElement('span');
+  span.className = 'done-mark';
+  span.title = 'done 文件已写入';
+  span.innerHTML =
+    '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 5"></path></svg>';
+  return span;
+}
+
+function buildCard(agent) {
+  const info = statusInfo(agent.status);
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = 'card';
+  card.dataset.blockId = agent.blockId;
+  card.setAttribute('aria-pressed', agent.blockId === state.selectedId ? 'true' : 'false');
+
+  const top = document.createElement('div');
+  top.className = 'card-top';
+  const dot = document.createElement('span');
+  dot.className = `status-dot ${info.cls}`;
+  top.appendChild(dot);
+
+  const label = document.createElement('span');
+  label.className = 'card-label';
+  label.textContent = agentLabel(agent);
+  label.title = agentLabel(agent);
+  top.appendChild(label);
+
+  if (agent.agentType) {
+    const chip = document.createElement('span');
+    chip.className = 'agent-chip';
+    chip.textContent = agent.agentType;
+    chip.title = agent.agentType;
+    top.appendChild(chip);
+  }
+  if (agent.doneDetected) top.appendChild(doneMark());
+  card.appendChild(top);
+
+  const summary = agentTask(agent);
+  if (summary) {
+    const task = document.createElement('span');
+    task.className = 'card-task';
+    task.textContent = summary;
+    task.title = summary;
+    card.appendChild(task);
+  }
+
+  const foot = document.createElement('div');
+  foot.className = 'card-foot';
+  const st = document.createElement('span');
+  st.className = `card-status ${info.cls}`;
+  st.textContent = info.label;
+  foot.appendChild(st);
+  if (agent.cwd) {
+    const cwd = document.createElement('span');
+    cwd.className = 'card-cwd';
+    cwd.textContent = agent.cwd.split('/').filter(Boolean).pop() || agent.cwd;
+    cwd.title = agent.cwd;
+    foot.appendChild(cwd);
+  }
+  const time = document.createElement('span');
+  time.className = 'card-time';
+  time.textContent = timeAgo(agent.updatedAt || agent.createdAt);
+  foot.appendChild(time);
+  card.appendChild(foot);
+  return card;
+}
+
+function renderCards() {
+  const list = $('cards');
+  const sig = state.agents
+    .map((a) =>
+      [
+        a.blockId,
+        a.status,
+        a.agentType,
+        agentLabel(a),
+        agentTask(a),
+        a.cwd,
+        a.doneDetected ? '1' : '0',
+      ].join('\u0001'),
+    )
+    .join('\u0002');
+  if (sig === state.cardSig) {
+    for (const [id, card] of state.cardNodes) {
+      const sel = id === state.selectedId;
+      card.classList.toggle('selected', sel);
+      card.setAttribute('aria-pressed', sel ? 'true' : 'false');
+    }
+    return;
+  }
+  state.cardSig = sig;
+
+  const scroller = $('task-list');
+  const keepTop = scroller.scrollTop;
+  const frag = document.createDocumentFragment();
+  state.cardNodes.clear();
+  for (const agent of state.agents) {
+    const card = buildCard(agent);
+    card.addEventListener('click', () => selectAgent(agent.blockId));
+    state.cardNodes.set(agent.blockId, card);
+    frag.appendChild(card);
+  }
+  list.replaceChildren(frag);
+  scroller.scrollTop = keepTop;
+}
+
+function renderEmptyStates() {
+  const empty = state.agents.length === 0;
+  const errored = !!state.lastError;
+  const settled = state.loaded || errored;
+  $('list-skeleton').classList.toggle('hidden', settled);
+  $('list-error').classList.toggle('hidden', !errored || (state.loaded && !empty));
+  $('list-error-body').textContent = state.lastError
+    ? `请求失败：${state.lastError}`
+    : '请确认 sidecar 正在运行。';
+  const showEmpty = settled && empty && !errored;
+  const showConv = showEmpty && state.scope === 'conv';
+  const showOther = showEmpty && state.scope !== 'conv';
+  $('list-empty-conv').classList.toggle('hidden', !showConv);
+  $('list-empty-other').classList.toggle('hidden', !showOther);
+  $('root').classList.toggle('no-tasks', showEmpty);
+  if (showOther) {
+    $('list-empty-other-body').textContent =
+      state.scope === 'managed'
+        ? '受管范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。'
+        : '当前没有发现任何带 agent 的活跃 block。';
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Selection + detail                                                  */
+/* ------------------------------------------------------------------ */
+function findAgent(blockId) {
+  return state.agents.find((a) => a.blockId === blockId) || null;
+}
+
+function stopStreamLoop() {
+  state.streamGen += 1;
+  if (state.streamAbort) {
+    try { state.streamAbort.abort(); } catch {}
+    state.streamAbort = null;
+  }
+  clearTimeout(scheduleCapture.timer);
+}
+
+async function selectAgent(blockId) {
+  if (state.selectedId === blockId) {
+    state.term?.focus();
+    return;
+  }
+  stopStreamLoop();
+  clearBurstTimers();
+  clearTimeout(state.resizeTimer);
+  state.selectedId = blockId;
+  state.selected = findAgent(blockId);
+  state.selectedStale = false;
+  state.streamMode = false;
+  state.streamSeq = 0;
+  state.streamUpdatedAt = 0;
+  state.pendingInput = '';
+  state.lastHoverSent = '';
+  state.wheelAcc = 0;
+  state.lastVt = '';
+  state.lastCols = 0;
+  state.lastSourceCols = 0;
+  state.lastOwner = '';
+  state.lastResizeKey = '';
+  state.lastCapture = null;
+  state.pendingPaint = null;
+  state.captureAt = 0;
+  state.follow = true;
+  $('autoscroll').checked = true;
+  if (state.term) {
+    writeTerminal(state.term, '', true, false);
+  }
+  $('terminal-empty').classList.remove('hidden');
+  $('terminal-empty').textContent = '等待终端输出…';
+  $('capture-status').textContent = '';
+  updateToBottom();
+  for (const [id, card] of state.cardNodes) {
+    card.classList.toggle('selected', id === blockId);
+    card.setAttribute('aria-pressed', id === blockId ? 'true' : 'false');
+  }
+  renderDetail();
+  try {
+    await ensureGhostty();
+  } catch (err) {
+    if (state.selectedId === blockId) {
+      $('terminal-empty').classList.remove('hidden');
+      $('terminal-empty').textContent = `终端引擎加载失败：${String(err?.message || err).slice(0, 80)}`;
+    }
+    return;
+  }
+  if (state.selectedId !== blockId) return;
+  const term = ensureTerminal();
+  fitTerminal();
+  refreshCaptureStatus();
+  term.focus();
+  scheduleSyncTerminalSize(0);
+  void startStreamLoop();
+}
+
+function syncSelection() {
+  if (!state.selectedId) {
+    renderDetail();
+    return;
+  }
+  const found = findAgent(state.selectedId);
+  const wasStale = state.selectedStale;
+  if (found) {
+    state.selected = found;
+    state.selectedStale = false;
+    if (wasStale) void startStreamLoop();
+  } else {
+    state.selectedStale = true;
+  }
+  renderDetail();
+}
+
+function renderDetail() {
+  const agent = state.selected;
+  const emptyEl = $('detail-empty');
+  const bodyEl = $('detail-body');
+  if (!agent) {
+    bodyEl.classList.add('hidden');
+    emptyEl.classList.remove('hidden');
+    if (state.lastError && state.agents.length === 0) {
+      $('detail-empty-title').textContent = '无法连接 sidecar';
+      $('detail-empty-body').textContent = state.lastError;
+    } else if (state.loaded && state.agents.length === 0) {
+      $('detail-empty-title').textContent = '暂无可用任务';
+      $('detail-empty-body').textContent = '切换顶部范围或用 rex-superagent 派发任务后，在这里直接交互终端。';
+    } else {
+      $('detail-empty-title').textContent = '选择一个任务';
+      $('detail-empty-body').textContent = '选中后可直接在这里查看并操作 Rex 终端。';
+    }
+    return;
+  }
+  emptyEl.classList.add('hidden');
+  bodyEl.classList.remove('hidden');
+
+  const info = statusInfo(agent.status);
+  const badge = $('detail-badge');
+  badge.className = `badge ${info.cls}`;
+  badge.textContent = state.selectedStale ? `${info.label} · 离线` : info.label;
+
+  $('detail-label').textContent = agentLabel(agent);
+  $('detail-agent').textContent = agent.agentType || '';
+  $('detail-agent').classList.toggle('hidden', !agent.agentType);
+  $('meta-cwd').textContent = agent.cwd || '';
+  $('meta-cwd').title = agent.cwd || '';
+  renderDone(agent);
+
+  const panel = document.querySelector('.terminal-panel');
+  const waiting = agent.status === 'waiting_approval';
+  const gone = agent.status === 'exited' || !agent.alive;
+  panel.classList.toggle('is-waiting', waiting);
+
+  const hint = $('term-hint');
+  hint.className = 'term-hint';
+  if (waiting) {
+    hint.textContent = '检测到审批确认 — 请直接在下方终端中按提示操作';
+    hint.classList.add('warn');
+  } else if (gone) {
+    hint.textContent = '该进程已退出（只读快照）';
+    hint.classList.add('readonly');
+  } else {
+    hint.textContent = '点击终端可直接键入 / 方向键 / 粘贴 / Ctrl+C';
+  }
+}
+
+function renderDone(agent) {
+  const cell = $('meta-done');
+  cell.replaceChildren();
+  cell.className = 'done-cell';
+  const path = agent.doneFile || '';
+  if (!path) {
+    cell.classList.add('none');
+    return;
+  }
+  if (agent.doneDetected) {
+    cell.classList.add('ok');
+    cell.appendChild(doneMark());
+    const text = document.createElement('span');
+    text.textContent = 'done 已写入';
+    cell.appendChild(text);
+  } else {
+    cell.classList.add('missing');
+    const text = document.createElement('span');
+    text.textContent = 'done 等待中';
+    cell.appendChild(text);
+  }
+  cell.title = path;
+}
+
+/* ------------------------------------------------------------------ */
+/* Live streaming + Capture fallback                                   */
+/* ------------------------------------------------------------------ */
+function scheduleCapture(delay) {
+  clearTimeout(scheduleCapture.timer);
+  scheduleCapture.timer = setTimeout(pollCapture, delay);
+}
+
+async function startStreamLoop() {
+  const agent = state.selected;
+  if (!agent || state.selectedStale || document.hidden) return;
+  if (agent.status === 'exited' || !agent.alive) {
+    state.streamMode = false;
+    if (!$('terminal-empty').classList.contains('hidden')) $('terminal-empty').textContent = '该进程已退出（无历史输出）';
+    return;
+  }
+  if (!agent.sessionId) {
+    state.streamMode = false;
+    void pollCapture();
+    return;
+  }
+
+  stopStreamLoop();
+  const gen = state.streamGen;
+  const targetId = agent.blockId;
+  const targetSid = agent.sessionId;
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  state.streamAbort = ac;
+  state.streamSeq = 0;
+  state.streamMode = true;
+
+  while (gen === state.streamGen && state.selectedId === targetId && !state.selectedStale && !document.hidden) {
+    try {
+      const query = new URLSearchParams({
+        blockId: targetId,
+        sessionId: targetSid,
+        seq: String(state.streamSeq),
+        waitMs: '15000',
+      });
+      const data = await getJson(`${API.stream}?${query.toString()}`, {
+        timeoutMs: 22000,
+        signal: ac?.signal,
+      });
+      if (gen !== state.streamGen || state.selectedId !== targetId) return;
+
+      if (data?.supported === false) {
+        state.streamMode = false;
+        void pollCapture();
+        return;
+      }
+
+      state.streamSeq = Number(data.seq) || state.streamSeq;
+      const prevOwner = state.lastOwner;
+      const prevSourceCols = state.lastSourceCols;
+      state.lastOwner = data.owner || '';
+      state.lastSourceCols = Number(data.cols) || 0;
+      const term = ensureTerminal();
+      if (fitTerminal()) {
+        refreshCaptureStatus();
+        scheduleSyncTerminalSize(60);
+      }
+
+      if (data.reset) {
+        const initial = String(data.chunk || '').replace(/\r?\n$/, '');
+        writeTerminal(term, initial, true);
+        $('terminal-empty').classList.toggle('hidden', initial.length > 0);
+        if (!initial) $('terminal-empty').textContent = '终端暂无输出';
+        renderStreamStatus(data.owner, data.cols, Date.now());
+      } else if (data.chunk) {
+        writeTerminal(term, String(data.chunk));
+        $('terminal-empty').classList.add('hidden');
+        renderStreamStatus(data.owner, data.cols, Date.now());
+      } else if (state.lastSourceCols !== prevSourceCols || state.lastOwner !== prevOwner) {
+        renderStreamStatus(data.owner, data.cols, state.streamUpdatedAt || Date.now());
+      }
+
+      if (data.closed || data.exitCode != null) {
+        if (data.exitCode != null) {
+          $('capture-status').textContent = `已退出 (code ${data.exitCode})`;
+        }
+        return;
+      }
+    } catch (err) {
+      if (gen !== state.streamGen || ac?.signal?.aborted) return;
+      $('capture-status').textContent = `连接重试：${String(err.message || err).slice(0, 60)}`;
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  }
+}
+
+async function pollCapture() {
+  const agent = state.selected;
+  if (!agent) return;
+  if (state.selectedStale || state.streamMode) return;
+  if (state.captureInFlight || document.hidden) {
+    scheduleCapture(document.hidden ? HIDDEN_POLL_MS : CAPTURE_MS);
+    return;
+  }
+  state.captureInFlight = true;
+  try {
+    const query = new URLSearchParams({ mode: 'vt', blockId: agent.blockId });
+    if (agent.sessionId) query.set('sessionId', agent.sessionId);
+    const data = await getJson(`${API.capture}?${query.toString()}`);
+    if (state.selectedId === agent.blockId && !state.streamMode && data) {
+      state.captureLineCount = Number(data.lineCount) || 0;
+      state.captureTruncated = !!data.truncated;
+      state.captureAt = toMs(data.capturedAt) || Date.now();
+      paintVt(data);
+      renderCaptureFallbackStatus();
+    }
+  } catch (err) {
+    if (state.selectedId === agent.blockId) {
+      $('capture-status').textContent = `读取失败：${String(err.message || err).slice(0, 80)}`;
+    }
+  } finally {
+    state.captureInFlight = false;
+    if (!state.streamMode) {
+      scheduleCapture(document.hidden ? HIDDEN_POLL_MS : CAPTURE_MS);
+    }
+  }
+}
+
+function updateToBottom() {
+  const term = state.term;
+  if (!term) {
+    $('to-bottom').classList.add('hidden');
+    return;
+  }
+  const buf = term.buffer.active;
+  if (buf.type === 'alternate') {
+    $('to-bottom').classList.add('hidden');
+    return;
+  }
+  $('to-bottom').classList.toggle('hidden', state.follow || term.getViewportY() === 0 || term.getScrollbackLength() === 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Wiring                                                              */
+/* ------------------------------------------------------------------ */
+function setScope(scope) {
+  if (scope === state.scope) return;
+  state.scope = scope;
+  state.etag = '';
+  state.cardSig = '';
+  state.agents = [];
+  state.loaded = false;
+  $('cards').replaceChildren();
+  state.cardNodes.clear();
+  renderCounts();
+  renderEmptyStates();
+  renderCards();
+  if (state.selectedId) syncSelection();
+  void pollBoard();
+}
+
+function bind() {
+  for (const btn of document.querySelectorAll('.scope-btn')) {
+    btn.addEventListener('click', () => setScope(btn.dataset.scope));
+  }
+  for (const btn of document.querySelectorAll('[data-scope-jump]')) {
+    btn.addEventListener('click', () => setScope(btn.dataset.scopeJump));
+  }
+  $('refresh-btn').addEventListener('click', () => pollBoard(true));
+  $('retry-btn').addEventListener('click', () => pollBoard(true));
+  $('empty-refresh-btn').addEventListener('click', () => pollBoard(true));
+
+  const followBottom = () => {
+    state.follow = true;
+    $('autoscroll').checked = true;
+    if (state.term) setTerminalViewport(state.term, 0);
+    updateToBottom();
+  };
+
+  $('to-bottom').addEventListener('click', followBottom);
+  $('autoscroll').addEventListener('change', (e) => {
+    state.follow = e.target.checked;
+    if (state.follow) followBottom();
+    else updateToBottom();
+  });
+  $('font-dec').addEventListener('click', () => adjustFontSize(-1));
+  $('font-reset').addEventListener('click', () => adjustFontSize(null));
+  $('font-inc').addEventListener('click', () => adjustFontSize(1));
+  $('line-dec').addEventListener('click', () => adjustLineHeight(-LINE_HEIGHT_STEP));
+  $('line-reset').addEventListener('click', () => adjustLineHeight(null));
+  $('line-inc').addEventListener('click', () => adjustLineHeight(LINE_HEIGHT_STEP));
+  $('settings-reset-all').addEventListener('click', () => resetAllSettings());
+  $('settings-btn').addEventListener('click', () => setSettingsOpen(!state.settingsOpen));
+
+  document.addEventListener('mousedown', (event) => {
+    if (!state.settingsOpen) return;
+    const popover = $('settings-popover');
+    const btn = $('settings-btn');
+    if (popover.contains(event.target) || btn.contains(event.target)) return;
+    setSettingsOpen(false);
+  }, true);
+
+  document.addEventListener('keydown', (event) => {
+    if (state.settingsOpen && event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setSettingsOpen(false);
+      $('settings-btn').focus();
+    }
+  }, true);
+
+  new ResizeObserver(() => {
+    if (state.term) handleTerminalResize();
+  }).observe($('terminal-host'));
+
+  document.addEventListener('visibilitychange', () => {
+    renderLive();
+    if (document.hidden) {
+      stopStreamLoop();
+    } else {
+      void pollBoard();
+      if (state.selected) {
+        if (fitTerminal()) refreshCaptureStatus();
+        scheduleSyncTerminalSize(40);
+        void startStreamLoop();
+      }
+    }
+  });
+
+  setInterval(() => {
+    for (const card of state.cardNodes.values()) {
+      const id = card.dataset.blockId;
+      const agent = findAgent(id);
+      const time = card.querySelector('.card-time');
+      if (agent && time) time.textContent = timeAgo(agent.updatedAt || agent.createdAt);
+    }
+  }, 30_000);
+}
+
+function boot() {
+  try {
+    const path = location.pathname.replace(/\/+$/, '') || '/';
+    const isSidebar = path.endsWith('/full');
+    $('root').classList.remove('mode-aux');
+    $('root').classList.add(isSidebar ? 'mode-sidebar' : 'mode-aux');
+    if (isSidebar && !getConversationId()) {
+      state.scope = 'managed';
+    }
+    syncScheme();
+    bind();
+    renderSettingsControls();
+    renderCounts();
+    renderEmptyStates();
+    renderDetail();
+    void ensureGhostty().catch((err) => {
+      toast(`终端引擎加载失败：${String(err?.message || err).slice(0, 80)}`, 'error');
+    });
+    void pollBoard();
+  } catch (err) {
+    state.lastError = err?.message || String(err);
+    renderEmptyStates();
+    renderLive();
+  }
+}
+
+boot();
+})();

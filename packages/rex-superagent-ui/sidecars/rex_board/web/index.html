@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
+  <title>Rex Subagents</title>
+  <link rel="icon" href="data:,">
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="root" class="app">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="icon brand-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"></rect>
+          <path d="m4.75 6.25 2 1.75-2 1.75M8.5 10h2.75"></path>
+        </svg>
+        <span class="brand-name">Subagents</span>
+      </div>
+      <div class="scope-switch" role="group" aria-label="任务范围">
+        <button type="button" class="scope-btn" data-scope="conv" aria-pressed="true">当前对话<span id="count-conv" class="count">0</span></button>
+        <button type="button" class="scope-btn" data-scope="managed" aria-pressed="false">受管<span id="count-managed" class="count">0</span></button>
+        <button type="button" class="scope-btn" data-scope="all" aria-pressed="false">全部<span id="count-all" class="count">0</span></button>
+      </div>
+      <div class="topbar-right">
+        <span id="live" class="live" role="status" title="自动刷新中">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="live-label" class="live-label">Live</span>
+        </span>
+        <button id="refresh-btn" type="button" class="icon-btn" title="刷新" aria-label="刷新">
+          <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13.2 8a5.2 5.2 0 1 1-1.7-3.85"></path>
+            <path d="M13.2 2.6v2.7h-2.7"></path>
+          </svg>
+        </button>
+        <button id="settings-btn" type="button" class="icon-btn settings-btn" title="设置" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-popover">
+          <svg class="icon" width="15" height="15" viewBox="0 0 24 24" stroke-width="1.9" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="settings-popover" class="settings-popover hidden" role="dialog" aria-label="终端设置">
+      <div class="settings-head">
+        <span class="settings-title">终端设置</span>
+        <button id="settings-reset-all" type="button" class="settings-reset-link">恢复默认</button>
+      </div>
+      <div class="settings-list">
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-name">字号 <code class="setting-key">fontSize</code></span>
+            <span id="setting-font-meta" class="setting-meta"></span>
+          </div>
+          <div class="stepper" role="group" aria-label="调整字号偏移">
+            <button id="font-dec" type="button" class="stepper-btn" title="减小字号" aria-label="减小字号">−</button>
+            <button id="font-reset" type="button" class="stepper-val" title="恢复字号默认偏移">默认</button>
+            <button id="font-inc" type="button" class="stepper-btn" title="增大字号" aria-label="增大字号">+</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-name">行高 <code class="setting-key">lineHeight</code></span>
+            <span id="setting-line-meta" class="setting-meta"></span>
+          </div>
+          <div class="stepper" role="group" aria-label="调整行高偏移">
+            <button id="line-dec" type="button" class="stepper-btn" title="减小行高" aria-label="减小行高">−</button>
+            <button id="line-reset" type="button" class="stepper-val" title="恢复行高默认偏移">默认</button>
+            <button id="line-inc" type="button" class="stepper-btn" title="增大行高" aria-label="增大行高">+</button>
+          </div>
+        </div>
+      </div>
+      <p class="settings-foot">基于 Antigravity App 当前值进行 +/- 偏移，不直接覆盖宿主默认配置。</p>
+    </div>
+
+    <main class="workspace">
+      <aside class="sidebar" aria-label="任务列表">
+        <div class="sidebar-head">
+          <span>任务</span>
+          <span id="list-meta" class="list-meta"></span>
+        </div>
+        <div id="task-list" class="task-list">
+          <div id="list-skeleton" class="skeleton" aria-hidden="true">
+            <div class="skel"></div>
+            <div class="skel"></div>
+            <div class="skel"></div>
+          </div>
+
+          <div id="list-empty-conv" class="empty hidden">
+            <svg class="empty-icon" width="40" height="40" viewBox="0 0 48 48" aria-hidden="true">
+              <g class="links">
+                <path d="M24 14v9M24 23 13 34M24 23l11 11"></path>
+              </g>
+              <circle cx="24" cy="11" r="4"></circle>
+              <circle cx="12" cy="35" r="3.5"></circle>
+              <circle cx="36" cy="35" r="3.5"></circle>
+            </svg>
+            <p class="empty-title">当前对话还没有子任务</p>
+            <p class="empty-body">用 rex-superagent 派发子代理后，这里会直接显示可交互终端。</p>
+            <div class="empty-actions">
+              <button type="button" class="btn" data-scope-jump="managed">查看受管<span id="empty-count-managed" class="mini-count"></span></button>
+              <button type="button" class="btn" data-scope-jump="all">查看全部<span id="empty-count-all" class="mini-count"></span></button>
+            </div>
+          </div>
+
+          <div id="list-empty-other" class="empty hidden">
+            <svg class="empty-icon" width="40" height="40" viewBox="0 0 48 48" aria-hidden="true">
+              <rect x="9" y="10" width="30" height="28" rx="3"></rect>
+              <path d="M15 18h18M15 24h18M15 30h11"></path>
+            </svg>
+            <p class="empty-title">没有匹配的子代理</p>
+            <p id="list-empty-other-body" class="empty-body">切换到其他范围，或先派发一个子任务。</p>
+            <div class="empty-actions">
+              <button id="empty-refresh-btn" type="button" class="btn">刷新</button>
+            </div>
+          </div>
+
+          <div id="list-error" class="empty hidden">
+            <p class="empty-title">无法连接到 sidecar</p>
+            <p id="list-error-body" class="empty-body">请确认 sidecar 正在运行。</p>
+            <div class="empty-actions">
+              <button id="retry-btn" type="button" class="btn">重试</button>
+            </div>
+          </div>
+
+          <div id="cards" class="cards" role="list" aria-label="子代理任务"></div>
+        </div>
+      </aside>
+
+      <section class="detail" aria-label="终端视图">
+        <div id="detail-empty" class="detail-empty">
+          <svg class="icon-lg" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="3.5" y="6" width="25" height="20" rx="3"></rect>
+            <path d="m9 13 4 3.5L9 20M16 21h7"></path>
+          </svg>
+          <p id="detail-empty-title" class="detail-empty-title">选择一个任务</p>
+          <p id="detail-empty-body" class="detail-empty-body">选中后可直接在这里查看并操作 Rex 终端。</p>
+        </div>
+
+        <div id="detail-body" class="detail-body hidden">
+          <header class="detail-head">
+            <div class="detail-title-row">
+              <span id="detail-badge" class="badge"></span>
+              <h2 id="detail-label" class="detail-label"></h2>
+              <span id="detail-agent" class="agent-chip"></span>
+            </div>
+            <div class="meta-compact">
+              <code id="meta-cwd" class="meta-cwd mono"></code>
+              <span id="meta-done" class="done-cell"></span>
+            </div>
+          </header>
+
+          <div class="terminal-panel">
+            <div class="terminal-toolbar">
+              <label class="switch" title="跟随最新输出">
+                <input type="checkbox" id="autoscroll" checked>
+                <span class="switch-track" aria-hidden="true"></span>
+                <span>Auto-scroll</span>
+              </label>
+              <span id="term-hint" class="term-hint">点击终端可直接键入 / 粘贴 / Ctrl+C</span>
+              <span class="spacer"></span>
+              <span id="capture-status" class="capture-status"></span>
+            </div>
+            <div id="terminal-host" class="terminal-host" aria-label="交互式终端"></div>
+            <div id="terminal-empty" class="terminal-empty">等待终端输出…</div>
+            <button id="to-bottom" type="button" class="to-bottom hidden">
+              <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 3v8M4.5 8.5 8 12l3.5-3.5"></path>
+              </svg>
+              回到底部
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/vendor/ghostty-web.umd.cjs"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

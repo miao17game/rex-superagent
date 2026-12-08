@@ -1,0 +1,19 @@
+{
+  "name": "rex-superagent-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Monorepo for Rex Superagent skill and Antigravity live monitor plugin (rex-superagent-ui).",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "test": "pnpm -r --if-present test",
+    "dev:ui": "pnpm --filter @bigmogician/rex-superagent-ui dev",
+    "install:local": "node ./scripts/install.mjs",
+    "install:link": "node ./scripts/install.mjs --link",
+    "uninstall:local": "node ./scripts/install.mjs --uninstall"
+  }
+}

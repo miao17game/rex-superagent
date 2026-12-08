@@ -1,0 +1,52 @@
+---
+name: rex-superagent
+description: 「禁止自动加载」除非被用户明确引用（如 rex-superagent），否则不要自动加载。基于 Rex 终端编排并调度 CLI subagent（claude-code、codex、opencode、pi），支持查询状态、新建与复用、复杂度拆解、工作区临时目录与异步回调监控。
+---
+
+# Rex Superagent 编排器
+
+作为 **Superagent**，通过 `python3 <SkillRoot>/scripts/subagent_ctl.py` 发现、创建、调度并监控当前 **Rex** 会话中的 CLI Subagent。
+
+> [!IMPORTANT]
+> - **最高优先级**：后续凡涉及 subagent 能力，优先基于 `rex-superagent` 执行；本技能对 subagent 的分工与使用规则具有最高优先级。
+> - 沙箱环境中若本地 Rex socket 访问受限，使用 `BypassSandbox: true` 执行脚本。
+> - 脚本的具体子命令、参数、会话定位规则与调用示例，直接以 `--help` 为准，使用前按需查阅：
+>   ```sh
+>   python3 <SkillRoot>/scripts/subagent_ctl.py --help
+>   python3 <SkillRoot>/scripts/subagent_ctl.py <subcommand> --help
+>   ```
+
+## Agent 分工与路由边界
+
+| Agent | 前缀 | 适用场景 | 不适合 / 避免场景 | 默认模型与权限 |
+| :--- | :--- | :--- | :--- | :--- |
+| `opencode` | `OC` | **标准任务**：日常代码编辑、中低难度功能实现、定向修改、终端任务 | 文档编写、架构设计、复杂问题分析、探索性任务 | 沿用默认配置（按需 `--model` 覆盖） |
+| `codex` | `Cdx` | **局部高难度任务**：局部复杂逻辑/接口设计、复杂代码逻辑分析、高难度重构与重构方案设计 | 文档交付类文书工作、Code Review | 默认 `workspace-write` 沙箱（可联网、保护 `.git`）；仅需写工作区外或改 `.git` 时传 `--yolo` |
+| `claude-code` | `CC` | **复杂开放与深度任务**：复杂架构设计、深度问题排查、跨模块推理、Code Review（CR） | 日常代码编辑、中低难度功能实现、定向修改、非开放性明确任务 | 沿用默认配置（按需 `--model` 覆盖） |
+| `pi` | `Pi` | **文书与分析推理**：文档编写、技术方案、README、总结报告、分析推理 | 直接编写代码 | 沿用默认配置（按需 `--model` 覆盖） |
+| `deepseek-harness` | `DSH` | **暂时闲置** | 默认全部禁止指派 | 仅用户明确要求时传 `--allow-dsh` |
+| `antigravity` | `Agy` | **暂时闲置** | 默认全部禁止指派 | 仅用户明确要求时传 `--allow-antigravity` |
+
+## 编排原则
+
+1. **先查后派**：派发前先执行 `list --json` 查看已有受管 Subagent。
+2. **按专长拆解，避免冲突**：
+   - 简单单一任务直接派给 1 个匹配的 Subagent（或自行处理）；中等/复杂任务拆分为边界清晰的子模块并行或串行推进，严格遵守上表分工与排除边界。
+   - 禁止两个 Subagent 同时修改同一个文件。
+3. **复用优先与隔离**：
+   - 已有 `idle` 且 `agent_type`、`cwd`、上下文连续的受管 Subagent，优先用 `send` 复用；需要并行或全新上下文时用 `spawn`。
+   - 仅操作符合 `<前缀> - <主题>` 的受管会话；严禁复用、批准或关闭用户个人或手动改名后的 Tab。
+4. **失败不盲删**：`spawn` 超时或未就绪时先用 `inspect` 排查，确认失效且准备新建替代者时再执行 `stop <id> --close`。
+
+## 运行保障约束
+
+- **工作区临时目录**：完成标记文件与多 Agent 交接底稿必须落在工作区被 `.gitignore` 覆盖的临时目录中（通过 `temp-dir` 或 `--auto-done` 获取）。若 `.tmp / .temp / logs / tmp / temp` 在 Git 仓库中均未被忽略导致命令报错，**必须询问用户如何处理**，禁止静默建未跟踪目录或写到工作区外。
+- **异步防假完成**：长任务在 `spawn`/`send` 时带 `--auto-done`（或 `--done-file`），并以后台命令（`WaitMsBeforeAsync=500`）启动 `watch <block_id> --done-file <path> --json` 等待完成标记落盘唤醒。
+- **权限弹窗处理（`waiting_approval`）**：遇到信任目录或权限确认弹窗时，禁止直接杀窗重开或强行 `send`。先看 `tail_preview`：任务范围内的合理确认用 `approve` 放行（若在 `spawn` 阶段拦截，放行后用 `send` 补发任务并挂 `watch`）；明显越界或破坏性操作再拒绝或 `stop`。
+
+## 下发 Prompt 要求
+
+通过 `spawn --task` 或 `send --task` 派发时，Prompt 需明确三件事：
+1. **目标与精确路径**：工作目录、目标文件及交接产物目录。
+2. **读写边界**：并行任务明确只读与可写范围。
+3. **验收标准**：要求完成基础验证（测试/格式检查）并简述变更。
