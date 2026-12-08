@@ -82,6 +82,7 @@ function parseArgs(argv) {
   };
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
+    if (argument === '--') continue;
     if (argument === '--help' || argument === '-h') options.help = true;
     else if (argument === '--link') options.mode = 'link';
     else if (argument === '--force') options.force = true;
