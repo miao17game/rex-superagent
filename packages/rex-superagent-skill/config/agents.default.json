@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "agents": {
+    "opencode": {
+      "enabled": true,
+      "prefix": "OC",
+      "cli": ["opencode"],
+      "model_flag": "-m",
+      "default_model": null,
+      "role": "日常代码编辑、中低难度功能实现、定向修改、终端任务",
+      "avoid": "文档编写、架构设计、复杂问题分析、探索性任务"
+    },
+    "codex": {
+      "enabled": true,
+      "prefix": "Cdx",
+      "cli": ["codex", "-s", "workspace-write", "-a", "never", "-c", "sandbox_workspace_write.network_access=true"],
+      "yolo_cli": ["codex", "--yolo"],
+      "model_flag": "-m",
+      "default_model": null,
+      "role": "局部复杂逻辑与接口设计、复杂代码分析、高难度重构与方案设计",
+      "avoid": "文档交付类文书工作、Code Review"
+    },
+    "claude-code": {
+      "enabled": true,
+      "prefix": "CC",
+      "cli": ["claude"],
+      "model_flag": "--model",
+      "default_model": null,
+      "role": "复杂架构设计、深度问题排查、跨模块推理、Code Review",
+      "avoid": "日常代码编辑、中低难度功能实现、定向修改、非开放性明确任务"
+    },
+    "pi": {
+      "enabled": true,
+      "prefix": "Pi",
+      "cli": ["pi"],
+      "model_flag": "--model",
+      "default_model": null,
+      "role": "文档编写、技术方案、总结报告、分析推理",
+      "avoid": "直接编写代码"
+    },
+    "deepseek-harness": {
+      "enabled": false,
+      "prefix": "DSH",
+      "cli": ["dsh", "tui"],
+      "model_flag": "--model",
+      "default_model": null,
+      "role": "暂时闲置，仅明确放行时派发",
+      "avoid": "默认禁止全部任务"
+    },
+    "antigravity": {
+      "enabled": false,
+      "prefix": "Agy",
+      "cli": ["agy"],
+      "model_flag": "--model",
+      "default_model": null,
+      "role": "暂时闲置，仅明确放行时派发",
+      "avoid": "默认禁止全部任务"
+    }
+  }
+}

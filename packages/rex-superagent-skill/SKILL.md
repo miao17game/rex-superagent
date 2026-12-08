@@ -18,23 +18,25 @@ description: 「禁止自动加载」除非被用户明确引用（如 rex-super
 
 ## Agent 分工与路由边界
 
-| Agent | 前缀 | 适用场景 | 不适合 / 避免场景 | 默认模型与权限 |
-| :--- | :--- | :--- | :--- | :--- |
-| `opencode` | `OC` | **标准任务**：日常代码编辑、中低难度功能实现、定向修改、终端任务 | 文档编写、架构设计、复杂问题分析、探索性任务 | 沿用默认配置（按需 `--model` 覆盖） |
-| `codex` | `Cdx` | **局部高难度任务**：局部复杂逻辑/接口设计、复杂代码逻辑分析、高难度重构与重构方案设计 | 文档交付类文书工作、Code Review | 默认 `workspace-write` 沙箱（可联网、保护 `.git`）；仅需写工作区外或改 `.git` 时传 `--yolo` |
-| `claude-code` | `CC` | **复杂开放与深度任务**：复杂架构设计、深度问题排查、跨模块推理、Code Review（CR） | 日常代码编辑、中低难度功能实现、定向修改、非开放性明确任务 | 沿用默认配置（按需 `--model` 覆盖） |
-| `pi` | `Pi` | **文书与分析推理**：文档编写、技术方案、README、总结报告、分析推理 | 直接编写代码 | 沿用默认配置（按需 `--model` 覆盖） |
-| `deepseek-harness` | `DSH` | **暂时闲置** | 默认全部禁止指派 | 仅用户明确要求时传 `--allow-dsh` |
-| `antigravity` | `Agy` | **暂时闲置** | 默认全部禁止指派 | 仅用户明确要求时传 `--allow-antigravity` |
+当前生效的 Agent 角色、启用状态、禁忌范围、前缀、CLI 与默认模型由 `~/.rex-superagent/agents.json` 定义，可通过环境变量 `REX_SUPERAGENT_CONFIG` 指定其他路径。缺失字段按 Agent 从技能内 `config/agents.default.json` 补齐；用户配置缺失或非法时安全回退默认配置，非法配置会告警但不会被覆盖。
+
+派发与路由判断一律以 `agents --json` 返回的**实时配置**为准，不根据固定表格推断。以下仅为简明默认约定：
+- `opencode` 处理日常代码与中低难度定向任务，避免文书、架构与探索；`codex` 处理局部高难度逻辑、分析与重构，避免文书与 CR。
+- `claude-code` 处理复杂架构、深度排查、跨模块推理与 CR，避免日常明确任务；`pi` 处理文书与分析推理，避免直接编写代码。
+- `deepseek-harness` 与 `antigravity` 默认禁用；仅明确需要时用 `--allow-dsh` / `--allow-antigravity` 临时放行，任意禁用 Agent 可用 `--allow-disabled` 放行。
+- 模型优先级为显式 `--model` > 配置的 `default_model` > CLI 自身默认模型。Codex 默认采用可联网的 `workspace-write` 沙箱并保护 `.git`；仅需写工作区外或改 `.git` 时使用 `--yolo`，启动命令仍以实际配置为准。
+
+`init-config` 初始化用户配置且默认不覆盖已有文件；只有显式 `init-config --force` 才重置。安装器的 `--force` 仅替换技能或插件，重置用户配置需另传 `--reset-config`。
 
 ## 编排原则
 
-1. **先查后派**：派发前先执行 `list --json` 查看已有受管 Subagent。
+1. **先查后派**：派发前或需要确认路由分工时，先执行 `python3 <SkillRoot>/scripts/subagent_ctl.py agents --json` 读取实际配置，再执行 `list --json` 查看已有受管 Subagent。
 2. **按专长拆解，避免冲突**：
-   - 简单单一任务直接派给 1 个匹配的 Subagent（或自行处理）；中等/复杂任务拆分为边界清晰的子模块并行或串行推进，严格遵守上表分工与排除边界。
+   - 简单单一任务直接派给 1 个匹配的 Subagent（或自行处理）；中等/复杂任务拆分为边界清晰的子模块并行或串行推进，严格遵守实时配置中的角色分工、启用状态与排除边界。
    - 禁止两个 Subagent 同时修改同一个文件。
 3. **复用优先与隔离**：
    - 已有 `idle` 且 `agent_type`、`cwd`、上下文连续的受管 Subagent，优先用 `send` 复用；需要并行或全新上下文时用 `spawn`。
+   - `spawn` 默认在当前 Rex 桌面打开可见 Tab（`--window`）；仅当明确希望后台运行不占用桌面布局时才显式传 `--detached`。
    - 仅操作符合 `<前缀> - <主题>` 的受管会话；严禁复用、批准或关闭用户个人或手动改名后的 Tab。
 4. **失败不盲删**：`spawn` 超时或未就绪时先用 `inspect` 排查，确认失效且准备新建替代者时再执行 `stop <id> --close`。
 

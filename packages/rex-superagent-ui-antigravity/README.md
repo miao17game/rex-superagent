@@ -1,13 +1,15 @@
-# @bigmogician/rex-superagent-ui
+# @bigmogician/rex-superagent-ui-antigravity
 
-Antigravity 插件包（`rex-superagent-ui`），为 `rex-superagent` 编排的 CLI Subagent 提供实时任务面板和可交互的 Rex 终端视图。
+Antigravity 专用插件包，为 `rex-superagent` 编排的 CLI Subagent 提供实时任务面板和可交互的 Rex 终端视图。
+
+> 目录名说明：仓库内目录已特化为 `packages/rex-superagent-ui-antigravity`（包名 `@bigmogician/rex-superagent-ui-antigravity`），以明确仅面向 Antigravity 宿主；安装到本机 `~/.gemini/config/plugins/` 下时仍保持 `rex-superagent-ui` 目录名，因为 `plugin.json` 的 `name` 与 `sidecar://rex-superagent-ui/rex_board/` 路由都依赖这个名称。
 
 ## 包结构与插件清单
 
 ```text
-packages/rex-superagent-ui/
+packages/rex-superagent-ui-antigravity/
 ├── package.json                    # 依赖 ghostty-web ^0.4.0 及 build / dev / test 脚本
-├── plugin.json                     # Antigravity 插件元信息与推荐提示词
+├── plugin.json                     # Antigravity 插件元信息（name: rex-superagent-ui）与推荐提示词
 ├── assets/logo.svg                 # 插件图标
 ├── rules/AGENTS.md                 # 主代理输出直达胶囊的引导规则
 ├── scripts/
@@ -23,7 +25,7 @@ packages/rex-superagent-ui/
 │       ├── app.js                  # 面板轮询、ghostty-web 终端与设置面板逻辑
 │       └── vendor/                 # 构建产物目录（gitignored）：ghostty-web.umd.cjs + ghostty-vt.wasm
 ├── tests/
-│   ├── test_server.mjs             # 后端单测与 SDK 集成测试
+│   ├── test_server.mjs             # 后端单测与 SDK 集成测试（10 组测试）
 │   └── test_ghostty_e2e.mjs        # 真实 Rex + Playwright 浏览器 E2E 测试
 └── README.md
 ```
@@ -45,7 +47,7 @@ packages/rex-superagent-ui/
 ### 双运行模式（`sidecars/rex_board/main.mjs`）
 
 1. Antigravity Sidecar SDK 模式：检测到环境变量 `ANTIGRAVITY_SIDECAR_WEB_PORT` 时，动态导入宿主提供的 `sidecar_sdk`（`SidecarApp`、`Response`），注册页面、静态资源与 API 路由，并从 `app.config?.conversationId` 或 `ANTIGRAVITY_CONVERSATION_ID` 读取当前对话 ID。
-2. 独立 HTTP 模式：传入 `--standalone-port=<port>` 启动原生 Node `http.createServer`，仅监听 `127.0.0.1`（`0` 表示自动分配空闲端口）。包内 `pnpm --filter @bigmogician/rex-superagent-ui dev`（或根命令 `pnpm dev:ui`）默认使用 `4319` 端口。
+2. 独立 HTTP 模式：传入 `--standalone-port=<port>` 启动原生 Node `http.createServer`，仅监听 `127.0.0.1`（`0` 表示自动分配空闲端口）。包内 `pnpm --filter @bigmogician/rex-superagent-ui-antigravity dev`（或根命令 `pnpm dev:ui`）默认使用 `4319` 端口。
 
 ### 与 Rex 的通信方式
 
@@ -76,9 +78,9 @@ packages/rex-superagent-ui/
 
 ```sh
 # 单独同步 vendor 产物
-pnpm --filter @bigmogician/rex-superagent-ui build
+pnpm --filter @bigmogician/rex-superagent-ui-antigravity build
 # 等价于
-node packages/rex-superagent-ui/scripts/sync-vendor.mjs
+node packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs
 ```
 
 - `sync-vendor.mjs` 会通过 `require.resolve('ghostty-web/package.json')`（或包入口）定位 `dist/` 目录，将两个文件复制到 `sidecars/rex_board/web/vendor/`。
@@ -91,19 +93,23 @@ node packages/rex-superagent-ui/scripts/sync-vendor.mjs
 
 ```sh
 # 在仓库根目录
-pnpm --filter @bigmogician/rex-superagent-ui test
+pnpm --filter @bigmogician/rex-superagent-ui-antigravity test
 
 # 或直接运行测试文件
-node packages/rex-superagent-ui/tests/test_server.mjs
+node packages/rex-superagent-ui-antigravity/tests/test_server.mjs
 ```
 
-测试不依赖真实运行的 Rex，内置了 Fake Rex CLI 与 Mock RPC，覆盖：
+`test_server.mjs` 共 10 组测试，不依赖真实运行的 Rex，内置了 Fake Rex CLI 与 Mock RPC，覆盖：
 
 - `sanitizeTerminalHtml` 白名单、实体解码与 XSS 载荷过滤
 - `resolveRexBin` 校验、空态面板与 `ETag` / `304` 逻辑
-- 并发上限（4）、缓存 TTL、多视图计数、控制器失败降级与 UUIDv7 排序
-- `/api/capture` 行数与字节截断、`/api/input`、`/api/resize`、`/api/stream` 与 `/api/action` 校验
-- 独立子进程 CLI 启动与干净退出
+- Mock 注册表/发现、视图范围、完成状态、并发上限（4）、缓存 TTL 与 ETag 刷新
+- `/api/health` 与 `/api/board` 每次请求读取当前对话 ID
+- 控制器不可用时的进程探测降级与元数据保留
+- `/api/capture` 目标校验、清洗、行数/字节截断与纯文本回退
+- `/api/action` 参数安全、请求体/方法校验与上游失败处理
+- UUIDv7 与混合时间戳的任务倒序排序
+- 独立子进程 CLI 启动、发现 Mock Rex、抓取与干净退出
 - 若本机存在 `~/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js`，额外执行 `sidecar_sdk` 挂载测试（不存在时自动 `SKIP`）
 
 ### 2. Ghostty 浏览器 E2E 测试
@@ -115,7 +121,7 @@ REX_E2E_SESSION=session:<uuid> \
 REX_E2E_BLOCK_ID=block:<uuid> \
 REX_E2E_OTHER_BLOCK_ID=block:<uuid> \
 PLAYWRIGHT_CORE_PATH=/path/to/playwright-core/index.mjs \
-node packages/rex-superagent-ui/tests/test_ghostty_e2e.mjs
+node packages/rex-superagent-ui-antigravity/tests/test_ghostty_e2e.mjs
 ```
 
 可选环境变量：`REX_BIN`、`REX_E2E_CHROME`、`REX_E2E_SDK_PRELOAD`。测试会临时新建一个 detached shell 块执行流式输出、字号/主题响应、IME 输入、剪贴板粘贴、滚轮回看与备用屏幕鼠标跟踪断言，结束时自动关闭临时块，不对 `REX_E2E_BLOCK_ID` 写入数据。

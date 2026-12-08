@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import os
 import re
@@ -18,62 +19,102 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 
-AGENT_SPECS: dict[str, dict[str, Any]] = {
-    "claude-code": {
-        "cli": ["claude"],
-        "model_flag": "--model",
-        "prefix": "CC",
-        "role": "complex architecture / deep debugging / cross-module reasoning / code review",
-        "avoid": "routine code edits / low-to-medium feature work / targeted fixes / closed-ended tasks",
-    },
-    "codex": {
-        "cli": [
-            "codex",
-            "-s",
-            "workspace-write",
-            "-a",
-            "never",
-            "-c",
-            "sandbox_workspace_write.network_access=true",
-        ],
-        "yolo_cli": ["codex", "--yolo"],
-        "model_flag": "-m",
-        "prefix": "Cdx",
-        "role": "scoped high-complexity logic & interface design / complex code analysis / high-difficulty refactoring & plans",
-        "avoid": "documentation deliverables or prose writing / code review",
-    },
-    "opencode": {
-        "cli": ["opencode"],
-        "model_flag": "-m",
-        "prefix": "OC",
-        "role": "standard code editing / low-to-medium feature implementation / targeted fixes / terminal tasks",
-        "avoid": "documentation writing / architecture design / complex problem analysis / exploratory tasks",
-    },
-    "pi": {
-        "cli": ["pi"],
-        "model_flag": "--model",
-        "prefix": "Pi",
-        "role": "documentation / specs / summaries / analytical reasoning",
-        "avoid": "direct code writing",
-    },
-    "deepseek-harness": {
-        "cli": ["dsh", "tui"],
-        "model_flag": "--model",
-        "prefix": "DSH",
-        "role": "idle / disabled by default unless --allow-dsh is passed",
-        "avoid": "all tasks by default",
-    },
-    "antigravity": {
-        "cli": ["agy"],
-        "model_flag": "--model",
-        "prefix": "Agy",
-        "role": "idle / disabled by default unless --allow-antigravity is passed",
-        "avoid": "all tasks by default",
-    },
-}
+CONFIG_ENV_VAR = "REX_SUPERAGENT_CONFIG"
+DEFAULT_CONFIG_PATH = "~/.rex-superagent/agents.json"
+DEFAULT_TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "config" / "agents.default.json"
+with DEFAULT_TEMPLATE_PATH.open(encoding="utf-8") as template_file:
+    DEFAULT_AGENT_CONFIG = json.load(template_file)
+DEFAULT_AGENT_SPECS: dict[str, dict[str, Any]] = DEFAULT_AGENT_CONFIG["agents"]
+
+
+def agent_config_path(path: str | None = None) -> str:
+    return os.path.abspath(os.path.expanduser(path or os.environ.get(CONFIG_ENV_VAR) or DEFAULT_CONFIG_PATH))
+
+
+def validate_agent_specs(specs: dict[str, dict[str, Any]]) -> None:
+    for agent, spec in specs.items():
+        if not isinstance(agent, str) or not agent.strip() or not isinstance(spec, dict):
+            raise ValueError("agents must map non-empty agent names to objects")
+        if not isinstance(spec.get("enabled"), bool):
+            raise ValueError(f"agents.{agent}.enabled must be a boolean")
+        for field in ("prefix", "model_flag", "role", "avoid"):
+            value = spec.get(field)
+            if not isinstance(value, str) or (field in ("prefix", "model_flag") and not value.strip()):
+                raise ValueError(f"agents.{agent}.{field} must be a string (non-empty for prefix/model_flag)")
+        for field in ("cli", "yolo_cli"):
+            if field == "yolo_cli" and spec.get(field) is None:
+                continue
+            value = spec.get(field)
+            if not isinstance(value, list) or not value or any(not isinstance(part, str) or not part for part in value):
+                raise ValueError(f"agents.{agent}.{field} must be a non-empty list of non-empty strings")
+        model = spec.get("default_model")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError(f"agents.{agent}.default_model must be null or a non-empty string")
+
+
+def load_agent_specs() -> dict[str, dict[str, Any]]:
+    specs = copy.deepcopy(DEFAULT_AGENT_SPECS)
+    config_path = agent_config_path()
+    try:
+        with open(config_path, encoding="utf-8") as config_file:
+            config = json.load(config_file)
+        if not isinstance(config, dict) or not isinstance(config.get("agents"), dict):
+            raise ValueError("config must be an object with an 'agents' object")
+        version = config.get("version", 1)
+        if type(version) is not int or version != 1:
+            raise ValueError("config.version must be 1")
+        for agent, overrides in config["agents"].items():
+            if not isinstance(overrides, dict):
+                raise ValueError(f"agents.{agent} must be an object")
+            specs[agent] = {**specs.get(agent, {}), **overrides}
+        validate_agent_specs(specs)
+        return specs
+    except FileNotFoundError:
+        return specs
+    except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        print(f"Warning: cannot load agent config {config_path}: {exc}; falling back to defaults. User file is unchanged.", file=sys.stderr)
+        return copy.deepcopy(DEFAULT_AGENT_SPECS)
+
+
+def cmd_agents(args: argparse.Namespace) -> int:
+    specs = load_agent_specs()
+    config_path = agent_config_path()
+    result = {
+        "version": 1,
+        "config_path": config_path,
+        "config_exists": os.path.lexists(config_path),
+        "agents": specs,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"Config: {config_path} (exists={result['config_exists']})")
+        for agent, spec in specs.items():
+            print(f"\n{agent}: enabled={spec['enabled']}, prefix={spec['prefix']}, default_model={spec['default_model']}")
+            print(f"  role: {spec['role']}\n  avoid: {spec['avoid']}")
+            print(f"  spec: {json.dumps(spec, ensure_ascii=False)}")
+    return 0
+
+
+def cmd_init_config(args: argparse.Namespace) -> int:
+    config_path = agent_config_path(args.path)
+    status = "skipped"
+    if args.force or not os.path.lexists(config_path):
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        try:
+            with open(config_path, "w" if args.force else "x", encoding="utf-8") as config_file:
+                json.dump(DEFAULT_AGENT_CONFIG, config_file, ensure_ascii=False, indent=2)
+                config_file.write("\n")
+            status = "created"
+        except FileExistsError:
+            pass
+    result = {"status": status, "path": config_path}
+    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else f"{status}: {config_path}")
+    return 0
 
 AGENT_ALIASES: dict[str, str] = {
     "claude": "claude-code",
@@ -205,9 +246,10 @@ def run_rex_json(args: list[str], *, unset_rex_block: bool = False) -> Any:
 
 def normalize_agent(name: str) -> str:
     """Normalize an agent name or alias to its canonical key."""
-    key = AGENT_ALIASES.get(name.strip().lower())
-    if not key:
-        valid = ", ".join(sorted(AGENT_SPECS.keys()))
+    specs = load_agent_specs()
+    key = AGENT_ALIASES.get(name.strip().lower(), name.strip().lower())
+    if key not in specs:
+        valid = ", ".join(sorted(specs.keys()))
         raise ValueError(f"Unsupported agent '{name}'. Supported: {valid}")
     return key
 
@@ -378,9 +420,10 @@ def get_child_pids(pid: int | None) -> list[int]:
 
 def is_managed_name(agent_type: str | None, window_label: str | None, block_label: str | None) -> bool:
     """Check whether the pane/tab name follows '<Prefix> - <name>' for its agent type."""
-    if not agent_type or agent_type not in AGENT_SPECS:
+    specs = load_agent_specs()
+    if not agent_type or agent_type not in specs:
         return False
-    prefix = AGENT_SPECS[agent_type]["prefix"]
+    prefix = specs[agent_type]["prefix"]
     pattern = re.compile(rf"^{re.escape(prefix)} - \S+")
     for candidate in (window_label, block_label):
         if candidate and candidate != "shell" and pattern.match(candidate.strip()):
@@ -390,7 +433,7 @@ def is_managed_name(agent_type: str | None, window_label: str | None, block_labe
 
 def format_managed_label(agent_type: str, topic: str | None, label: str | None) -> str:
     """Build and validate a managed subagent label: '<Prefix> - <topic>'."""
-    prefix = AGENT_SPECS[agent_type]["prefix"]
+    prefix = load_agent_specs()[agent_type]["prefix"]
     if label:
         expected = f"{prefix} - "
         if not label.startswith(expected) or len(label) <= len(expected):
@@ -1240,18 +1283,17 @@ def wait_for_idle(
 def cmd_spawn(args: argparse.Namespace) -> int:
     """Spawn a new subagent in a Rex tab or split pane."""
     agent = normalize_agent(args.agent)
-    if agent == "antigravity" and not args.allow_antigravity:
+    spec = load_agent_specs()[agent]
+    legacy_override = (
+        agent == "antigravity" and args.allow_antigravity
+    ) or (agent == "deepseek-harness" and args.allow_dsh)
+    if not spec["enabled"] and not (getattr(args, "allow_disabled", False) or legacy_override):
+        legacy_flag = {"antigravity": " or --allow-antigravity", "deepseek-harness": " or --allow-dsh"}.get(agent, "")
         raise RuntimeError(
-            "antigravity is currently idle/disabled for subagent dispatch by default. "
-            "Pass --allow-antigravity to override."
-        )
-    if agent == "deepseek-harness" and not args.allow_dsh:
-        raise RuntimeError(
-            "deepseek-harness (dsh) is currently idle/disabled for subagent dispatch by default. "
-            "Pass --allow-dsh to override."
+            f"{agent} is disabled in {agent_config_path()}. "
+            f"Edit this config (or set {CONFIG_ENV_VAR}) or pass --allow-disabled{legacy_flag} to override."
         )
 
-    spec = AGENT_SPECS[agent]
     label = format_managed_label(agent, args.topic, args.label)
     cwd = os.path.abspath(args.cwd or os.getcwd())
     task_text = read_task_text(args.task, args.task_file)
@@ -1266,8 +1308,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         cli_parts = list(yolo_cli)
     else:
         cli_parts = list(spec["cli"])
-    if args.model:
-        cli_parts.extend([spec["model_flag"], args.model])
+    model = args.model if args.model is not None else spec.get("default_model")
+    if model:
+        cli_parts.extend([spec["model_flag"], model])
 
     # Resolve the target session: explicit -> cwd (if --cwd given) -> current -> cwd -> create
     session_info = resolve_or_create_session(
@@ -1284,8 +1327,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     if getattr(args, "detached", False) and (args.split or getattr(args, "window", False)):
         raise ValueError("Cannot combine --detached with --window or --split")
 
-    # Open a detached block by default so Rex desktop windows stay untouched;
-    # fall back to desktop window/split when --window or --split is requested.
+    # Open a visible Rex desktop tab by default so users can inspect progress directly;
+    # use --detached for background blocks or --split for inline splits.
     if args.split:
         target = args.target_block or session_info.get("block_id") or os.environ.get("REX_BLOCK")
         if not target:
@@ -1317,17 +1360,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         placement = "placed"
         time.sleep(0.4)
         send_prompt_to_block(block_id, launch_line, session_id=session_id)
-    elif getattr(args, "window", False):
-        created = run_rex_json(["window", "new", "-s", session_id, label, "-c", cwd, "--focus=false", "--json"])
-        block_ids = created.get("block_ids") or []
-        if not block_ids:
-            raise RuntimeError(f"Rex did not return block_ids: {created}")
-        block_id = block_ids[0]
-        window_id = created.get("window_id")
-        placement = "placed"
-        time.sleep(0.4)
-        send_prompt_to_block(block_id, launch_line, session_id=session_id)
-    else:
+    elif getattr(args, "detached", False):
         cols = max(20, int(getattr(args, "cols", 120) or 120))
         rows = max(8, int(getattr(args, "rows", 36) or 36))
         payload = {
@@ -1347,6 +1380,16 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             raise RuntimeError(f"Rex did not return block_id: {created}")
         window_id = None
         placement = "detached"
+    else:
+        created = run_rex_json(["window", "new", "-s", session_id, label, "-c", cwd, "--focus=false", "--json"])
+        block_ids = created.get("block_ids") or []
+        if not block_ids:
+            raise RuntimeError(f"Rex did not return block_ids: {created}")
+        block_id = block_ids[0]
+        window_id = created.get("window_id")
+        placement = "placed"
+        time.sleep(0.4)
+        send_prompt_to_block(block_id, launch_line, session_id=session_id)
 
     result: dict[str, Any] = {
         "agent_type": agent,
@@ -1357,7 +1400,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         "placement": placement,
         "label": label,
         "cwd": cwd,
-        "model": args.model or "default",
+        "model": model or "default",
         "command": launch_line,
     }
     if done_file:
@@ -1463,7 +1506,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not agent:
         raise RuntimeError(f"Block {args.block_id} is not running a recognized agent.")
     if not details["managed"] and not args.allow_unmanaged:
-        prefix = AGENT_SPECS[agent]["prefix"]
+        prefix = load_agent_specs()[agent]["prefix"]
         raise RuntimeError(
             f"Block {args.block_id} (tab={details['window_label']!r}) is not a managed subagent "
             f"(expected '{prefix} - <name>'). Refusing to touch user-renamed/unmanaged pane."
@@ -1809,6 +1852,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="subagent_ctl.py",
         description=(
             "Rex Superagent Subagent Controller.\n\n"
+            "Agent routing config: $REX_SUPERAGENT_CONFIG or ~/.rex-superagent/agents.json.\n"
+            "Missing/invalid user config falls back to the bundled config/agents.default.json.\n"
+            "Use agents --json before dispatch; init-config creates defaults without overwriting existing files.\n\n"
             "Rex CLI lookup order:\n"
             "  REX_BIN -> PATH -> ~/Library/Application Support/com.superlogical.rex/RexServer/Versions/{Current,*}\n"
             "  -> ~/.local/bin -> /opt/homebrew/bin -> /usr/local/bin\n\n"
@@ -1819,11 +1865,13 @@ def build_parser() -> argparse.ArgumentParser:
             "  4. Current pwd match against existing sessions\n"
             "  5. spawn only: auto-create session labeled with directory basename (list returns session_source='none')\n\n"
             "Block commands (inspect/send/wait/watch/approve/stop <block_id>) auto-resolve their session via block inspect.\n"
-            "Managed tabs follow '<Prefix> - <topic>' (CC/OC/Pi/Cdx/DSH/Agy); user-renamed or personal tabs are unmanaged\n"
+            "Managed tabs follow '<Prefix> - <topic>' using configured prefixes; user-renamed or personal tabs are unmanaged\n"
             "and refused by send/approve/stop unless --allow-unmanaged is explicitly passed."
         ),
         epilog=(
             "Examples:\n"
+            "  subagent_ctl.py agents --json\n"
+            "  subagent_ctl.py init-config --json\n"
             "  subagent_ctl.py list --json\n"
             "  subagent_ctl.py temp-dir --cwd /path/to/repo --json\n"
             "  subagent_ctl.py spawn --agent opencode --cwd /path/to/repo --topic EditRouter --wait-ready --auto-done --task '...' --json\n"
@@ -1836,6 +1884,16 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=raw,
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_agents = sub.add_parser("agents", help="Show effective agent configuration and routing roles")
+    p_agents.add_argument("--json", action="store_true", help="Output JSON including config_path and config_exists")
+    p_agents.set_defaults(func=cmd_agents)
+
+    p_config = sub.add_parser("init-config", help="Initialize agent config; preserve existing files unless --force")
+    p_config.add_argument("--path", help="Target path (default: $REX_SUPERAGENT_CONFIG or ~/.rex-superagent/agents.json)")
+    p_config.add_argument("--force", action="store_true", help="Explicitly reset an existing config to defaults")
+    p_config.add_argument("--json", action="store_true", help="Output created/skipped status and path")
+    p_config.set_defaults(func=cmd_init_config)
 
     p_list = sub.add_parser(
         "list",
@@ -1903,10 +1961,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--conv-id",
         help="Conversation ID to bind in the registry (default: $ANTIGRAVITY_CONVERSATION_ID)",
     )
-    p_spawn.add_argument("--window", action="store_true", help="Open a visible tab in Rex desktop instead of a detached block")
-    p_spawn.add_argument("--detached", action="store_true", help="Create a detached background block without touching Rex desktop layout (default)")
-    p_spawn.add_argument("--cols", type=int, default=120, help="Initial terminal columns for detached blocks (default: 120)")
-    p_spawn.add_argument("--rows", type=int, default=36, help="Initial terminal rows for detached blocks (default: 36)")
+    p_spawn.add_argument("--window", action="store_true", help="Open a visible tab in Rex desktop (default)")
+    p_spawn.add_argument("--detached", action="store_true", help="Create a detached background block without touching Rex desktop layout")
+    p_spawn.add_argument("--cols", type=int, default=120, help="Initial terminal columns for --detached blocks (default: 120)")
+    p_spawn.add_argument("--rows", type=int, default=36, help="Initial terminal rows for --detached blocks (default: 36)")
     p_spawn.add_argument("--split", choices=["right", "left", "above", "below"], help="Split instead of detached block")
     p_spawn.add_argument("--target-block", help="Block ID to split from (defaults to initial block / $REX_BLOCK)")
     p_spawn.add_argument("--task", help="Initial prompt to send once ready")
@@ -1919,6 +1977,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--timeout", type=float, default=180.0, help="Task wait timeout in seconds (default: 180)")
     p_spawn.add_argument("--lines", type=int, default=30, help="Tail lines after wait (default: 30)")
     p_spawn.add_argument("--allow-antigravity", action="store_true", help="Allow spawning antigravity as subagent (disabled by default)")
+    p_spawn.add_argument("--allow-disabled", action="store_true", help="Temporarily allow any agent disabled in the effective config")
     p_spawn.add_argument(
         "--allow-dsh",
         "--allow-deepseek-harness",

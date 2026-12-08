@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { chmod, cp, lstat, mkdir, readdir, readlink, realpath, rm, symlink } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { syncVendor } from '../packages/rex-superagent-ui/scripts/sync-vendor.mjs';
+import { promisify } from 'node:util';
+import { syncVendor } from '../packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const SKILL_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-skill');
-const UI_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-ui');
+const UI_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-ui-antigravity');
+const execFileAsync = promisify(execFile);
 const SKILL_NAME = 'rex-superagent';
 const UI_NAME = 'rex-superagent-ui';
 const UI_ENTRIES = ['plugin.json', 'assets', 'rules', 'sidecars'];
@@ -16,15 +19,18 @@ const COPY_EXCLUDES = new Set(['node_modules', 'tests', '.tmp', '.temp', '.git',
 
 const HELP = `用法: node scripts/install.mjs [选项]
 
-把 rex-superagent 技能与 rex-superagent-ui 插件安装到本机（默认复制部署）。
+把 rex-superagent 技能与 Antigravity 专用 rex-superagent-ui 插件安装到本机（默认复制部署）。
 
 默认路径:
   技能:  ~/.agents/skills/rex-superagent
   插件:  ~/.gemini/config/plugins/rex-superagent-ui
+  配置:  ~/.rex-superagent/agents.json（可通过 REX_SUPERAGENT_CONFIG 覆盖）
 
 选项:
   --link                 开发软链模式：同步 web/vendor/ 后，用软链指向仓库内的包目录
-  --force                目标已存在时允许覆盖替换（默认遇到非空目标且非同源软链时报错）
+  --force                允许替换技能/插件目录，但绝不重置已有用户 Agent 配置
+  --config-path=<path>   自定义 Agent 配置路径（优先于 REX_SUPERAGENT_CONFIG）
+  --reset-config         显式重置 Agent 配置为默认模板（仅在安装包含 skill 时生效）
   --uninstall            移除目标技能和/或插件目录或软链
   --only=skill           仅操作技能
   --only=ui              仅操作插件
@@ -62,6 +68,8 @@ function parseArgs(argv) {
     only: null,
     skillsDir: path.join(os.homedir(), '.agents/skills'),
     pluginDir: path.join(os.homedir(), '.gemini/config/plugins'),
+    configPath: path.resolve(expandHome(process.env.REX_SUPERAGENT_CONFIG || '~/.rex-superagent/agents.json')),
+    resetConfig: false,
     help: false,
   };
   const readValue = (argument, index, prefix) => {
@@ -77,6 +85,7 @@ function parseArgs(argv) {
     if (argument === '--help' || argument === '-h') options.help = true;
     else if (argument === '--link') options.mode = 'link';
     else if (argument === '--force') options.force = true;
+    else if (argument === '--reset-config') options.resetConfig = true;
     else if (argument === '--uninstall') options.uninstall = true;
     else if (argument === '--dry-run') options.dryRun = true;
     else if (argument.startsWith('--only=') || argument === '--only') {
@@ -94,6 +103,11 @@ function parseArgs(argv) {
       index = parsed.index;
       if (!parsed.value) fail('--plugin-dir 需要非空路径');
       options.pluginDir = path.resolve(expandHome(parsed.value));
+    } else if (argument.startsWith('--config-path=') || argument === '--config-path') {
+      const parsed = readValue(argument, index, '--config-path');
+      index = parsed.index;
+      if (!parsed.value) fail('--config-path 需要非空路径');
+      options.configPath = path.resolve(expandHome(parsed.value));
     } else {
       fail(`未知参数: ${argument}\n使用 --help 查看完整用法。`);
     }
@@ -182,8 +196,10 @@ async function copySkill(options, target) {
   plan(options, `复制技能 ${path.relative(REPO_ROOT, SKILL_SOURCE)} -> ${target}`);
   if (options.dryRun) return;
   await mkdir(path.join(target, 'scripts'), { recursive: true });
+  await mkdir(path.join(target, 'config'), { recursive: true });
   await cp(path.join(SKILL_SOURCE, 'SKILL.md'), path.join(target, 'SKILL.md'));
   await cp(path.join(SKILL_SOURCE, 'scripts/subagent_ctl.py'), path.join(target, 'scripts/subagent_ctl.py'));
+  await cp(path.join(SKILL_SOURCE, 'config/agents.default.json'), path.join(target, 'config/agents.default.json'));
   await chmod(path.join(target, 'scripts/subagent_ctl.py'), 0o755).catch(() => {});
 }
 
@@ -230,6 +246,24 @@ async function installUi(options, target) {
   await copyUi(options, target);
 }
 
+async function initializeConfig(options) {
+  assertSafeTarget(options.configPath, '配置');
+  const state = await inspectPath(options.configPath);
+  const exists = state.kind !== 'missing';
+  if (exists && !options.resetConfig) {
+    plan(options, `Agent 配置已存在保留跳过（--force 不影响配置）: ${options.configPath}`);
+    return;
+  }
+  plan(options, `${exists ? '显式重置 Agent 配置（--reset-config）' : 'Agent 配置初始化创建'}: ${options.configPath}`);
+  if (options.dryRun) return;
+  const args = [path.join(SKILL_SOURCE, 'scripts/subagent_ctl.py'), 'init-config', '--path', options.configPath, '--json'];
+  if (options.resetConfig) args.push('--force');
+  const { stdout, stderr } = await execFileAsync('python3', args);
+  if (stderr) process.stderr.write(stderr);
+  const result = JSON.parse(stdout);
+  log(`Agent 配置 ${result.status}: ${result.path}`);
+}
+
 async function uninstallTarget(options, label, target) {
   assertSafeTarget(target, label);
   const state = await inspectPath(target);
@@ -264,8 +298,11 @@ async function main() {
   log(`${options.mode === 'link' ? '软链' : '复制'}部署模式${options.dryRun ? '（dry-run）' : ''}`);
   log(`技能目标: ${skillTarget}`);
   log(`插件目标: ${uiTarget}`);
-  await ensureVendor(options);
-  if (doSkill) await installSkill(options, skillTarget);
+  if (doUi) await ensureVendor(options);
+  if (doSkill) {
+    await installSkill(options, skillTarget);
+    await initializeConfig(options);
+  }
   if (doUi) await installUi(options, uiTarget);
   log(options.dryRun ? '计划输出完成，未修改磁盘' : '安装完成');
 }

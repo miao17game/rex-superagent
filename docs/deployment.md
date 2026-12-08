@@ -1,6 +1,6 @@
 # 安装与部署指南
 
-本文档覆盖 `rex-superagent` 技能包与 `rex-superagent-ui` 插件的完整部署流程，包括环境检查、复制部署与软链开发的区别、自定义安装路径、环境变量参考以及常见故障排查。
+本文档覆盖 `rex-superagent` 技能包与 Antigravity 专用插件包（仓库目录 `packages/rex-superagent-ui-antigravity`，本机安装为 `rex-superagent-ui`）的完整部署流程，包括环境检查、复制部署与软链开发的区别、Agent 外置配置初始化、自定义安装路径、环境变量参考以及常见故障排查。
 
 ## 1. 前置环境检查
 
@@ -31,15 +31,16 @@ pnpm install
 
 ## 2. 两种安装模式对比
 
-根目录的 `scripts/install.mjs` 负责同时处理技能和插件的安装。安装前无论哪种模式，脚本都会先调用 `packages/rex-superagent-ui/scripts/sync-vendor.mjs` 同步 `ghostty-web` 的静态产物。
+根目录的 `scripts/install.mjs` 负责同时处理技能、Agent 配置初始化和 UI 插件安装。安装包含插件时，无论复制还是软链模式，脚本都会先调用 `packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs` 同步 `ghostty-web` 的静态产物。
 
 | 对比项 | 复制部署（`pnpm install:local`） | 软链开发部署（`pnpm install:link`） |
 | :--- | :--- | :--- |
 | 实际执行命令 | `node ./scripts/install.mjs` | `node ./scripts/install.mjs --link` |
 | 适用场景 | 日常稳定使用、正式部署 | 在仓库内修改技能规则、Python 脚本或 Sidecar 前后端代码 |
-| 技能安装行为 | 仅复制 `SKILL.md` 与 `scripts/subagent_ctl.py`（赋 `0755` 权限） | 创建软链指向 `packages/rex-superagent-skill` |
-| 插件安装行为 | 复制 `plugin.json`、`assets`、`rules`、`sidecars`（含已同步的 `web/vendor/`），自动排除 `node_modules`、`tests`、`.tmp`、`.temp`、`.git`、`.DS_Store`、`package-lock.json` | 创建软链指向 `packages/rex-superagent-ui` |
-| 更新方式 | 仓库改代码后需重新运行并加 `--force` 覆盖 | 改代码即时生效（若升级了 `ghostty-web` 版本需重跑 `pnpm build`） |
+| 技能安装行为 | 复制 `SKILL.md`、`scripts/subagent_ctl.py`（赋 `0755` 权限）与 `config/agents.default.json` | 创建软链指向 `packages/rex-superagent-skill` |
+| Agent 配置行为 | 安装包含 skill 时自动执行 `init-config` 初始化 `~/.rex-superagent/agents.json`；文件已存在则跳过保留 | 同复制模式；已有配置不受 `--force` 影响 |
+| 插件安装行为 | 复制 `plugin.json`、`assets`、`rules`、`sidecars`（含已同步的 `web/vendor/`）到 `~/.gemini/config/plugins/rex-superagent-ui`，自动排除 `node_modules`、`tests`、`.tmp`、`.temp`、`.git`、`.DS_Store`、`package-lock.json` | 创建软链 `~/.gemini/config/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-antigravity` |
+| 更新方式 | 仓库改代码后需重新运行并加 `--force` 覆盖（不覆盖用户 Agent 配置） | 改代码即时生效（若升级了 `ghostty-web` 版本需重跑 `pnpm build`） |
 | 对仓库的依赖 | 部署后完全独立，删除或移动本仓库不影响运行 | 依赖仓库路径保持不变 |
 
 ### 标准复制部署（推荐日常使用）
@@ -51,7 +52,8 @@ pnpm install:local
 默认安装位置：
 
 - 技能：`~/.agents/skills/rex-superagent`
-- 插件：`~/.gemini/config/plugins/rex-superagent-ui`
+- 插件：`~/.gemini/config/plugins/rex-superagent-ui`（仓库源目录为 `packages/rex-superagent-ui-antigravity`，本机必须保留 `rex-superagent-ui` 目录名，因为 `plugin.json` 的 `name` 与 `sidecar://rex-superagent-ui/rex_board/` 路由依赖此名）
+- Agent 配置：`~/.rex-superagent/agents.json`（首次自动从 `config/agents.default.json` 初始化；可通过 `REX_SUPERAGENT_CONFIG` 或 `--config-path` 覆写路径）
 
 为什么插件部署后不依赖仓库的 `node_modules`？
 
@@ -64,13 +66,14 @@ pnpm install:local
 pnpm install:link
 ```
 
-脚本会先同步 `packages/rex-superagent-ui/sidecars/rex_board/web/vendor/`，再在目标位置创建目录软链指向仓库中的包目录。
+脚本会先同步 `packages/rex-superagent-ui-antigravity/sidecars/rex_board/web/vendor/`，再在目标位置创建目录软链指向仓库中的包目录（其中插件软链名仍为 `rex-superagent-ui`，指向 `packages/rex-superagent-ui-antigravity`）。
 
-覆盖已有目录时的注意事项：
+覆盖已有目录与保护用户配置的注意事项：
 
-- 默认情况下，如果目标路径已存在非空目录、普通文件或指向其他路径的软链，`install.mjs` 会中止并报错，防止误删旧配置。
+- 默认情况下，如果技能或插件目标路径已存在非空目录、普通文件或指向其他路径的软链，`install.mjs` 会中止并报错，防止误删旧内容。
 - 在 `--link` 模式下，如果目标已经是同源软链（指向当前仓库对应包），脚本会自动跳过。
-- 需要用软链替换旧的复制目录（或用新复制覆盖旧目录）时，显式传入 `--force`：
+- 需要用软链替换旧的复制目录（或用新复制覆盖旧目录）时，显式传入 `--force`；**`--force` 仅覆盖技能/插件目录，绝不会覆盖已有的 `~/.rex-superagent/agents.json`**。
+- 只有明确想把用户 Agent 配置重置回默认模板时，才追加 `--reset-config`（仅在安装包含 skill 时生效）。
 
 ```sh
 # 经 pnpm 透传参数给 scripts/install.mjs 时需要加 --
@@ -78,9 +81,36 @@ pnpm install:link -- --force
 
 # 或直接调用脚本
 node ./scripts/install.mjs --link --force
+
+# 显式重置用户 Agent 配置为默认模板
+node ./scripts/install.mjs --only=skill --force --reset-config
 ```
 
-如果目标路径被解析为系统根目录 `/`、用户家目录 `~` 或当前仓库根目录，`install.mjs` 会直接拒绝操作。
+如果目标路径（技能、插件或配置文件）被解析为系统根目录 `/`、用户家目录 `~` 或当前仓库根目录，`install.mjs` 会直接拒绝操作。
+
+### 自定义 Agent 分工与模型配置
+
+`SKILL.md` 已改为配置驱动，主代理派发前以 `subagent_ctl.py agents --json` 为准。直接编辑 `~/.rex-superagent/agents.json` 即可按 Agent 维度做字段级覆盖（未写的字段自动继承技能内置的 `config/agents.default.json`）：
+
+```json
+{
+  "version": 1,
+  "agents": {
+    "codex": {
+      "default_model": "gpt-5.4",
+      "role": "局部复杂逻辑与高难度重构"
+    },
+    "pi": {
+      "avoid": "直接编写生产代码"
+    },
+    "deepseek-harness": {
+      "enabled": true
+    }
+  }
+}
+```
+
+如果配置文件写错（JSON 语法错误或字段类型不合法），控制器会在 stderr 打印告警并自动回退到默认配置，不会覆盖你的原始文件。
 
 ## 3. 自定义路径、局部安装与多客户端兼容
 
@@ -89,8 +119,10 @@ node ./scripts/install.mjs --link --force
 | 选项 | 说明 | 默认值 |
 | :--- | :--- | :--- |
 | `--link` | 使用软链模式安装 | 关闭（默认复制） |
-| `--force` | 允许覆盖已存在的目标文件、非空目录或异源软链 | 关闭 |
-| `--uninstall` | 卸载目标路径下的技能和/或插件 | 关闭 |
+| `--force` | 允许覆盖已存在的技能/插件目录或异源软链，但绝不重置已有用户 Agent 配置 | 关闭 |
+| `--config-path=<path>` | 自定义 Agent 配置路径（优先于 `REX_SUPERAGENT_CONFIG`，支持 `~/`） | `$REX_SUPERAGENT_CONFIG` 或 `~/.rex-superagent/agents.json` |
+| `--reset-config` | 显式将 Agent 配置重置为默认模板（仅在安装包含 skill 时生效） | 关闭 |
+| `--uninstall` | 卸载目标路径下的技能和/或插件（不会删除用户 `~/.rex-superagent/agents.json`） | 关闭 |
 | `--only=skill` / `--only=ui` | 仅安装或卸载其中一个包（也支持空格分隔 `--only skill`） | 两个都处理 |
 | `--skills-dir=<path>` | 自定义技能安装的父目录（支持 `~/`） | `~/.agents/skills` |
 | `--plugin-dir=<path>` | 自定义插件安装的父目录（支持 `~/`） | `~/.gemini/config/plugins` |
@@ -106,8 +138,8 @@ node ./scripts/install.mjs --dry-run
 # 只更新 UI 插件并覆盖已有目录
 node ./scripts/install.mjs --only=ui --force
 
-# 只安装技能到指定目录
-node ./scripts/install.mjs --only=skill --skills-dir=~/custom-skills --force
+# 只安装技能到指定目录，并将配置初始化到自定义路径
+node ./scripts/install.mjs --only=skill --skills-dir=~/custom-skills --config-path=~/custom-agents.json --force
 
 # 卸载默认位置的技能和插件
 pnpm uninstall:local
@@ -145,6 +177,7 @@ ln -s ~/.agents/skills/rex-superagent ~/.config/opencode/skills/rex-superagent
 | `REX_BIN` | `subagent_ctl.py`、`rex_board/main.mjs`、`test_ghostty_e2e.mjs` | 按 `PATH` 及标准 `RexServer` 路径自动探测 | 显式指定 `rex` CLI 可执行文件路径（支持 `~/`）。若指向不可执行路径，控制器会直接报错，`rex_board` 会标记 `rexAvailable: false` |
 | `REX_UNIX_SOCKET` | `rex_board/rex_rpc.mjs` | `~/Library/Application Support/rex/server.sock` | Rex Server Unix Socket 路径，用于直连 WebSocket RPC 与实时终端流。显式设为空字符串 `REX_UNIX_SOCKET=""` 可禁用 Socket RPC，强制回退到 `rex` CLI |
 | `REX_SUBAGENT_CTL` | `rex_board/main.mjs` | `~/.agents/skills/rex-superagent/scripts/subagent_ctl.py` | Sidecar 执行 `inspect` 和 `/api/action`（approve/send/interrupt/close）时调用的控制器脚本路径 |
+| `REX_SUPERAGENT_CONFIG` | `subagent_ctl.py`、`scripts/install.mjs` | `~/.rex-superagent/agents.json` | 用户自定义 Agent 路由与启动参数配置文件路径（支持 `~/`）。在安装器中优先级低于 `--config-path` |
 | `REX_SUPERAGENT_REGISTRY` | `subagent_ctl.py`、`rex_board/main.mjs` | `~/.local/state/rex-superagent/registry.json` | 技能与 UI 共享的受管任务状态注册表路径（记录 `conversation_id`、`done_file`、`task_summary` 等元数据） |
 | `ANTIGRAVITY_CONVERSATION_ID` | `subagent_ctl.py`、`rex_board/main.mjs` | 空字符串 | 当前对话 ID。`spawn`/`send` 未显式传 `--conv-id` 时自动读取并写入注册表；UI「当前对话」视图据此过滤任务 |
 | `ANTIGRAVITY_SIDECAR_WEB_PORT` | `rex_board/main.mjs` | 未设置 | 由 Antigravity 宿主注入。存在时以 `sidecar_sdk` 模式启动；未设置时必须传 `--standalone-port=<port>` |
@@ -167,13 +200,14 @@ pnpm test
 
 该命令会依次执行：
 
-- `packages/rex-superagent-skill`：`python3 -m py_compile scripts/subagent_ctl.py` 及 `--help` 退出码检查。
-- `packages/rex-superagent-ui`：`node ./tests/test_server.mjs`，覆盖 HTML 白名单清洗与 XSS 防护、Mock 发现与 ETag 缓存、`/api/*` 校验、RPC 协议流、独立进程启动，以及本机存在 `sidecar_sdk` 时的 SDK 集成检查。
+- `packages/rex-superagent-skill`：`python3 -m py_compile scripts/subagent_ctl.py`、`--help` 退出码校验，以及 `python3 -m unittest tests/test_subagent_ctl.py`（10 个用例，覆盖默认配置与路径覆盖、字段级合并、受管前缀、模型与 yolo 覆盖、禁用放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留/强制重置、非法与不可读配置回退）。
+- `packages/rex-superagent-ui-antigravity`：`node ./tests/test_server.mjs`（10 组测试，覆盖 HTML 白名单清洗与 XSS 防护、Rex 校验与 ETag 缓存、Mock 发现/并发/缓存、当前对话读取、控制器降级、`/api/capture` 截断、`/api/action` 参数安全、UUIDv7 排序、独立 CLI 启动，以及本机存在 `sidecar_sdk` 时的 SDK 集成检查）。
 
-### 5.2 检查已安装技能脚本
+### 5.2 检查已安装技能脚本与 Agent 配置
 
 ```sh
 python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py --help
+python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py agents --json
 python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py list --json
 ```
 
@@ -200,14 +234,14 @@ curl -I http://127.0.0.1:4319/vendor/ghostty-vt.wasm
 
 ### 5.4 浏览器 E2E 测试（按需）
 
-`packages/rex-superagent-ui/tests/test_ghostty_e2e.mjs` 需要真实运行的 Rex 会话与本机 Playwright，用来验证 `ghostty-web` WASM 加载、实时 VT 流、字号/主题联动、IME 输入、括号粘贴、滚轮回看与备用屏幕鼠标跟踪：
+`packages/rex-superagent-ui-antigravity/tests/test_ghostty_e2e.mjs` 需要真实运行的 Rex 会话与本机 Playwright，用来验证 `ghostty-web` WASM 加载、实时 VT 流、字号/主题联动、IME 输入、括号粘贴、滚轮回看与备用屏幕鼠标跟踪：
 
 ```sh
 REX_E2E_SESSION=session:<uuid> \
 REX_E2E_BLOCK_ID=block:<uuid> \
 REX_E2E_OTHER_BLOCK_ID=block:<uuid> \
 PLAYWRIGHT_CORE_PATH=/path/to/playwright-core/index.mjs \
-node packages/rex-superagent-ui/tests/test_ghostty_e2e.mjs
+node packages/rex-superagent-ui-antigravity/tests/test_ghostty_e2e.mjs
 ```
 
 测试过程中会在目标会话里创建一个临时 detached shell 块（`Cdx - Ghostty E2E Temp`）做交互验证，结束后自动关闭，不会向 `REX_E2E_BLOCK_ID` 对应的只读块写入任何内容。
@@ -242,10 +276,10 @@ node packages/rex-superagent-ui/tests/test_ghostty_e2e.mjs
 - 默认调试端口 `4319` 被占用时，直接指定其他端口或 `0`（自动分配空闲端口）：
 
 ```sh
-node packages/rex-superagent-ui/sidecars/rex_board/main.mjs --standalone-port=0
+node packages/rex-superagent-ui-antigravity/sidecars/rex_board/main.mjs --standalone-port=0
 ```
 
 ### 6. UI 提示 `ghostty-web` 资源 404 或安装时提示无法定位 `ghostty-web`
 
 - 未执行 `pnpm install` 时，`sync-vendor.mjs` 找不到 `ghostty-web` 包；先在仓库根目录运行 `pnpm install`，再运行 `pnpm build`。
-- 如果使用软链模式但忘了构建，确认 `packages/rex-superagent-ui/sidecars/rex_board/web/vendor/` 下同时存在 `ghostty-web.umd.cjs` 和 `ghostty-vt.wasm`。
+- 如果使用软链模式但忘了构建，确认 `packages/rex-superagent-ui-antigravity/sidecars/rex_board/web/vendor/` 下同时存在 `ghostty-web.umd.cjs` 和 `ghostty-vt.wasm`。

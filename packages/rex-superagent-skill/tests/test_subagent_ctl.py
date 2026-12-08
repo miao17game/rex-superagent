@@ -1,0 +1,267 @@
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = SKILL_ROOT / "scripts" / "subagent_ctl.py"
+MODULE_SPEC = importlib.util.spec_from_file_location("subagent_ctl", SCRIPT_PATH)
+controller = importlib.util.module_from_spec(MODULE_SPEC)
+MODULE_SPEC.loader.exec_module(controller)
+
+
+class AgentConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="rex-agent-config-")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.config_path = self.root / "config" / "agents.json"
+        self.environment = mock.patch.dict(os.environ, {
+            "REX_SUPERAGENT_CONFIG": str(self.config_path),
+            "HOME": str(self.root),
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
+    def write_config(self, agents, version=1):
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps({"version": version, "agents": agents}, ensure_ascii=False), encoding="utf-8")
+
+    def run_cli(self, *arguments):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *arguments],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result, json.loads(result.stdout)
+
+    def run_command(self, *arguments):
+        args = controller.build_parser().parse_args(arguments)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(args.func(args), 0)
+        return json.loads(output.getvalue())
+
+    def spawn(self, agent="codex", *arguments):
+        args = controller.build_parser().parse_args([
+            "spawn", "--agent", agent, "--cwd", str(self.root), "--topic", "Config Test", "--detached", "--json", *arguments,
+        ])
+        output = io.StringIO()
+        with (
+            mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}),
+            mock.patch.object(controller, "run_rex_json", return_value={"block_id": "block:test"}) as rex_call,
+            mock.patch.object(controller, "record_block_event_safe") as record_event,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(controller.cmd_spawn(args), 0)
+        result = json.loads(output.getvalue())
+        payload = json.loads(rex_call.call_args.args[0][-1])
+        self.assertEqual(payload["label"], result["label"])
+        self.assertEqual(payload["options"]["initial_input"], result["command"] + "\n")
+        self.assertEqual(record_event.call_args.kwargs["model"], result["model"])
+        return result
+
+    def test_default_load_and_agents_json(self):
+        template = json.loads((SKILL_ROOT / "config" / "agents.default.json").read_text(encoding="utf-8"))
+        self.assertEqual(controller.load_agent_specs(), template["agents"])
+        result, payload = self.run_cli("agents", "--json")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["config_path"], str(self.config_path))
+        self.assertFalse(payload["config_exists"])
+        self.assertEqual(payload["agents"], template["agents"])
+        self.assertEqual(len(payload["agents"]), 6)
+        self.assertFalse(payload["agents"]["deepseek-harness"]["enabled"])
+        self.assertFalse(payload["agents"]["antigravity"]["enabled"])
+        self.assertFalse(self.config_path.exists())
+        loaded = controller.load_agent_specs()
+        loaded["codex"]["cli"].append("changed")
+        self.assertEqual(controller.load_agent_specs(), template["agents"])
+
+    def test_default_home_path_and_environment_override(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("REX_SUPERAGENT_CONFIG")
+            expected = self.root / ".rex-superagent" / "agents.json"
+            self.assertEqual(controller.agent_config_path(), str(expected))
+            result = self.run_command("init-config", "--json")
+            self.assertEqual(result, {"status": "created", "path": str(expected)})
+        self.assertEqual(controller.agent_config_path(), str(self.config_path))
+        with mock.patch.dict(os.environ, {"REX_SUPERAGENT_CONFIG": "~/custom/agents.json"}):
+            self.assertEqual(controller.agent_config_path(), str(self.root / "custom" / "agents.json"))
+
+    def test_partial_overrides_merge_and_managed_labels(self):
+        overrides = {
+            "enabled": False,
+            "role": "用户指定的复杂重构",
+            "avoid": "用户禁止的任务",
+            "default_model": "custom/model",
+            "prefix": "Custom.+",
+        }
+        self.write_config({"codex": overrides})
+        specs = controller.load_agent_specs()
+        self.assertEqual(specs["codex"], {**controller.DEFAULT_AGENT_SPECS["codex"], **overrides})
+        self.assertEqual(specs["pi"], controller.DEFAULT_AGENT_SPECS["pi"])
+        self.assertEqual(specs["codex"]["cli"], controller.DEFAULT_AGENT_SPECS["codex"]["cli"])
+        _, payload = self.run_cli("agents", "--json")
+        self.assertTrue(payload["config_exists"])
+        self.assertEqual(payload["agents"], specs)
+        self.assertEqual(controller.format_managed_label("codex", "  Refactor  ", None), "Custom.+ - Refactor")
+        self.assertEqual(controller.format_managed_label("codex", None, "Custom.+ - Explicit"), "Custom.+ - Explicit")
+        self.assertTrue(controller.is_managed_name("codex", "Custom.+ - Refactor", "shell"))
+        self.assertTrue(controller.is_managed_name("codex", "Work", "Custom.+ - Refactor"))
+        self.assertFalse(controller.is_managed_name("codex", "Cdx - Refactor", "shell"))
+        self.assertFalse(controller.is_managed_name("codex", "CustomZZ - Refactor", "shell"))
+        self.assertFalse(controller.is_managed_name("codex", "Custom.+ - ", None))
+        self.assertFalse(controller.is_managed_name(None, "Custom.+ - Refactor", None))
+        with self.assertRaises(ValueError):
+            controller.format_managed_label("codex", None, "Cdx - OldPrefix")
+        with mock.patch.object(controller, "resolve_or_create_session") as session_lookup:
+            with self.assertRaisesRegex(RuntimeError, "disabled.*agents.json.*--allow-disabled"):
+                self.spawn()
+            session_lookup.assert_not_called()
+        result = self.spawn("codex", "--allow-disabled")
+        self.assertEqual(result["label"], "Custom.+ - Config Test")
+        self.assertEqual(result["model"], "custom/model")
+
+    def test_spawn_cli_model_and_yolo_overrides(self):
+        self.write_config({"codex": {
+            "cli": ["custom codex", "--custom", "value with spaces"],
+            "yolo_cli": ["custom codex", "--unsafe-custom"],
+            "model_flag": "--custom-model",
+            "default_model": "configured model",
+        }})
+        result = self.spawn()
+        self.assertEqual(shlex.split(result["command"]), ["custom codex", "--custom", "value with spaces", "--custom-model", "configured model"])
+        self.assertEqual(result["model"], "configured model")
+        result = self.spawn("codex", "--model", "explicit model")
+        self.assertEqual(shlex.split(result["command"])[-2:], ["--custom-model", "explicit model"])
+        self.assertEqual(result["model"], "explicit model")
+        result = self.spawn("codex", "--yolo")
+        self.assertEqual(shlex.split(result["command"]), ["custom codex", "--unsafe-custom", "--custom-model", "configured model"])
+        self.write_config({"codex": {"default_model": None}})
+        result = self.spawn()
+        self.assertEqual(shlex.split(result["command"]), controller.DEFAULT_AGENT_SPECS["codex"]["cli"])
+        self.assertEqual(result["model"], "default")
+        with self.assertRaisesRegex(ValueError, "--yolo is not supported"):
+            self.spawn("pi", "--yolo")
+
+    def test_disabled_agents_and_legacy_overrides(self):
+        for agent, flag in (("deepseek-harness", "--allow-dsh"), ("antigravity", "--allow-antigravity")):
+            with self.subTest(agent=agent):
+                with self.assertRaisesRegex(RuntimeError, flag):
+                    self.spawn(agent)
+                self.assertEqual(self.spawn(agent, flag)["agent_type"], agent)
+                self.assertEqual(self.spawn(agent, "--allow-disabled")["agent_type"], agent)
+                self.write_config({agent: {"enabled": True}})
+                self.assertEqual(self.spawn(agent)["agent_type"], agent)
+                self.write_config({})
+        self.write_config({"opencode": {"enabled": False}})
+        with self.assertRaisesRegex(RuntimeError, "--allow-disabled"):
+            self.spawn("opencode", "--allow-dsh", "--allow-antigravity")
+        self.assertEqual(self.spawn("opencode", "--allow-disabled")["agent_type"], "opencode")
+        self.assertEqual(controller.normalize_agent("dsh"), "deepseek-harness")
+        self.assertEqual(controller.normalize_agent("claude"), "claude-code")
+
+    def test_complete_custom_agent(self):
+        spec = copy.deepcopy(controller.DEFAULT_AGENT_SPECS["opencode"])
+        spec.update({"prefix": "Extra", "cli": ["extra-agent"], "enabled": False})
+        self.write_config({"extra-agent": spec})
+        self.assertEqual(controller.load_agent_specs()["extra-agent"], spec)
+        self.assertEqual(controller.normalize_agent("extra-agent"), "extra-agent")
+        self.assertTrue(controller.is_managed_name("extra-agent", "Extra - Task", None))
+        with self.assertRaisesRegex(RuntimeError, "--allow-disabled"):
+            self.spawn("extra-agent")
+        self.assertEqual(self.spawn("extra-agent", "--allow-disabled")["command"], "extra-agent")
+
+    def test_spawn_defaults_to_visible_window_and_requires_detached_flag_for_background(self):
+        args = controller.build_parser().parse_args([
+            "spawn", "--agent", "codex", "--cwd", str(self.root), "--topic", "Visible Tab", "--json",
+        ])
+        output = io.StringIO()
+        with (
+            mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}),
+            mock.patch.object(controller, "run_rex_json", return_value={"window_id": "window:test", "block_ids": ["block:test"]}) as rex_call,
+            mock.patch.object(controller, "send_prompt_to_block") as send_prompt,
+            mock.patch.object(controller, "record_block_event_safe"),
+            mock.patch.object(controller.time, "sleep"),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(controller.cmd_spawn(args), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["placement"], "placed")
+        self.assertEqual(result["window_id"], "window:test")
+        self.assertEqual(rex_call.call_args.args[0][:3], ["window", "new", "-s"])
+        send_prompt.assert_called_once()
+
+    def test_init_config_preserves_existing_until_force(self):
+        _, created = self.run_cli("init-config", "--json")
+        self.assertEqual(created, {"status": "created", "path": str(self.config_path)})
+        original = b'{"version":1,"agents":{"codex":{"role":"custom"}}}\n'
+        self.config_path.write_bytes(original)
+        _, skipped = self.run_cli("init-config", "--json")
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(self.config_path.read_bytes(), original)
+        _, reset = self.run_cli("init-config", "--force", "--json")
+        self.assertEqual(reset["status"], "created")
+        self.assertEqual(json.loads(self.config_path.read_text()), controller.DEFAULT_AGENT_CONFIG)
+        other_path = self.root / "other" / "agents.json"
+        _, explicit = self.run_cli("init-config", "--path", str(other_path), "--json")
+        self.assertEqual(explicit, {"status": "created", "path": str(other_path)})
+
+    def test_invalid_config_warns_falls_back_and_preserves_bytes(self):
+        invalid_contents = [
+            b"{broken json", b"\xff", b"[]", b"null", b'{}',
+            b'{"version":2,"agents":{}}', b'{"version":true,"agents":{}}',
+            b'{"agents":[]}', b'{"agents":{"codex":null}}',
+            b'{"agents":{"codex":{"enabled":"false"}}}',
+            b'{"agents":{"codex":{"prefix":""}}}',
+            b'{"agents":{"codex":{"role":[]}}}',
+            b'{"agents":{"codex":{"avoid":null}}}',
+            b'{"agents":{"codex":{"cli":"codex"}}}',
+            b'{"agents":{"codex":{"cli":[]}}}',
+            b'{"agents":{"codex":{"cli":["codex",2]}}}',
+            b'{"agents":{"codex":{"yolo_cli":false}}}',
+            b'{"agents":{"codex":{"model_flag":null}}}',
+            b'{"agents":{"codex":{"default_model":42}}}',
+        ]
+        self.config_path.parent.mkdir(parents=True)
+        for original in invalid_contents:
+            with self.subTest(content=original):
+                self.config_path.write_bytes(original)
+                warnings = io.StringIO()
+                with contextlib.redirect_stderr(warnings):
+                    self.assertEqual(controller.load_agent_specs(), controller.DEFAULT_AGENT_SPECS)
+                self.assertIn("Warning:", warnings.getvalue())
+                self.assertIn(str(self.config_path), warnings.getvalue())
+                self.assertIn("falling back to defaults", warnings.getvalue())
+                self.assertEqual(self.config_path.read_bytes(), original)
+        result, payload = self.run_cli("agents", "--json")
+        self.assertIn("Warning:", result.stderr)
+        self.assertEqual(payload["agents"], controller.DEFAULT_AGENT_SPECS)
+        self.assertTrue(payload["config_exists"])
+        _, skipped = self.run_cli("init-config", "--json")
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertEqual(self.config_path.read_bytes(), invalid_contents[-1])
+
+    def test_unreadable_config_falls_back_without_writes(self):
+        self.config_path.mkdir(parents=True)
+        warnings = io.StringIO()
+        with contextlib.redirect_stderr(warnings):
+            self.assertEqual(controller.load_agent_specs(), controller.DEFAULT_AGENT_SPECS)
+        self.assertIn("Warning:", warnings.getvalue())
+        self.assertTrue(self.config_path.is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main()

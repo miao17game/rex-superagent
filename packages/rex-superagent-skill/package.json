@@ -4,6 +4,6 @@
   "private": true,
   "description": "Rex Superagent orchestration skill and Python subagent controller.",
   "scripts": {
-    "test": "python3 -m py_compile scripts/subagent_ctl.py && python3 scripts/subagent_ctl.py --help > /dev/null"
+    "test": "python3 -m py_compile scripts/subagent_ctl.py && python3 scripts/subagent_ctl.py --help > /dev/null && python3 -m unittest tests/test_subagent_ctl.py"
   }
 }

@@ -10,7 +10,7 @@ importers:
 
   packages/rex-superagent-skill: {}
 
-  packages/rex-superagent-ui:
+  packages/rex-superagent-ui-antigravity:
     dependencies:
       ghostty-web:
         specifier: ^0.4.0
