@@ -44,11 +44,11 @@ rex-superagent/
 
 | 类别 | 依赖项 | 最低要求 / 说明 | 用途 |
 | :--- | :--- | :--- | :--- |
-| 运行平台 | macOS | Apple Silicon / Intel（Rex Server 所在平台） | 运行 Rex 终端、Unix Socket 通信与 Antigravity App |
+| 运行平台 | macOS / Linux | macOS（Apple Silicon / Intel）与 Linux（含 headless / systemd `--user` 服务模式） | 运行 Rex Server、Unix Socket 通信与 Antigravity |
 | Node.js | `node` | `>= 20.0.0`（见根 `package.json` `engines`） | 运行安装脚本、`rex_board` Sidecar 后端与测试 |
 | 包管理器 | `pnpm` | `>= 9.0.0`（见根 `package.json` `engines`） | 管理 Monorepo workspace 依赖与批量脚本 |
-| Python | `python3` | `>= 3.10`（仅使用标准库，无需 pip 安装依赖） | 运行 `subagent_ctl.py` 控制器 |
-| 核心终端 | Rex 终端与 `rex` CLI | 默认按 `REX_BIN` -> `PATH` -> `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/{Current,*}/.../rex` -> `~/.local/bin` / `/opt/homebrew/bin` / `/usr/local/bin` 探测；Socket 默认为 `~/Library/Application Support/rex/server.sock`（可用 `REX_UNIX_SOCKET` 覆盖） | 托管子代理 PTY、会话/块管理与实时 VT 流 |
+| Python | `python3` | `>= 3.7`（仅使用标准库，无需 pip 安装依赖） | 运行 `subagent_ctl.py` 控制器及测试 |
+| 核心终端 | Rex 终端与 `rex` CLI | CLI 按 `REX_BIN` -> `PATH` -> 平台默认路径（macOS `RexServer/Versions/{Current,*}/.../rex` + `~/.local/bin` / `/opt/homebrew/bin` / `/usr/local/bin`；Linux `~/.local/bin` / `/usr/local/bin` / `/usr/bin` / `/bin`）探测；Socket 按 `REX_UNIX_SOCKET` -> `$REX_RUNTIME_DIR/server.sock` -> macOS `~/Library/Application Support/rex/server.sock` / Linux `$XDG_RUNTIME_DIR/rex/server.sock` -> `/run/user/<uid>/rex/server.sock` -> `/run/rex/server.sock` 探测 | 托管子代理 PTY、会话/块管理与实时 VT 流 |
 | 宿主应用 | Antigravity App | 提供插件托管与 `sidecar_sdk`（内置于宿主环境） | 挂载 `rex-superagent-ui` 辅助小窗与侧边栏 |
 | CLI Subagent | `opencode` / `codex` / `claude` / `pi` | 按实际需要安装对应 CLI 并确保在终端 `PATH` 可执行；`dsh`（`deepseek-harness`）和 `agy`（`antigravity`）默认禁用 | 作为被编排的子代理进程运行在 Rex 块中 |
 | 前端依赖 | `ghostty-web` | `^0.4.0`（声明于 `packages/rex-superagent-ui-antigravity/package.json`） | 提供 WASM 终端内核与 Canvas 渲染，构建时同步进 `web/vendor/`，部署后零 `node_modules` 依赖 |

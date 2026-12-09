@@ -149,32 +149,43 @@ def _rex_fallback_candidates() -> list[str]:
     # Never include /Applications/Rex.app/Contents/MacOS/Rex: it is the GUI app,
     # and on case-insensitive APFS matching ".../rex" launches the GUI instead of the CLI.
     home = os.path.expanduser("~")
-    versions_root = os.path.join(
-        home,
-        "Library",
-        "Application Support",
-        "com.superlogical.rex",
-        "RexServer",
-        "Versions",
-    )
-    rel_cli = os.path.join("Rex Server.app", "Contents", "MacOS", "rex")
-    candidates = [os.path.join(versions_root, "Current", rel_cli)]
+    candidates: list[str] = []
+    if sys.platform == "darwin":
+        versions_root = os.path.join(
+            home,
+            "Library",
+            "Application Support",
+            "com.superlogical.rex",
+            "RexServer",
+            "Versions",
+        )
+        rel_cli = os.path.join("Rex Server.app", "Contents", "MacOS", "rex")
+        candidates.append(os.path.join(versions_root, "Current", rel_cli))
 
-    if os.path.isdir(versions_root):
-        try:
-            entries = [e for e in os.listdir(versions_root) if e != "Current"]
-        except OSError:
-            entries = []
-        for entry in sorted(entries, key=_version_sort_key, reverse=True):
-            candidates.append(os.path.join(versions_root, entry, rel_cli))
+        if os.path.isdir(versions_root):
+            try:
+                entries = [e for e in os.listdir(versions_root) if e != "Current"]
+            except OSError:
+                entries = []
+            for entry in sorted(entries, key=_version_sort_key, reverse=True):
+                candidates.append(os.path.join(versions_root, entry, rel_cli))
 
-    candidates.extend(
-        [
-            os.path.join(home, ".local", "bin", "rex"),
-            "/opt/homebrew/bin/rex",
-            "/usr/local/bin/rex",
-        ]
-    )
+        candidates.extend(
+            [
+                os.path.join(home, ".local", "bin", "rex"),
+                "/opt/homebrew/bin/rex",
+                "/usr/local/bin/rex",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                os.path.join(home, ".local", "bin", "rex"),
+                "/usr/local/bin/rex",
+                "/usr/bin/rex",
+                "/bin/rex",
+            ]
+        )
     return candidates
 
 
@@ -1856,8 +1867,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Missing/invalid user config falls back to the bundled config/agents.default.json.\n"
             "Use agents --json before dispatch; init-config creates defaults without overwriting existing files.\n\n"
             "Rex CLI lookup order:\n"
-            "  REX_BIN -> PATH -> ~/Library/Application Support/com.superlogical.rex/RexServer/Versions/{Current,*}\n"
-            "  -> ~/.local/bin -> /opt/homebrew/bin -> /usr/local/bin\n\n"
+            "  REX_BIN -> PATH -> macOS RexServer/Versions/{Current,*} -> ~/.local/bin -> system bin dirs\n\n"
             "Session resolution order (list/spawn/stop --all):\n"
             "  1. --session\n"
             "  2. Explicit --cwd match against existing sessions (including parent git repo root)\n"

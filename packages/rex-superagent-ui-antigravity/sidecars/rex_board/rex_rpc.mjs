@@ -4,7 +4,6 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-const DEFAULT_SOCKET = path.join(os.homedir(), 'Library/Application Support/rex/server.sock');
 const MAX_CHUNKS_BYTES = 512 * 1024;
 const STREAM_IDLE_MS = 25_000;
 
@@ -13,15 +12,67 @@ export function ensurePrefix(value, kind) {
   return value.startsWith(`${kind}:`) ? value : `${kind}:${value}`;
 }
 
-export async function resolveRexSocketPath() {
-  if (process.env.REX_UNIX_SOCKET === '') return null;
-  const candidate = process.env.REX_UNIX_SOCKET || DEFAULT_SOCKET;
-  try {
-    const info = await stat(candidate);
-    return info.isSocket() ? candidate : null;
-  } catch {
-    return null;
+function getClientPlatform() {
+  switch (process.platform) {
+    case 'darwin':
+      return 'macos';
+    case 'linux':
+      return 'linux';
+    case 'win32':
+      return 'windows';
+    case 'freebsd':
+      return 'freebsd';
+    default:
+      return 'other';
   }
+}
+
+export function getDefaultRexSocketCandidates({
+  platform = process.platform,
+  env = process.env,
+  homedir = os.homedir(),
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
+} = {}) {
+  const candidates = [];
+  if (env.REX_RUNTIME_DIR) {
+    candidates.push(path.join(env.REX_RUNTIME_DIR, 'server.sock'));
+  }
+  if (platform === 'darwin') {
+    candidates.push(path.join(homedir, 'Library/Application Support/rex/server.sock'));
+  }
+  if (env.XDG_RUNTIME_DIR) {
+    candidates.push(path.join(env.XDG_RUNTIME_DIR, 'rex', 'server.sock'));
+  }
+  if (platform === 'linux' || platform === 'freebsd') {
+    if (Number.isInteger(uid) && uid >= 0) {
+      candidates.push(`/run/user/${uid}/rex/server.sock`);
+    }
+    candidates.push('/run/rex/server.sock');
+    if (platform === 'freebsd') {
+      candidates.push('/var/run/rex/server.sock');
+    }
+  }
+  return [...new Set(candidates)];
+}
+
+export async function resolveRexSocketPath({
+  platform = process.platform,
+  env = process.env,
+  homedir = os.homedir(),
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
+  statFn = stat,
+} = {}) {
+  if (env.REX_UNIX_SOCKET === '') return null;
+  const candidates = env.REX_UNIX_SOCKET
+    ? [env.REX_UNIX_SOCKET]
+    : getDefaultRexSocketCandidates({ platform, env, homedir, uid });
+  for (const candidate of candidates) {
+    try {
+      const info = await statFn(candidate);
+      if (info.isSocket()) return candidate;
+    } catch {}
+  }
+  return null;
 }
 
 function connectUnixWs(socketPath, reqPath, subprotocol) {
@@ -262,7 +313,7 @@ export function createRexRpc({ socketPath }) {
       ws.sendText(JSON.stringify({
         type: 'hello',
         api_revision: 24,
-        client: { kind: 'other', platform: 'macos', name: 'rex-superagent-board', version: '0.2.0' },
+        client: { kind: 'other', platform: getClientPlatform(), name: 'rex-superagent-board', version: '0.2.0' },
       }));
 
       await welcomePromise;

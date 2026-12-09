@@ -13,14 +13,16 @@ node -v
 # 检查 pnpm（要求 >= 9.0.0）
 pnpm -v
 
-# 检查 Python 3（要求 >= 3.10，仅使用标准库）
+# 检查 Python 3（要求 >= 3.7，仅使用标准库）
 python3 --version
 
-# 检查 Rex CLI 是否可用，或检查默认 RexServer 目录是否存在
+# 检查 Rex CLI 是否可用（macOS 也可查 RexServer 目录，Linux 通常位于 PATH /usr/bin 或 ~/.local/bin）
 command -v rex || ls -l "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
 
-# 检查 Rex Server Unix Socket 是否就绪（运行 Rex 后自动创建）
-ls -l "$HOME/Library/Application Support/rex/server.sock"
+# 检查 Rex Server Unix Socket 是否就绪（macOS 与 Linux 默认路径不同）
+ls -l "${REX_RUNTIME_DIR:-$HOME/Library/Application Support/rex}/server.sock" 2>/dev/null \
+  || ls -l "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rex/server.sock" 2>/dev/null \
+  || ls -l /run/rex/server.sock
 ```
 
 如果是首次拉取仓库，先在根目录安装依赖：
@@ -175,7 +177,7 @@ ln -s ~/.agents/skills/rex-superagent ~/.config/opencode/skills/rex-superagent
 | 环境变量 | 读取方 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `REX_BIN` | `subagent_ctl.py`、`rex_board/main.mjs`、`test_ghostty_e2e.mjs` | 按 `PATH` 及标准 `RexServer` 路径自动探测 | 显式指定 `rex` CLI 可执行文件路径（支持 `~/`）。若指向不可执行路径，控制器会直接报错，`rex_board` 会标记 `rexAvailable: false` |
-| `REX_UNIX_SOCKET` | `rex_board/rex_rpc.mjs` | `~/Library/Application Support/rex/server.sock` | Rex Server Unix Socket 路径，用于直连 WebSocket RPC 与实时终端流。显式设为空字符串 `REX_UNIX_SOCKET=""` 可禁用 Socket RPC，强制回退到 `rex` CLI |
+| `REX_UNIX_SOCKET` | `rex_board/rex_rpc.mjs` | 按 `$REX_RUNTIME_DIR/server.sock`、macOS `~/Library/Application Support/rex/server.sock`、Linux `$XDG_RUNTIME_DIR/rex/server.sock` -> `/run/user/<uid>/rex/server.sock` -> `/run/rex/server.sock` 依次探测 | Rex Server Unix Socket 路径，用于直连 WebSocket RPC 与实时终端流。显式设为空字符串 `REX_UNIX_SOCKET=""` 可禁用 Socket RPC，强制回退到 `rex` CLI |
 | `REX_SUBAGENT_CTL` | `rex_board/main.mjs` | `~/.agents/skills/rex-superagent/scripts/subagent_ctl.py` | Sidecar 执行 `inspect` 和 `/api/action`（approve/send/interrupt/close）时调用的控制器脚本路径 |
 | `REX_SUPERAGENT_CONFIG` | `subagent_ctl.py`、`scripts/install.mjs` | `~/.rex-superagent/agents.json` | 用户自定义 Agent 路由与启动参数配置文件路径（支持 `~/`）。在安装器中优先级低于 `--config-path` |
 | `REX_SUPERAGENT_REGISTRY` | `subagent_ctl.py`、`rex_board/main.mjs` | `~/.local/state/rex-superagent/registry.json` | 技能与 UI 共享的受管任务状态注册表路径（记录 `conversation_id`、`done_file`、`task_summary` 等元数据） |
@@ -256,7 +258,9 @@ node packages/rex-superagent-ui-antigravity/tests/test_ghostty_e2e.mjs
 
 ### 2. Unix Socket 无法连接，终端退化为定时抓取而非实时流
 
-- 检查 `~/Library/Application Support/rex/server.sock` 是否存在且为 socket 文件；如果 Rex Server 未运行，先打开 Rex。
+- 确认对应平台的默认 Socket 是否存在且为 socket 文件（若 Rex Server 未运行，先启动 Rex 或检查 `systemctl --user status rex.socket`）：
+  - macOS：`~/Library/Application Support/rex/server.sock`
+  - Linux：`${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rex/server.sock` 或 `/run/rex/server.sock`（若设置了 `REX_RUNTIME_DIR`，则为 `$REX_RUNTIME_DIR/server.sock`）
 - 如果在沙箱化命令环境中运行 `subagent_ctl.py` 时无法访问本地 Rex socket，需要按技能提示在放行沙箱权限后执行。
 - 如果你的 Rex Server 使用了自定义 socket 路径，通过 `REX_UNIX_SOCKET=/path/to/server.sock` 指定；如果怀疑是 RPC 协议问题，可临时设 `REX_UNIX_SOCKET=""` 验证是否能退回 CLI 抓取模式。
 

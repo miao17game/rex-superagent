@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBackend, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../sidecars/rex_board/main.mjs';
+import { getDefaultRexSocketCandidates, resolveRexSocketPath } from '../sidecars/rex_board/rex_rpc.mjs';
 
 const require = createRequire(import.meta.url);
 const TEST_PATH = fileURLToPath(import.meta.url);
@@ -209,6 +210,45 @@ async function runTests() {
       assert.equal(sanitizeTerminalHtml(sanitized), sanitized, `Sanitizer must be stable: ${payload}`);
     }
     assert.equal(sanitizeTerminalHtml(null), '');
+  });
+
+  await test('Rex socket path resolution supports macOS, Linux XDG/uid/system fallbacks, and explicit overrides', async () => {
+    assert.deepEqual(
+      getDefaultRexSocketCandidates({ platform: 'darwin', env: {}, homedir: '/Users/demo', uid: 501 }),
+      ['/Users/demo/Library/Application Support/rex/server.sock'],
+    );
+    assert.deepEqual(
+      getDefaultRexSocketCandidates({
+        platform: 'linux',
+        env: { REX_RUNTIME_DIR: '/custom/rex-rt', XDG_RUNTIME_DIR: '/run/user/1001' },
+        homedir: '/home/demo',
+        uid: 1001,
+      }),
+      ['/custom/rex-rt/server.sock', '/run/user/1001/rex/server.sock', '/run/rex/server.sock'],
+    );
+    assert.deepEqual(
+      getDefaultRexSocketCandidates({ platform: 'linux', env: {}, homedir: '/home/demo', uid: 1001 }),
+      ['/run/user/1001/rex/server.sock', '/run/rex/server.sock'],
+    );
+    assert.equal(await resolveRexSocketPath({ platform: 'linux', env: { REX_UNIX_SOCKET: '' }, uid: 1001, statFn: async () => ({ isSocket: () => true }) }), null);
+    assert.equal(
+      await resolveRexSocketPath({
+        platform: 'linux',
+        env: {},
+        uid: 1001,
+        statFn: async p => ({ isSocket: () => p === '/run/user/1001/rex/server.sock' }),
+      }),
+      '/run/user/1001/rex/server.sock',
+    );
+    assert.equal(
+      await resolveRexSocketPath({
+        platform: 'linux',
+        env: { REX_UNIX_SOCKET: '/tmp/custom.sock' },
+        uid: 1001,
+        statFn: async p => ({ isSocket: () => p === '/tmp/custom.sock' }),
+      }),
+      '/tmp/custom.sock',
+    );
   });
 
   await test('Rex override validation and empty HTTP board/etag', async () => {

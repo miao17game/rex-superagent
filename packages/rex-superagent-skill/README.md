@@ -11,7 +11,7 @@ packages/rex-superagent-skill/
 ├── config/
 │   └── agents.default.json       # 默认 Agent 分工、前缀、启用状态与 CLI 参数模板
 ├── scripts/
-│   └── subagent_ctl.py           # Python >= 3.10 控制器（零第三方依赖）
+│   └── subagent_ctl.py           # Python >= 3.7 控制器（零第三方依赖）
 ├── tests/
 │   └── test_subagent_ctl.py      # Python unittest（10 个用例）
 └── README.md
@@ -68,13 +68,12 @@ python3 -m py_compile scripts/subagent_ctl.py \
 
 ### Rex CLI 探测顺序
 
-`subagent_ctl.py` 按以下顺序查找 `rex` CLI（显式排除 `/Applications/Rex.app/Contents/MacOS/Rex` 桌面程序）：
+`subagent_ctl.py` 按以下顺序查找 `rex` CLI（macOS 显式排除 `/Applications/Rex.app/Contents/MacOS/Rex` 桌面程序）：
 
 1. 环境变量 `REX_BIN`
 2. 系统 `PATH`
-3. `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`
-4. `Versions/*` 下其他版本（按版本号降序）
-5. `~/.local/bin/rex` -> `/opt/homebrew/bin/rex` -> `/usr/local/bin/rex`
+3. macOS：`~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` 及 `Versions/*`（按版本号降序） -> `~/.local/bin/rex` -> `/opt/homebrew/bin/rex` -> `/usr/local/bin/rex`
+4. Linux / 其他 POSIX：`~/.local/bin/rex` -> `/usr/local/bin/rex` -> `/usr/bin/rex` -> `/bin/rex`
 
 ### 会话解析顺序
 

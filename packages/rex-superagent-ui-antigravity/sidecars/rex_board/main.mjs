@@ -75,14 +75,18 @@ export async function resolveRexBin() {
     return await executable(candidate) ? candidate : null;
   }
   const candidates = (process.env.PATH || '').split(path.delimiter).filter(Boolean).map(directory => path.join(directory, 'rex'));
-  const versions = path.join(os.homedir(), 'Library/Application Support/com.superlogical.rex/RexServer/Versions');
-  const relative = 'Rex Server.app/Contents/MacOS/rex';
-  candidates.push(path.join(versions, 'Current', relative));
-  try {
-    const entries = (await readdir(versions)).filter(entry => entry !== 'Current').sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
-    candidates.push(...entries.map(entry => path.join(versions, entry, relative)));
-  } catch {}
-  candidates.push(path.join(os.homedir(), '.local/bin/rex'), '/opt/homebrew/bin/rex', '/usr/local/bin/rex');
+  if (process.platform === 'darwin') {
+    const versions = path.join(os.homedir(), 'Library/Application Support/com.superlogical.rex/RexServer/Versions');
+    const relative = 'Rex Server.app/Contents/MacOS/rex';
+    candidates.push(path.join(versions, 'Current', relative));
+    try {
+      const entries = (await readdir(versions)).filter(entry => entry !== 'Current').sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+      candidates.push(...entries.map(entry => path.join(versions, entry, relative)));
+    } catch {}
+    candidates.push(path.join(os.homedir(), '.local/bin/rex'), '/opt/homebrew/bin/rex', '/usr/local/bin/rex');
+  } else {
+    candidates.push(path.join(os.homedir(), '.local/bin/rex'), '/usr/local/bin/rex', '/usr/bin/rex', '/bin/rex');
+  }
   for (const candidate of candidates) {
     if (await executable(candidate)) return candidate;
   }

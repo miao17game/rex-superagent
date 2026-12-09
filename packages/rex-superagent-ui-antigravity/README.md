@@ -51,7 +51,7 @@ packages/rex-superagent-ui-antigravity/
 
 ### 与 Rex 的通信方式
 
-- 优先通过 `rex_rpc.mjs` 直连 Rex Server 的 Unix Domain Socket（默认 `~/Library/Application Support/rex/server.sock`，可通过 `REX_UNIX_SOCKET` 覆盖或设为空字符串禁用）。控制通道走 `/api/control`（子协议 `rex.control.v1`），实时终端数据走 `data.connect` 签发 ticket 后的 `/api/data`（子协议 `rex.data.terminal.v1`），空闲流 25 秒自动回收，单流缓冲上限 512 KB。
+- 优先通过 `rex_rpc.mjs` 直连 Rex Server 的 Unix Domain Socket：未设置 `REX_UNIX_SOCKET` 时，依次探测 `$REX_RUNTIME_DIR/server.sock`、macOS `~/Library/Application Support/rex/server.sock`、Linux `$XDG_RUNTIME_DIR/rex/server.sock` -> `/run/user/<uid>/rex/server.sock` -> `/run/rex/server.sock`（可通过 `REX_UNIX_SOCKET` 显式覆盖或设为空字符串禁用）。控制通道走 `/api/control`（子协议 `rex.control.v1`），实时终端数据走 `data.connect` 签发 ticket 后的 `/api/data`（子协议 `rex.data.terminal.v1`），空闲流 25 秒自动回收，单流缓冲上限 512 KB。
 - Socket 不可用时，自动回退到调用 `rex` CLI（探测规则与 `subagent_ctl.py` 一致，支持 `REX_BIN` 覆盖）。
 - 发现与状态检查采用 3 秒 TTL 缓存（开启 `staleWhileRevalidate`）和最大并发 4 的子进程队列；当 `subagent_ctl.py`（默认路径可用 `REX_SUBAGENT_CTL` 覆盖）不可用时，自动退化为直接调用 `rex block call process/title` 和 `rex capture`。
 

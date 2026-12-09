@@ -58,18 +58,16 @@ class AgentConfigTests(unittest.TestCase):
             "spawn", "--agent", agent, "--cwd", str(self.root), "--topic", "Config Test", "--detached", "--json", *arguments,
         ])
         output = io.StringIO()
-        with (
-            mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}),
-            mock.patch.object(controller, "run_rex_json", return_value={"block_id": "block:test"}) as rex_call,
-            mock.patch.object(controller, "record_block_event_safe") as record_event,
-            contextlib.redirect_stdout(output),
-        ):
+        with mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}), \
+                mock.patch.object(controller, "run_rex_json", return_value={"block_id": "block:test"}) as rex_call, \
+                mock.patch.object(controller, "record_block_event_safe") as record_event, \
+                contextlib.redirect_stdout(output):
             self.assertEqual(controller.cmd_spawn(args), 0)
         result = json.loads(output.getvalue())
-        payload = json.loads(rex_call.call_args.args[0][-1])
+        payload = json.loads(rex_call.call_args[0][0][-1])
         self.assertEqual(payload["label"], result["label"])
         self.assertEqual(payload["options"]["initial_input"], result["command"] + "\n")
-        self.assertEqual(record_event.call_args.kwargs["model"], result["model"])
+        self.assertEqual(record_event.call_args[1]["model"], result["model"])
         return result
 
     def test_default_load_and_agents_json(self):
@@ -189,19 +187,17 @@ class AgentConfigTests(unittest.TestCase):
             "spawn", "--agent", "codex", "--cwd", str(self.root), "--topic", "Visible Tab", "--json",
         ])
         output = io.StringIO()
-        with (
-            mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}),
-            mock.patch.object(controller, "run_rex_json", return_value={"window_id": "window:test", "block_ids": ["block:test"]}) as rex_call,
-            mock.patch.object(controller, "send_prompt_to_block") as send_prompt,
-            mock.patch.object(controller, "record_block_event_safe"),
-            mock.patch.object(controller.time, "sleep"),
-            contextlib.redirect_stdout(output),
-        ):
+        with mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}), \
+                mock.patch.object(controller, "run_rex_json", return_value={"window_id": "window:test", "block_ids": ["block:test"]}) as rex_call, \
+                mock.patch.object(controller, "send_prompt_to_block") as send_prompt, \
+                mock.patch.object(controller, "record_block_event_safe"), \
+                mock.patch.object(controller.time, "sleep"), \
+                contextlib.redirect_stdout(output):
             self.assertEqual(controller.cmd_spawn(args), 0)
         result = json.loads(output.getvalue())
         self.assertEqual(result["placement"], "placed")
         self.assertEqual(result["window_id"], "window:test")
-        self.assertEqual(rex_call.call_args.args[0][:3], ["window", "new", "-s"])
+        self.assertEqual(rex_call.call_args[0][0][:3], ["window", "new", "-s"])
         send_prompt.assert_called_once()
 
     def test_init_config_preserves_existing_until_force(self):
