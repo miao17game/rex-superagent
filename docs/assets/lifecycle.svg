@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 236" fill="none" role="img" aria-label="Rex Superagent Orchestration Lifecycle">
+  <defs>
+    <linearGradient id="lbg" x1="0" y1="0" x2="960" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D1017"/>
+      <stop offset="100%" stop-color="#121622"/>
+    </linearGradient>
+    <linearGradient id="rex-line" x1="40" y1="0" x2="920" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1CE2FF"/>
+      <stop offset="35%" stop-color="#B04BFF"/>
+      <stop offset="70%" stop-color="#FA3D73"/>
+      <stop offset="100%" stop-color="#FFE01B"/>
+    </linearGradient>
+    <marker id="step-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="958" height="234" rx="18" fill="url(#lbg)" stroke="#262D40" stroke-width="1.5"/>
+  <rect x="40" y="1" width="880" height="2.5" rx="1.25" fill="url(#rex-line)" opacity="0.85"/>
+
+  <text x="40" y="34" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11" font-weight="700" letter-spacing="1.6">ORCHESTRATION &amp; COMPLETION CONTRACT</text>
+  <text x="920" y="34" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Zero false-idle wakeups · Full human-in-the-loop control</text>
+
+  <!-- Step 1 -->
+  <rect x="40" y="54" width="204" height="154" rx="12" fill="#151A26" stroke="#2B3750" stroke-width="1.2"/>
+  <rect x="56" y="70" width="32" height="20" rx="6" fill="#1CE2FF" fill-opacity="0.16"/>
+  <text x="72" y="84" text-anchor="middle" fill="#67E8F9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">01</text>
+  <text x="98" y="84" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Route &amp; Reuse</text>
+  <text x="56" y="112" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">agents --json</text>
+  <text x="56" y="130" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">list --json</text>
+  <text x="56" y="156" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">Match task to specialist</text>
+  <text x="56" y="173" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">role; reuse idle blocks or</text>
+  <text x="56" y="190" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">spawn detached PTYs.</text>
+
+  <path d="M 244 131 L 262 131" stroke="#64748B" stroke-width="1.6" marker-end="url(#step-arrow)"/>
+
+  <!-- Step 2 -->
+  <rect x="266" y="54" width="204" height="154" rx="12" fill="#151A26" stroke="#363156" stroke-width="1.2"/>
+  <rect x="282" y="70" width="32" height="20" rx="6" fill="#B04BFF" fill-opacity="0.18"/>
+  <text x="298" y="84" text-anchor="middle" fill="#D8B4FE" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">02</text>
+  <text x="324" y="84" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Dispatch Contract</text>
+  <text x="282" y="112" fill="#E9D5FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">spawn / send --auto-done</text>
+  <text x="282" y="130" fill="#E9D5FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">--detached</text>
+  <text x="282" y="156" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">Appends Completion Contract</text>
+  <text x="282" y="173" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">&amp; stages long prompts safely</text>
+  <text x="282" y="190" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">to gitignored temp dirs.</text>
+
+  <path d="M 470 131 L 488 131" stroke="#64748B" stroke-width="1.6" marker-end="url(#step-arrow)"/>
+
+  <!-- Step 3 -->
+  <rect x="492" y="54" width="204" height="154" rx="12" fill="#151A26" stroke="#4D2944" stroke-width="1.2"/>
+  <rect x="508" y="70" width="32" height="20" rx="6" fill="#FA3D73" fill-opacity="0.18"/>
+  <text x="524" y="84" text-anchor="middle" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">03</text>
+  <text x="550" y="84" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Async Watch</text>
+  <text x="508" y="112" fill="#FECDD3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">watch &lt;id&gt; --done-file</text>
+  <text x="508" y="130" fill="#FECDD3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">reason: done_file | approval</text>
+  <text x="508" y="156" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">Runs non-blocking in back-</text>
+  <text x="508" y="173" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">ground; wakes host only on</text>
+  <text x="508" y="190" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">real done file or prompt.</text>
+
+  <path d="M 696 131 L 714 131" stroke="#64748B" stroke-width="1.6" marker-end="url(#step-arrow)"/>
+
+  <!-- Step 4 -->
+  <rect x="718" y="54" width="202" height="154" rx="12" fill="#151A26" stroke="#533722" stroke-width="1.2"/>
+  <rect x="734" y="70" width="32" height="20" rx="6" fill="#FF6A1A" fill-opacity="0.18"/>
+  <text x="750" y="84" text-anchor="middle" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">04</text>
+  <text x="776" y="84" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Live Intervene</text>
+  <text x="734" y="112" fill="#FED7AA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">Side Panel · Ghostty WASM</text>
+  <text x="734" y="130" fill="#FED7AA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">approve | input | Ctrl+C</text>
+  <text x="734" y="156" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">Watch live VT stream, type</text>
+  <text x="734" y="173" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">directly, approve gates, or</text>
+  <text x="734" y="190" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11.5">send follow-up tasks.</text>
+</svg>

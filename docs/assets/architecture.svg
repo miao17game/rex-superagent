@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" fill="none" role="img" aria-label="Rex Superagent Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="960" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D1017"/>
+      <stop offset="100%" stop-color="#121622"/>
+    </linearGradient>
+    <linearGradient id="rex-accent" x1="40" y1="0" x2="920" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1CE2FF"/>
+      <stop offset="28%" stop-color="#B04BFF"/>
+      <stop offset="55%" stop-color="#FA3D73"/>
+      <stop offset="80%" stop-color="#FF6A1A"/>
+      <stop offset="100%" stop-color="#FFE01B"/>
+    </linearGradient>
+    <linearGradient id="card-skill" x1="40" y1="168" x2="460" y2="316" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#151B2B"/>
+      <stop offset="100%" stop-color="#111623"/>
+    </linearGradient>
+    <linearGradient id="card-board" x1="500" y1="168" x2="920" y2="316" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19162B"/>
+      <stop offset="100%" stop-color="#131423"/>
+    </linearGradient>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#C084FC"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#FB923C"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="958" height="474" rx="18" fill="url(#bg)" stroke="#262D40" stroke-width="1.5"/>
+  <rect x="40" y="1" width="880" height="2.5" rx="1.25" fill="url(#rex-accent)" opacity="0.9"/>
+
+  <!-- Header -->
+  <text x="40" y="34" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11" font-weight="700" letter-spacing="1.6">SYSTEM ARCHITECTURE</text>
+  <text x="920" y="34" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">4 workspace packages · 1 shared Rex PTY runtime</text>
+
+  <!-- Layer 1: Host Environments -->
+  <rect x="40" y="54" width="276" height="74" rx="12" fill="#161B26" stroke="#2D364B" stroke-width="1.2"/>
+  <circle cx="62" cy="77" r="5" fill="#1CE2FF"/>
+  <text x="76" y="81" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Antigravity IDE</text>
+  <text x="56" y="103" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Sidecar SDK · Aux Pane (/)</text>
+  <text x="56" y="118" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">&amp; Sidebar (/full) · sidecar://</text>
+
+  <rect x="342" y="54" width="276" height="74" rx="12" fill="#161B26" stroke="#2D364B" stroke-width="1.2"/>
+  <circle cx="364" cy="77" r="5" fill="#B04BFF"/>
+  <text x="378" y="81" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">OpenCode Desktop</text>
+  <text x="358" y="103" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">V2 Plugin · WebContentsView</text>
+  <text x="358" y="118" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">ComposerPill · Command · LinkHandler</text>
+
+  <rect x="644" y="54" width="276" height="74" rx="12" fill="#161B26" stroke="#2D364B" stroke-width="1.2"/>
+  <circle cx="666" cy="77" r="5" fill="#FF6A1A"/>
+  <text x="680" y="81" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Any AI Host / CLI</text>
+  <text x="660" y="103" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Claude Code · Codex · Standalone</text>
+  <text x="660" y="118" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">~/.agents/skills/rex-superagent</text>
+
+  <!-- Connectors Layer 1 -> Layer 2 -->
+  <path d="M 178 128 L 178 164" stroke="#38BDF8" stroke-width="1.6" marker-end="url(#arrow-cyan)"/>
+  <path d="M 480 128 L 480 148 L 280 148 L 280 164" stroke="#38BDF8" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-cyan)"/>
+  <path d="M 782 128 L 782 148 L 360 148 L 360 164" stroke="#38BDF8" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-cyan)"/>
+
+  <path d="M 240 128 L 240 142 L 620 142 L 620 164" stroke="#C084FC" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-violet)"/>
+  <path d="M 480 128 L 480 142 L 710 142 L 710 164" stroke="#C084FC" stroke-width="1.6" marker-end="url(#arrow-violet)"/>
+
+  <!-- Layer 2 Left: Orchestration Core -->
+  <rect x="40" y="170" width="415" height="148" rx="14" fill="url(#card-skill)" stroke="#2A3B5C" stroke-width="1.4"/>
+  <rect x="56" y="186" width="84" height="20" rx="6" fill="#0EA5E9" fill-opacity="0.18" stroke="#38BDF8" stroke-opacity="0.5"/>
+  <text x="98" y="200" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">SKILL LAYER</text>
+  <text x="150" y="201" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">rex-superagent-skill</text>
+
+  <rect x="56" y="218" width="184" height="38" rx="8" fill="#0F1420" stroke="#243047"/>
+  <text x="68" y="234" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">SKILL.md + agents.json</text>
+  <text x="68" y="249" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Config-driven role routing</text>
+
+  <rect x="252" y="218" width="187" height="38" rx="8" fill="#0F1420" stroke="#243047"/>
+  <text x="264" y="234" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">subagent_ctl.py</text>
+  <text x="264" y="249" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Zero-dep Python 3 controller</text>
+
+  <rect x="56" y="266" width="184" height="38" rx="8" fill="#0F1420" stroke="#243047"/>
+  <text x="68" y="282" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">Completion Contract</text>
+  <text x="68" y="297" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">done_file + async watch</text>
+
+  <rect x="252" y="266" width="187" height="38" rx="8" fill="#0F1420" stroke="#243047"/>
+  <text x="264" y="282" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">Safety &amp; Isolation</text>
+  <text x="264" y="297" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Managed prefixes &amp; .tmp guard</text>
+
+  <!-- Sync Bridge between Skill & Board -->
+  <path d="M 455 244 L 505 244" stroke="#F472B6" stroke-width="1.6" stroke-dasharray="3 3"/>
+  <rect x="444" y="228" width="72" height="32" rx="8" fill="#1F162A" stroke="#EC4899" stroke-opacity="0.6"/>
+  <text x="480" y="242" text-anchor="middle" fill="#F9A8D4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600">registry</text>
+  <text x="480" y="254" text-anchor="middle" fill="#F472B6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9">.json</text>
+
+  <!-- Layer 2 Right: Shared Board & Host UIs -->
+  <rect x="505" y="170" width="415" height="148" rx="14" fill="url(#card-board)" stroke="#3D2E5E" stroke-width="1.4"/>
+  <rect x="521" y="186" width="76" height="20" rx="6" fill="#A855F7" fill-opacity="0.18" stroke="#C084FC" stroke-opacity="0.5"/>
+  <text x="559" y="200" text-anchor="middle" fill="#E9D5FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">UI LAYER</text>
+  <text x="607" y="201" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">rex-superagent-board &amp; ui-*</text>
+
+  <rect x="521" y="218" width="187" height="38" rx="8" fill="#121022" stroke="#2D264A"/>
+  <text x="533" y="234" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">rex-superagent-board</text>
+  <text x="533" y="249" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Shared HTTP/RPC + state merge</text>
+
+  <rect x="718" y="218" width="186" height="38" rx="8" fill="#121022" stroke="#2D264A"/>
+  <text x="730" y="234" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">ghostty-web WASM</text>
+  <text x="730" y="249" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Canvas VT stream, IME &amp; paste</text>
+
+  <rect x="521" y="266" width="187" height="38" rx="8" fill="#121022" stroke="#2D264A"/>
+  <text x="533" y="282" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">ui-antigravity</text>
+  <text x="533" y="297" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Zero-dep Sidecar + vendor bundle</text>
+
+  <rect x="718" y="266" width="186" height="38" rx="8" fill="#121022" stroke="#2D264A"/>
+  <text x="730" y="282" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">ui-opencode</text>
+  <text x="730" y="297" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10.5">Embedded panel + status pills</text>
+
+  <!-- Connectors Layer 2 -> Layer 3 -->
+  <path d="M 248 318 L 248 358" stroke="#38BDF8" stroke-width="1.6" marker-end="url(#arrow-cyan)"/>
+  <rect x="148" y="328" width="200" height="20" rx="6" fill="#0D1017" stroke="#23304A"/>
+  <text x="248" y="342" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">rex CLI (spawn · send · approve)</text>
+
+  <path d="M 712 318 L 712 358" stroke="#FB923C" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <rect x="580" y="328" width="264" height="20" rx="6" fill="#0D1017" stroke="#472D23"/>
+  <text x="712" y="342" text-anchor="middle" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">Unix Socket RPC (rex.control.v1 / data)</text>
+
+  <!-- Layer 3: Rex Terminal Server -->
+  <rect x="40" y="364" width="880" height="90" rx="14" fill="#141824" stroke="#334155" stroke-width="1.4"/>
+  <text x="60" y="392" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">Rex Terminal Engine</text>
+  <text x="60" y="411" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Persistent PTYs · server.sock</text>
+  <text x="60" y="429" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Detached background blocks or visible tabs</text>
+
+  <!-- Subagent Chips -->
+  <rect x="330" y="382" width="108" height="54" rx="10" fill="#0C111C" stroke="#2563EB" stroke-opacity="0.6"/>
+  <text x="384" y="405" text-anchor="middle" fill="#60A5FA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">OC</text>
+  <text x="384" y="423" text-anchor="middle" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11">opencode</text>
+
+  <rect x="448" y="382" width="108" height="54" rx="10" fill="#0C111C" stroke="#10B981" stroke-opacity="0.6"/>
+  <text x="502" y="405" text-anchor="middle" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">Cdx</text>
+  <text x="502" y="423" text-anchor="middle" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11">codex</text>
+
+  <rect x="566" y="382" width="108" height="54" rx="10" fill="#0C111C" stroke="#F59E0B" stroke-opacity="0.6"/>
+  <text x="620" y="405" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">CC</text>
+  <text x="620" y="423" text-anchor="middle" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11">claude-code</text>
+
+  <rect x="684" y="382" width="108" height="54" rx="10" fill="#0C111C" stroke="#A855F7" stroke-opacity="0.6"/>
+  <text x="738" y="405" text-anchor="middle" fill="#C084FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">Pi</text>
+  <text x="738" y="423" text-anchor="middle" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11">pi</text>
+
+  <rect x="802" y="382" width="100" height="54" rx="10" fill="#0C111C" stroke="#475569" stroke-opacity="0.7" stroke-dasharray="4 3"/>
+  <text x="852" y="405" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">+ Custom</text>
+  <text x="852" y="423" text-anchor="middle" fill="#64748B" font-family="Inter, sans-serif" font-size="11">DSH / Agy / ...</text>
+</svg>
