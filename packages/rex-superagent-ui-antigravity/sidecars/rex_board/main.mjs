@@ -16,6 +16,7 @@ const backendModule = await (async () => {
 
 export const {
   createBackend,
+  resolveAntigravityHostLocale,
   resolveRexBin,
   sanitizeTerminalHtml,
   startStandaloneServer,
@@ -45,6 +46,7 @@ async function main() {
     const backend = await createBackend({
       ...backendOpts,
       getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+      getHostLocale: resolveAntigravityHostLocale,
     });
     const adapter = async (method, pathname, data) => {
       const result = await backend.handle(method, pathname, data);

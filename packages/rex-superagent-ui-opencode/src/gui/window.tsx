@@ -222,7 +222,11 @@ export function setupWindow(ctx: SetupContext<any>) {
 
   async function ensureEmbedReady(conversationId = activeSessionId()) {
     if (!boardIpc) return;
-    const res = await boardIpc.ensureEmbed({ route: "/full" }, { signal: ctx.signal });
+    const initialLocale = uiLocale();
+    const res = await boardIpc.ensureEmbed(
+      { route: "/full", ...(initialLocale ? { locale: initialLocale } : {}) },
+      { signal: ctx.signal },
+    );
     if (ctx.signal.aborted) return;
     if (res.pageReady) {
       setReadyEmbedIds((prev) => {
@@ -242,11 +246,19 @@ export function setupWindow(ctx: SetupContext<any>) {
 
   const activeSessionId = () => ctx.sessions.current()?.id ?? "";
   const uiLocale = () => {
-    const sdkLocale = typeof (ctx as { locale?: { locale?: () => string } }).locale?.locale === "function"
-      ? (ctx as { locale: { locale: () => string } }).locale.locale()
-      : "";
-    if (sdkLocale) return sdkLocale;
-    return typeof navigator !== "undefined" ? navigator.language || "" : "";
+    try {
+      const sdkLocale = typeof (ctx as { locale?: { locale?: () => string } }).locale?.locale === "function"
+        ? (ctx as { locale: { locale: () => string } }).locale.locale()
+        : "";
+      if (sdkLocale) return sdkLocale;
+    } catch {
+      // fall back to DOM lang / navigator
+    }
+    const docLang = typeof document !== "undefined" ? document.documentElement?.lang?.trim() || "" : "";
+    if (docLang) return docLang;
+    // Do not fall back to Electron's navigator.language, which reflects OS AppleLanguages
+    // (--lang=zh-CN) rather than the OpenCode Desktop UI language.
+    return "";
   };
   const isZh = () => isZhLocale(uiLocale());
 
@@ -260,6 +272,7 @@ export function setupWindow(ctx: SetupContext<any>) {
     }
   }
 
+  let lastSyncErrorWarned = false;
   async function pushHostContext(
     conversationId = activeSessionId(),
     options?: { blockId?: string; scope?: "conv" | "managed" | "all" },
@@ -270,7 +283,7 @@ export function setupWindow(ctx: SetupContext<any>) {
       const monoFont = ctx.appearance.font("mono");
       const cssVariables = collectThemeVariables(monoFont);
       const locale = uiLocale();
-      await boardIpc.syncContext(
+      const res = await boardIpc.syncContext(
         {
           conversationId,
           scheme,
@@ -281,8 +294,17 @@ export function setupWindow(ctx: SetupContext<any>) {
         },
         { signal: ctx.signal },
       );
-    } catch {
-      // ignore when main is restarting
+      lastSyncErrorWarned = false;
+      if (res && res.ok === false && !ctx.signal.aborted) {
+        setReadyEmbedIds(new Set<string>());
+        setEmbedState(null);
+        void ensureEmbedReady(conversationId).catch(() => {});
+      }
+    } catch (err) {
+      if (!ctx.signal.aborted && !lastSyncErrorWarned) {
+        lastSyncErrorWarned = true;
+        console.warn("[rex-superagent-ui] syncContext failed", err);
+      }
     }
   }
 
@@ -343,7 +365,7 @@ export function setupWindow(ctx: SetupContext<any>) {
       });
       observer.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["style", "data-theme", "data-color-scheme", "class"],
+        attributeFilter: ["style", "data-theme", "data-color-scheme", "class", "lang"],
       });
       onCleanup(() => observer.disconnect());
     }
@@ -587,7 +609,16 @@ export function setupWindow(ctx: SetupContext<any>) {
         () => visible() && isPageReady(),
         (shouldShow) => {
           if (!boardIpc) return;
-          void boardIpc.setVisible({ visible: shouldShow }, { signal: ctx.signal });
+          void boardIpc
+            .setVisible({ visible: shouldShow }, { signal: ctx.signal })
+            .then((res) => {
+              if (shouldShow && res && !res.ok && !ctx.signal.aborted) {
+                setReadyEmbedIds(new Set<string>());
+                setEmbedState(null);
+                void ensureEmbedReady(props.session.id).catch(() => {});
+              }
+            })
+            .catch(() => {});
           if (shouldShow) {
             scheduleHostContextSync(props.session.id);
           }
@@ -595,7 +626,7 @@ export function setupWindow(ctx: SetupContext<any>) {
         {
           otherwise: () => {
             if (boardIpc) {
-              void boardIpc.setVisible({ visible: false }, { signal: ctx.signal });
+              void boardIpc.setVisible({ visible: false }, { signal: ctx.signal }).catch(() => {});
             }
           },
         },

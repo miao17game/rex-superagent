@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, readFile, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBackend, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../src/backend.mjs';
+import { createBackend, resolveAntigravityHostLocale, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../src/backend.mjs';
 import { getDefaultRexSocketCandidates, resolveRexSocketPath } from '../src/rex_rpc.mjs';
 
 const require = createRequire(import.meta.url);
@@ -647,6 +648,49 @@ async function runTests() {
     }
     assert.match(js, /normalizeLocale[\s\S]*\^zh/);
     assert.match(js, /payload\.locale/);
+    assert.match(js, /params\.get\('hostLocale'\)/);
+    assert.match(js, /rex-host-locale/);
+    assert.match(js, /__rexApplyHostContext/);
+  });
+
+  await test('resolveAntigravityHostLocale and backend hostLocale injection', async () => {
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'rex-agy-locale-'));
+    try {
+      const appDataDir = path.join(tmpHome, '.gemini', 'antigravity');
+      assert.equal(await resolveAntigravityHostLocale({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }, homeDir: tmpHome }), 'en');
+
+      const ptDir = path.join(appDataDir, 'plugin_data', 'agy-powertools');
+      await mkdir(ptDir, { recursive: true });
+      await writeFile(path.join(ptDir, 'settings.json'), JSON.stringify({ enabled: true, localizeHostUi: true, language: 'zh-CN' }));
+      assert.equal(await resolveAntigravityHostLocale({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }, homeDir: tmpHome }), 'zh-CN');
+
+      await writeFile(path.join(ptDir, 'settings.json'), JSON.stringify({ enabled: true, localizeHostUi: false, language: 'zh-CN' }));
+      assert.equal(await resolveAntigravityHostLocale({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }, homeDir: tmpHome }), 'en');
+
+      await writeFile(path.join(appDataDir, 'argv.json'), '// comment\n{\n  "locale": "zh-cn"\n}\n');
+      assert.equal(await resolveAntigravityHostLocale({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }, homeDir: tmpHome }), 'zh-cn');
+      assert.equal(await resolveAntigravityHostLocale({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir, VSCODE_NLS_CONFIG: '{"locale":"en-US"}' }, homeDir: tmpHome }), 'en-US');
+
+      let currentHostLocale = 'en';
+      const mock = makeMock();
+      const backend = await createBackend({
+        rexBin: '/mock/rex',
+        execute: mock.execute,
+        loadRegistry: async () => ({ blocks: {} }),
+        getHostLocale: () => currentHostLocale,
+      });
+      const page = await backend.handle('GET', '/full');
+      assert.equal(page.status, 200);
+      assert.match(page.body, /<meta name="rex-host-locale" content="en">/);
+      const boardEn = JSON.parse((await backend.handle('GET', '/api/board', { scope: 'all' })).body);
+      assert.equal(boardEn.hostLocale, 'en');
+      currentHostLocale = 'zh-CN';
+      const boardZh = JSON.parse((await backend.handle('GET', '/api/board', { scope: 'all', etag: boardEn.etag })).body);
+      assert.equal(boardZh.unchanged, false);
+      assert.equal(boardZh.hostLocale, 'zh-CN');
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
   });
 
   console.log(`\n${passed} test groups passed; all servers and child processes stopped.`);

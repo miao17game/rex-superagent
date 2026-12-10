@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -283,6 +285,54 @@ class AgentConfigTests(unittest.TestCase):
                     "block:exp", last_action="spawn", agent_type="codex", conv_id="conv_explicit"
                 )
                 self.assertEqual(rec_explicit["conversation_id"], "conv_explicit")
+
+    def test_skill_frontmatter_parses_cleanly(self):
+        skill_path = SKILL_ROOT / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        match = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+        self.assertIsNotNone(match, "SKILL.md must start with YAML frontmatter")
+        frontmatter = match.group(1)
+        fields = {}
+        for line in frontmatter.splitlines():
+            key, sep, raw_val = line.partition(":")
+            self.assertEqual(sep, ":", f"Expected key: value in frontmatter line: {line!r}")
+            val = raw_val.strip()
+            if val.startswith('"') or val.startswith("'"):
+                self.assertGreaterEqual(len(val), 2)
+                self.assertEqual(val[0], val[-1], f"Unbalanced quotes in frontmatter value: {line!r}")
+                inner = val[1:-1]
+                # Ensure no unescaped quote of the same kind closes the scalar prematurely
+                if val[0] == '"':
+                    self.assertIsNone(
+                        re.search(r'(?<!\\)"', inner),
+                        f"Unescaped inner double quote in frontmatter value: {line!r}",
+                    )
+                val = inner
+            fields[key.strip()] = val
+        self.assertEqual(fields.get("name"), "rex-superagent")
+        self.assertTrue(fields.get("description"))
+        ruby_bin = shutil.which("ruby")
+        if ruby_bin:
+            proc = subprocess.run(
+                [
+                    ruby_bin,
+                    "-E",
+                    "UTF-8",
+                    "-ryaml",
+                    "-e",
+                    (
+                        "t = File.read(ARGV[0], encoding: 'UTF-8'); "
+                        "fm = t[/\\A---\\n(.*?)\\n---\\n/m, 1]; "
+                        "d = YAML.safe_load(fm); "
+                        "raise 'missing name' unless d['name'] == 'rex-superagent'; "
+                        "raise 'missing desc' if d['description'].to_s.empty?"
+                    ),
+                    str(skill_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

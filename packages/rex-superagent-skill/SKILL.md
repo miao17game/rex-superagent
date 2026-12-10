@@ -1,6 +1,6 @@
 ---
 name: rex-superagent
-description: "Do not auto-load" — load only when explicitly referenced by the user (e.g., rex-superagent). Orchestrate and monitor CLI subagents (claude-code, codex, opencode, pi, or custom CLIs) inside Rex interactive terminals, supporting discovery, spawning/reuse, task decomposition, gitignored workspace staging, and async completion watching.
+description: "Do not auto-load — load only when explicitly referenced by the user (e.g., rex-superagent). Orchestrate and monitor CLI subagents (claude-code, codex, opencode, pi, or custom CLIs) inside Rex interactive terminals, supporting discovery, spawning/reuse, task decomposition, gitignored workspace staging, and async completion watching."
 ---
 
 # Rex Superagent Orchestrator

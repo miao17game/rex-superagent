@@ -43,6 +43,7 @@ export const RexBoardIpc = Ipc.define({
     ensureEmbed: {
       input: Schema.Struct({
         route: Schema.optional(Schema.String),
+        locale: Schema.optional(Schema.String),
       }),
       output: Schema.Struct({
         embedId: Schema.String,

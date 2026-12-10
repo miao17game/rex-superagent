@@ -368,10 +368,10 @@ async function testMainLifecycleAndInMemoryBoardServer() {
     assert.ok(ipcProviderImpl, 'main should provide RexBoardIpc');
 
     const caller = { window: 42, signal: new AbortController().signal };
-    const embedRes = await ipcProviderImpl.ensureEmbed({ route: '/full' }, caller);
+    const embedRes = await ipcProviderImpl.ensureEmbed({ route: '/full', locale: 'en' }, caller);
     assert.equal(embedRes.embedId, 'embed-42');
     assert.ok(embedRes.port > 0);
-    assert.equal(loadedUrl, `http://127.0.0.1:${embedRes.port}/full`);
+    assert.equal(loadedUrl, `http://127.0.0.1:${embedRes.port}/full?hostLocale=en`);
 
     // Verify all web & vendor routes are served directly from memory
     for (const [route, expectedType] of [
@@ -403,17 +403,31 @@ async function testMainLifecycleAndInMemoryBoardServer() {
       conversationId: 'ses_test_999',
       scheme: 'dark',
       cssVariables: { '--background': '#1a1b26', '--foreground': '#c0caf5' },
+      locale: 'zh-Hans',
       blockId: 'block:focus-123',
       scope: 'conv',
     }, caller);
 
     assert.ok(executedScripts.some(s => s.includes('theme-change') && s.includes('#1a1b26')));
-    assert.ok(executedScripts.some(s => s.includes('rex-host-context') && s.includes('ses_test_999') && s.includes('block:focus-123')));
+    assert.ok(executedScripts.some(s => s.includes('rex-host-context') && s.includes('ses_test_999') && s.includes('block:focus-123') && s.includes('zh-Hans')));
+    assert.ok(executedScripts.some(s => s.includes('__rexApplyHostContext')));
 
-    // Verify window close cleans up embed
+    // Re-calling ensureEmbed on existing slot with updated locale pushes updated context
+    const updatedEmbedRes = await ipcProviderImpl.ensureEmbed({ route: '/full', locale: 'en-US' }, caller);
+    assert.equal(updatedEmbedRes.url, `http://127.0.0.1:${embedRes.port}/full?hostLocale=en-US`);
+    assert.ok(executedScripts.at(-1).includes('en-US'));
+
+    // Verify window close cleans up embed and syncContext reports { ok: false } for missing slot
     assert.equal(typeof closeHandler, 'function');
     closeHandler(fakeWin);
     assert.equal(embedDisposed, true);
+    const missingSlotSync = await ipcProviderImpl.syncContext({
+      conversationId: 'ses_test_999',
+      scheme: 'dark',
+      cssVariables: {},
+      locale: 'en',
+    }, caller);
+    assert.equal(missingSlotSync.ok, false);
   } finally {
     process.chdir(prevCwd);
     await cleanup?.();
@@ -662,6 +676,22 @@ async function testWindowLocaleFollowsHostApp() {
   assert.equal(toggleCmd.entry().title, '切换 Rex Subagents 面板');
   assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 个子代理运行中');
   assert.equal(syncContexts.at(-1)?.locale, 'zh-CN');
+
+  // When host SDK locale and documentElement.lang are both unset, ignore navigator.language ('zh-CN')
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { language: 'zh-CN', platform: 'MacIntel' },
+  });
+  try {
+    currentLocale = '';
+    assert.equal(toggleCmd.entry().title, 'Toggle Rex Subagents Panel');
+    assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 subagent running');
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete globalThis.navigator;
+  }
+
   abortController.abort();
   for (const fn of cleanups) fn();
 }

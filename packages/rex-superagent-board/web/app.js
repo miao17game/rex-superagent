@@ -313,15 +313,23 @@ function normalizeLocale(raw) {
   return /^zh(?:$|[-_])/i.test(value) ? 'zh' : 'en';
 }
 
+function readMetaHostLocale() {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return '';
+  const meta = document.querySelector('meta[name="rex-host-locale"]');
+  const raw = typeof meta?.getAttribute === 'function' ? meta.getAttribute('content') : meta?.content;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 function resolveInitialLocale() {
   const explicit = params.get('lang') || params.get('locale');
   if (explicit) return normalizeLocale(explicit);
+  const hostLocale = params.get('hostLocale') || readMetaHostLocale();
+  if (hostLocale) return normalizeLocale(hostLocale);
   const sidecarLocale = window.sidecar?.locale || window.sidecar?.language;
   if (sidecarLocale) return normalizeLocale(sidecarLocale);
-  const navLocale = typeof navigator !== 'undefined'
-    ? navigator.language || (Array.isArray(navigator.languages) ? navigator.languages[0] : '')
-    : '';
-  return normalizeLocale(navLocale);
+  // Do not fall back to Electron/Chromium's navigator.language, which inherits the OS
+  // locale (--lang=zh-CN) even when the host app UI (Antigravity / OpenCode) is English.
+  return 'en';
 }
 
 function t(key, ...args) {
@@ -349,7 +357,7 @@ const statusInfo = (st) => {
 
 const state = {
   locale: resolveInitialLocale(),
-  hostLocale: '',
+  hostLocale: params.get('hostLocale') || readMetaHostLocale() || '',
   scope: 'conv',
   userLockedScope: false,
   autoManagedFallback: false,
@@ -362,6 +370,7 @@ const state = {
   selected: null,
   selectedStale: false,
   follow: true,
+  boardVersion: 0,
   boardInFlight: false,
   pendingForce: false,
   captureInFlight: false,
@@ -387,7 +396,7 @@ const state = {
   lastError: '',
   loaded: false,
   cardNodes: new Map(),
-  cardSig: '',
+  cardSig: null,
   toastTimer: 0,
   term: null,
   fontSizeDelta: loadDelta(FONT_SIZE_DELTA_KEY, 0),
@@ -813,71 +822,81 @@ function setLocale(rawLocale) {
   applyStaticLocale();
   renderSettingsControls();
   renderLive();
-  renderCounts();
-  state.cardSig = '';
-  renderCards();
-  renderEmptyStates();
+  state.cardSig = null;
+  renderTaskList();
   renderDetail();
   refreshCaptureStatus();
 }
 
+function applyHostLocale(rawLocale) {
+  const nextLocale = typeof rawLocale === 'string' ? rawLocale.trim() : '';
+  if (!nextLocale) return;
+  if (nextLocale !== state.hostLocale || normalizeLocale(nextLocale) !== state.locale) {
+    state.hostLocale = nextLocale;
+    setLocale(nextLocale);
+  }
+}
+
+function applyHostContext(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  applyHostLocale(payload.locale);
+  const nextConv = typeof payload.conversationId === 'string' ? payload.conversationId : '';
+  const nextBlockId = typeof payload.blockId === 'string' ? payload.blockId : '';
+  const nextScope = ['conv', 'managed', 'all'].includes(payload.scope) ? payload.scope : '';
+  const convChanged = nextConv !== dynamicConversationId;
+  if (convChanged) {
+    dynamicConversationId = nextConv;
+    state.userLockedScope = false;
+  }
+  if (nextBlockId) {
+    state.pendingFocusBlockId = nextBlockId;
+    state.focusFallbackTried = false;
+  }
+  if (nextScope) {
+    state.userLockedScope = nextScope !== 'conv';
+    state.autoManagedFallback = false;
+    if (state.scope !== nextScope) {
+      setScope(nextScope, { userInitiated: false });
+      return;
+    }
+  } else if (convChanged && nextConv && !state.userLockedScope && state.scope !== 'conv') {
+    state.autoManagedFallback = false;
+    setScope('conv', { userInitiated: false });
+    return;
+  }
+  if (convChanged) {
+    reloadBoard();
+  } else if (nextBlockId && !focusPendingAgent()) {
+    void pollBoard(true);
+  }
+}
+
+function applyThemeChange(payload) {
+  const scheme = payload?.scheme;
+  if (scheme === 'light' || scheme === 'dark') {
+    document.documentElement.dataset.theme = scheme;
+  }
+  for (const [key, value] of Object.entries(payload?.cssVariables || {})) {
+    if (key.startsWith('--')) document.documentElement.style.setProperty(key, value);
+  }
+  requestAnimationFrame(syncScheme);
+}
+
+window.__rexApplyHostContext = (hostPayload, themePayload) => {
+  if (themePayload) applyThemeChange(themePayload);
+  if (hostPayload) applyHostContext(hostPayload);
+};
+
 window.addEventListener('message', (event) => {
   if (event.data?.type === 'theme-change') {
     if (!window.sidecar && (event.source === window || event.source === window.parent)) {
-      const scheme = event.data.payload?.scheme;
-      if (scheme === 'light' || scheme === 'dark') {
-        document.documentElement.dataset.theme = scheme;
-      }
-      for (const [key, value] of Object.entries(event.data.payload?.cssVariables || {})) {
-        if (key.startsWith('--')) document.documentElement.style.setProperty(key, value);
-      }
+      applyThemeChange(event.data.payload);
+      return;
     }
     requestAnimationFrame(syncScheme);
   } else if (event.data?.type === 'rex-host-context') {
     if (event.source === window || event.source === window.parent) {
-      const payload = event.data.payload || {};
-      const nextLocale = typeof payload.locale === 'string' ? payload.locale.trim() : '';
-      if (nextLocale && nextLocale !== state.hostLocale) {
-        state.hostLocale = nextLocale;
-        setLocale(nextLocale);
-      }
-      const nextConv = typeof payload.conversationId === 'string' ? payload.conversationId : '';
-      const nextBlockId = typeof payload.blockId === 'string' ? payload.blockId : '';
-      const nextScope = ['conv', 'managed', 'all'].includes(payload.scope) ? payload.scope : '';
-      const convChanged = nextConv !== dynamicConversationId;
-      if (convChanged) {
-        dynamicConversationId = nextConv;
-        state.userLockedScope = false;
-      }
-      if (nextBlockId) {
-        state.pendingFocusBlockId = nextBlockId;
-        state.focusFallbackTried = false;
-      }
-      if (nextScope) {
-        state.userLockedScope = nextScope !== 'conv';
-        state.autoManagedFallback = false;
-        if (state.scope !== nextScope) {
-          setScope(nextScope, { userInitiated: false });
-          return;
-        }
-      } else if (convChanged && nextConv && !state.userLockedScope && state.scope !== 'conv') {
-        state.autoManagedFallback = false;
-        setScope('conv', { userInitiated: false });
-        return;
-      }
-      if (nextBlockId) {
-        const directMatch = findAgent(nextBlockId);
-        if (directMatch) {
-          state.pendingFocusBlockId = '';
-          void selectAgent(nextBlockId, { auto: true });
-          scrollCardIntoView(nextBlockId);
-          return;
-        }
-      }
-      if (convChanged || nextBlockId) {
-        state.etag = '';
-        void pollBoard(true);
-      }
+      applyHostContext(event.data.payload);
     }
   }
 });
@@ -1500,13 +1519,16 @@ async function pollBoard(force = false) {
   }
   const requestScope = state.scope;
   const convId = getConversationId();
+  const version = state.boardVersion;
+  const isCurrentRequest = () => version === state.boardVersion
+    && requestScope === state.scope && convId === getConversationId();
   const query = new URLSearchParams({ scope: requestScope });
   if (convId) query.set('conversationId', convId);
   if (state.etag) query.set('etag', state.etag);
 
   try {
     const data = await getJson(`${API.board}?${query.toString()}`);
-    if (requestScope !== state.scope || convId !== getConversationId()) {
+    if (!isCurrentRequest()) {
       state.pendingForce = true;
       return;
     }
@@ -1516,12 +1538,16 @@ async function pollBoard(force = false) {
       state.loaded = true;
       renderLive();
       renderEmptyStates();
+      if (!state.selectedId) renderDetail();
       return;
     }
     state.etag = data.etag || '';
     state.loaded = true;
     if (typeof data.conversationId === 'string' && data.conversationId) {
       backendConversationId = data.conversationId;
+    }
+    if (typeof data.hostLocale === 'string' && data.hostLocale.trim()) {
+      applyHostLocale(data.hostLocale);
     }
     state.counts = {
       conv: Number(data.counts?.conv) || 0,
@@ -1534,12 +1560,14 @@ async function pollBoard(force = false) {
       setScope('conv', { userInitiated: false });
       return;
     }
-    renderCounts();
-    renderCards();
+    renderTaskList();
     syncSelection();
-    renderEmptyStates();
     renderLive();
   } catch (err) {
+    if (!isCurrentRequest()) {
+      state.pendingForce = true;
+      return;
+    }
     state.lastError = err?.message || String(err);
     renderLive();
     renderEmptyStates();
@@ -1591,23 +1619,21 @@ function getExitedCount() {
   return count;
 }
 
-function setShowExited(next, { persist = true } = {}) {
-  const value = Boolean(next);
-  if (persist) saveBool(SHOW_EXITED_KEY, value);
-  if (state.showExited === value) {
-    $('show-exited').checked = value;
-    return;
-  }
-  state.showExited = value;
-  $('show-exited').checked = value;
-  state.cardSig = '';
-  renderCounts();
-  renderCards();
+function setShowExited(show) {
+  saveBool(SHOW_EXITED_KEY, show);
+  state.showExited = show;
+  renderTaskList();
   syncSelection();
-  renderEmptyStates();
 }
 
-function renderCounts() {
+function renderTaskList() {
+  const visible = getVisibleAgents();
+  renderCounts(visible);
+  renderCards(visible);
+  renderEmptyStates(visible);
+}
+
+function renderCounts(visible) {
   $('count-conv').textContent = String(state.counts.conv);
   $('count-managed').textContent = String(state.counts.managed);
   $('count-all').textContent = String(state.counts.all);
@@ -1616,7 +1642,7 @@ function renderCounts() {
   for (const btn of document.querySelectorAll('.scope-btn')) {
     btn.setAttribute('aria-pressed', btn.dataset.scope === state.scope ? 'true' : 'false');
   }
-  const visibleCount = getVisibleAgents().length;
+  const visibleCount = visible.length;
   const exitedCount = getExitedCount();
   $('list-meta').textContent = visibleCount ? t('listCount', visibleCount) : '';
   $('show-exited').checked = state.showExited;
@@ -1692,9 +1718,8 @@ function buildCard(agent) {
   return card;
 }
 
-function renderCards() {
+function renderCards(visible) {
   const list = $('cards');
-  const visible = getVisibleAgents();
   const sig = visible
     .map((a) =>
       [
@@ -1735,8 +1760,7 @@ function renderCards() {
   scroller.scrollTop = keepTop;
 }
 
-function renderEmptyStates() {
-  const visible = getVisibleAgents();
+function renderEmptyStates(visible = getVisibleAgents()) {
   const hiddenExited = state.showExited ? 0 : getExitedCount();
   const empty = visible.length === 0;
   const errored = !!state.lastError;
@@ -1896,26 +1920,28 @@ async function selectAgent(blockId, { auto = false } = {}) {
   void startStreamLoop();
 }
 
+function focusPendingAgent() {
+  if (!state.pendingFocusBlockId) return false;
+  const target = findAgent(state.pendingFocusBlockId);
+  if (!target) return false;
+  state.pendingFocusBlockId = '';
+  state.focusFallbackTried = false;
+  if (!state.showExited && isExitedAgent(target)) {
+    state.showExited = true;
+    renderTaskList();
+  }
+  if (state.selectedId === target.blockId) {
+    state.selected = target;
+    renderDetail();
+  }
+  void selectAgent(target.blockId, { auto: true });
+  scrollCardIntoView(target.blockId);
+  return true;
+}
+
 function syncSelection() {
+  if (focusPendingAgent()) return;
   if (state.pendingFocusBlockId) {
-    const target = findAgent(state.pendingFocusBlockId);
-    if (target) {
-      if (!state.showExited && isExitedAgent(target)) {
-        state.showExited = true;
-        $('show-exited').checked = true;
-        state.cardSig = '';
-        renderCounts();
-        renderCards();
-        renderEmptyStates();
-      }
-      state.pendingFocusBlockId = '';
-      state.focusFallbackTried = false;
-      if (state.selectedId !== target.blockId) {
-        void selectAgent(target.blockId, { auto: true });
-      }
-      scrollCardIntoView(target.blockId);
-      return;
-    }
     if (state.loaded && state.scope === 'conv' && !state.focusFallbackTried) {
       state.focusFallbackTried = true;
       setScope('managed', { userInitiated: false });
@@ -2182,16 +2208,17 @@ function setScope(scope, { userInitiated = true } = {}) {
   }
   if (scope === state.scope) return;
   state.scope = scope;
+  reloadBoard();
+}
+
+function reloadBoard() {
+  state.boardVersion += 1;
   state.etag = '';
-  state.cardSig = '';
   state.agents = [];
   state.loaded = false;
-  $('cards').replaceChildren();
-  state.cardNodes.clear();
-  renderCounts();
-  renderEmptyStates();
-  renderCards();
-  if (state.selectedId) syncSelection();
+  state.lastError = '';
+  renderTaskList();
+  syncSelection();
   void pollBoard(true);
 }
 
@@ -2309,8 +2336,7 @@ function boot() {
     syncScheme();
     bind();
     renderSettingsControls();
-    renderCounts();
-    renderEmptyStates();
+    renderTaskList();
     renderDetail();
     void ensureGhostty().catch((err) => {
       toast(t('terminalLoadFailed', String(err?.message || err).slice(0, 80)), 'error');

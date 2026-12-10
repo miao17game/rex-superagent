@@ -636,6 +636,7 @@ async function runTests() {
       assert.deepEqual(health.data, { ok: true, rexAvailable: false, conversationId: 'sdk-conv' });
       const board = await jsonRequest(running.base, '/api/board?scope=all');
       assert.deepEqual(board.data.agents, []);
+      assert.ok(typeof board.data.hostLocale === 'string' && board.data.hostLocale.length > 0);
       const unchanged = await jsonRequest(running.base, `/api/board?scope=all&etag=${board.data.etag}`);
       assert.equal(unchanged.data.unchanged, true);
       assert.equal((await jsonRequest(running.base, '/api/capture?blockId=-bad')).response.status, 400);
@@ -643,7 +644,8 @@ async function runTests() {
       assert.equal(action.response.status, 503);
       const page = await fetch(`${running.base}/full`);
       assert.equal(page.status, 200);
-      await page.text();
+      const pageHtml = await page.text();
+      assert.match(pageHtml, /<meta name="rex-host-locale" content="/);
       const preload = await fetch(`${running.base}/preload.js`);
       assert.equal(preload.status, 200);
       assert.match(await preload.text(), /theme-change/);

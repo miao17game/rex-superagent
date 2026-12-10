@@ -16,6 +16,6 @@
   "scripts": {
     "build": "node ./scripts/sync-vendor.mjs",
     "dev": "node ./src/backend.mjs --standalone-port=4319",
-    "test": "node ./scripts/sync-vendor.mjs --quiet && node ./tests/test_server.mjs"
+    "test": "node ./scripts/sync-vendor.mjs --quiet && node ./tests/test_server.mjs && node --test ./tests/test_board_ui.mjs"
   }
 }

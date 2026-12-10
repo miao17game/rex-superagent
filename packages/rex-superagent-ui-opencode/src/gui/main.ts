@@ -33,14 +33,14 @@ function decodeWebAssets(): Map<string, { body: string | Buffer; contentType: st
 }
 
 function buildInjectScript(slot: WindowSlot): string {
-  const themePayload = JSON.stringify({
+  const themePayload = {
     type: "theme-change",
     payload: {
       scheme: slot.scheme,
       cssVariables: slot.cssVariables,
     },
-  });
-  const hostPayload = JSON.stringify({
+  };
+  const hostPayload = {
     type: "rex-host-context",
     payload: {
       conversationId: slot.conversationId,
@@ -48,8 +48,24 @@ function buildInjectScript(slot: WindowSlot): string {
       ...(slot.focusBlockId ? { blockId: slot.focusBlockId } : {}),
       ...(slot.focusScope ? { scope: slot.focusScope } : {}),
     },
-  });
-  return `window.postMessage(${themePayload}, "*"); window.postMessage(${hostPayload}, "*");`;
+  };
+  const themeJson = JSON.stringify(themePayload);
+  const hostJson = JSON.stringify(hostPayload);
+  const hostArgJson = JSON.stringify(hostPayload.payload);
+  const themeArgJson = JSON.stringify(themePayload.payload);
+  return [
+    `if (typeof window.__rexApplyHostContext === "function") { window.__rexApplyHostContext(${hostArgJson}, ${themeArgJson}); }`,
+    `else { window.postMessage(${themeJson}, "*"); window.postMessage(${hostJson}, "*"); }`,
+  ].join(" ");
+}
+
+function buildEmbedUrl(baseUrl: string, route: string, locale: string): string {
+  const normalizedRoute = route && route.startsWith("/") ? route : "/full";
+  const url = new URL(`${baseUrl}${normalizedRoute}`);
+  if (locale.trim()) {
+    url.searchParams.set("hostLocale", locale.trim());
+  }
+  return url.toString();
 }
 
 function normalizeAgent(raw: Record<string, unknown>): BoardAgent {
@@ -108,8 +124,11 @@ export async function setupMain(ctx: MainContext) {
     if (!slot.loaded || slot.view.webContents.isDestroyed()) return;
     try {
       await slot.view.webContents.executeJavaScript(buildInjectScript(slot));
-    } catch {
-      // ignore injection failure during teardown or navigation
+    } catch (err) {
+      ctx.log.write("warn", "rex-board pushContext failed", {
+        windowId: slot.windowId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -173,13 +192,18 @@ export async function setupMain(ctx: MainContext) {
         throw new Error(`Window ${caller.window} is unavailable`);
       }
       const route = input.route && input.route.startsWith("/") ? input.route : "/full";
+      const initialLocale = typeof input.locale === "string" ? input.locale.trim() : "";
       const existing = slots.get(caller.window);
       if (existing && !existing.view.webContents.isDestroyed()) {
-        const targetUrl = `${baseUrl}${route}`;
+        const localeChanged = Boolean(initialLocale && initialLocale !== existing.locale);
+        if (localeChanged) existing.locale = initialLocale;
+        const targetUrl = buildEmbedUrl(baseUrl, route, existing.locale);
         if (existing.route !== route) {
           existing.route = route;
           existing.loaded = false;
           void existing.view.webContents.loadURL(targetUrl);
+        } else if (localeChanged) {
+          void pushContext(existing);
         }
         return { embedId: existing.embed.id, url: targetUrl, port, pageReady: existing.loaded };
       }
@@ -220,18 +244,23 @@ export async function setupMain(ctx: MainContext) {
         focusScope: "",
         scheme: "light",
         cssVariables: {},
-        locale: "",
+        locale: initialLocale,
         lastEtag: "",
       };
       slots.set(caller.window, slot);
+      ctx.log.write("info", "rex-board embed created", {
+        windowId: caller.window,
+        route,
+        locale: slot.locale,
+      });
 
-      const targetUrl = `${baseUrl}${route}`;
+      const targetUrl = buildEmbedUrl(baseUrl, route, slot.locale);
       const markReady = () => {
         slot.loaded = true;
         void pushContext(slot);
         slot.focusBlockId = "";
         slot.focusScope = "";
-        provider.emit("embedReady", { embedId: embed.id, url: `${baseUrl}${slot.route}` }, caller.window);
+        provider.emit("embedReady", { embedId: embed.id, url: buildEmbedUrl(baseUrl, slot.route, slot.locale) }, caller.window);
       };
       wc.on("did-finish-load", markReady);
       wc.on("did-fail-load", (_ev, code, desc) => {
@@ -266,18 +295,27 @@ export async function setupMain(ctx: MainContext) {
         latestConversationId = input.conversationId;
       }
       const slot = slots.get(caller.window);
-      if (slot) {
-        slot.conversationId = input.conversationId;
-        slot.scheme = input.scheme;
-        slot.cssVariables = input.cssVariables;
-        if (typeof input.locale === "string") slot.locale = input.locale;
-        if (input.blockId) slot.focusBlockId = input.blockId;
-        if (input.scope) slot.focusScope = input.scope;
-        await pushContext(slot);
-        if (slot.loaded) {
-          slot.focusBlockId = "";
-          slot.focusScope = "";
-        }
+      if (!slot || slot.view.webContents.isDestroyed()) {
+        return { ok: false };
+      }
+      const nextLocale = typeof input.locale === "string" ? input.locale.trim() : "";
+      if (nextLocale && nextLocale !== slot.locale) {
+        ctx.log.write("info", "rex-board host locale updated", {
+          windowId: caller.window,
+          prev: slot.locale,
+          next: nextLocale,
+        });
+        slot.locale = nextLocale;
+      }
+      slot.conversationId = input.conversationId;
+      slot.scheme = input.scheme;
+      slot.cssVariables = input.cssVariables;
+      if (input.blockId) slot.focusBlockId = input.blockId;
+      if (input.scope) slot.focusScope = input.scope;
+      await pushContext(slot);
+      if (slot.loaded) {
+        slot.focusBlockId = "";
+        slot.focusScope = "";
       }
       return { ok: true };
     },

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFile, mkdir, stat } from 'node:fs/promises';
+import { copyFile, mkdir, rename, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,9 @@ export async function syncVendor({ quiet = false, targetDir = VENDOR_DIR } = {})
   for (const file of GHOSTTY_FILES) {
     const source = path.join(dist, file);
     const target = path.join(targetDir, file);
-    await copyFile(source, target);
+    const tmpTarget = path.join(targetDir, `.${file}.${process.pid}.tmp`);
+    await copyFile(source, tmpTarget);
+    await rename(tmpTarget, target);
     const info = await stat(target);
     copied.push({ source, target, bytes: info.size });
   }

@@ -325,8 +325,83 @@ function commandFailure(error) {
   return new HttpError(status, detail);
 }
 
-export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', rexBin, execute = executeFile, loadRegistry = defaultRegistry, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
+function stripJsonComments(raw) {
+  return String(raw || '').replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_, str) => str || '');
+}
+
+/**
+ * Resolve the host UI locale for Antigravity sidecar runs without relying on
+ * Chromium's OS-inherited `navigator.language`.
+ */
+export async function resolveAntigravityHostLocale({ env = process.env, homeDir = os.homedir() } = {}) {
+  const nlsRaw = typeof env.VSCODE_NLS_CONFIG === 'string' ? env.VSCODE_NLS_CONFIG.trim() : '';
+  if (nlsRaw) {
+    try {
+      const parsed = JSON.parse(nlsRaw);
+      if (typeof parsed?.locale === 'string' && parsed.locale.trim()) {
+        return parsed.locale.trim();
+      }
+    } catch {}
+  }
+
+  const appDataDir = expandHome(env.ANTIGRAVITY_APP_DATA_DIR || path.join(homeDir, '.gemini', 'antigravity'));
+  const argvCandidates = [
+    path.join(appDataDir, 'argv.json'),
+    path.join(homeDir, '.antigravity', 'argv.json'),
+    path.join(homeDir, 'Library', 'Application Support', 'Antigravity', 'argv.json'),
+  ];
+  for (const argvPath of argvCandidates) {
+    try {
+      const raw = await readFile(argvPath, 'utf8');
+      const parsed = JSON.parse(stripJsonComments(raw));
+      if (typeof parsed?.locale === 'string' && parsed.locale.trim()) {
+        return parsed.locale.trim();
+      }
+    } catch {}
+  }
+
+  const powertoolsSettingsPath = path.join(appDataDir, 'plugin_data', 'agy-powertools', 'settings.json');
+  try {
+    const raw = await readFile(powertoolsSettingsPath, 'utf8');
+    const settings = JSON.parse(raw);
+    if (
+      settings &&
+      settings.enabled !== false &&
+      settings.localizeHostUi !== false &&
+      typeof settings.language === 'string' &&
+      settings.language.trim()
+    ) {
+      return settings.language.trim();
+    }
+  } catch {}
+
+  return 'en';
+}
+
+function injectHostLocaleMeta(html, hostLocale) {
+  const value = String(hostLocale || '').trim();
+  if (!value || typeof html !== 'string' || /<meta\s+name=["']rex-host-locale["']/i.test(html)) {
+    return html;
+  }
+  const escaped = value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const tag = `<meta name="rex-host-locale" content="${escaped}">`;
+  return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `  ${tag}\n</head>`) : `${tag}\n${html}`;
+}
+
+export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, rexBin, execute = executeFile, loadRegistry = defaultRegistry, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
   const binary = rexBin === undefined ? await resolveRexBin() : rexBin;
+  const currentHostLocale = async () => {
+    if (typeof getHostLocale !== 'function') return '';
+    try {
+      return String((await getHostLocale()) || '').trim();
+    } catch {
+      return '';
+    }
+  };
   const enqueue = queue(4);
   const inspections = new Map();
   const firstSeen = new Map();
@@ -506,9 +581,10 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const belongs = agent => !!currentConversation && agent.conversationId === currentConversation;
     const counts = { conv: agents.filter(belongs).length, managed: agents.filter(agent => agent.managed).length, all: agents.filter(agent => agent.alive).length };
     const selected = agents.filter(agent => scope === 'conv' ? belongs(agent) : scope === 'managed' ? agent.managed : agent.alive);
-    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, counts, agents: selected })).digest('hex').slice(0, 24);
+    const hostLocale = await currentHostLocale();
+    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostLocale, counts, agents: selected })).digest('hex').slice(0, 24);
     if (data.etag === etag) return { unchanged: true, etag };
-    return { unchanged: false, etag, conversationId: currentConversation, scope, counts, updatedAt: Date.now(), agents: selected };
+    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), counts, updatedAt: Date.now(), agents: selected };
   }
 
   async function capture(data) {
@@ -773,6 +849,12 @@ export async function createBackend({ conversationId, getConversationId = () => 
               : { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Static resource is not installed yet.' };
           }
         }
+        if (filename === 'index.html' && typeof response.body === 'string') {
+          const hostLocale = await currentHostLocale();
+          if (hostLocale) {
+            response = { ...response, body: injectHostLocaleMeta(response.body, hostLocale) };
+          }
+        }
       } else {
         const expectedMethod = ['/api/action', '/api/input', '/api/resize'].includes(pathname) ? 'POST' : 'GET';
         if (!['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/action', '/api/input', '/api/resize'].includes(pathname)) throw new HttpError(404, 'Not Found');
@@ -855,7 +937,10 @@ async function main() {
   } else if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const { SidecarApp, Response } = await import('sidecar_sdk');
     const app = new SidecarApp();
-    const backend = await createBackend({ getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '' });
+    const backend = await createBackend({
+      getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+      getHostLocale: resolveAntigravityHostLocale,
+    });
     const adapter = async (method, pathname, data) => {
       const result = await backend.handle(method, pathname, data);
       return new Response(result.body, { contentType: result.contentType, status: result.status, headers: result.headers });
