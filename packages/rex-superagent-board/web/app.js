@@ -35,7 +35,7 @@ async function ensureGhostty() {
   if (!ghosttyPromise) {
     ghosttyPromise = (async () => {
       if (!Ghostty || typeof Terminal !== 'function') {
-        throw new Error('ghostty-web 未加载');
+        throw new Error(t('ghosttyNotLoaded'));
       }
       try {
         const res = await apiFetch('/vendor/ghostty-vt.wasm', { method: 'GET' });
@@ -113,24 +113,243 @@ const API = {
   resize: '/api/resize',
 };
 
-const STATUS = {
-  busy: { label: '运行中', cls: 'busy' },
-  waiting_approval: { label: '等待审批', cls: 'waiting_approval' },
-  idle: { label: '空闲', cls: 'idle' },
-  exited: { label: '已退出', cls: 'exited' },
-  error: { label: '错误', cls: 'error' },
-  unknown: { label: '未知', cls: 'unknown' },
-  'non-agent': { label: '非代理', cls: 'exited' },
-};
-const statusInfo = (st) => STATUS[st] || { label: st || '未知', cls: 'unknown' };
-
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 let dynamicConversationId = '';
 let backendConversationId = '';
 const getConversationId = () => dynamicConversationId || window.sidecar?.conversationId || params.get('conversationId') || backendConversationId || '';
 
+const I18N = {
+  en: {
+    scopeAria: 'Task scope',
+    scopeConv: 'Conversation',
+    scopeManaged: 'Managed',
+    scopeAll: 'All',
+    refresh: 'Refresh',
+    settings: 'Settings',
+    settingsTitle: 'Terminal Settings',
+    resetAll: 'Reset',
+    fontSizeLabel: 'Font Size',
+    fontAdjustAria: 'Adjust font size offset',
+    fontDec: 'Decrease font size',
+    fontResetTitle: 'Reset font size offset',
+    fontInc: 'Increase font size',
+    lineHeightLabel: 'Line Height',
+    lineAdjustAria: 'Adjust line height offset',
+    lineDec: 'Decrease line height',
+    lineResetTitle: 'Reset line height offset',
+    lineInc: 'Increase line height',
+    settingsFoot: 'Applies +/- offsets relative to the host app without overwriting host defaults.',
+    sidebarAria: 'Task list',
+    tasksHeading: 'Tasks',
+    exitedToggleTitle: 'Toggle exited tasks visibility',
+    emptyConvTitle: 'No subagents in this conversation yet',
+    emptyConvBody: 'Dispatch a subagent with rex-superagent to monitor and interact with it here.',
+    viewManaged: 'View Managed',
+    viewAll: 'View All',
+    retry: 'Retry',
+    cardsAria: 'Subagent tasks',
+    detailAria: 'Terminal view',
+    autoscrollTitle: 'Follow latest output',
+    termHostAria: 'Interactive terminal',
+    toBottom: 'Scroll to bottom',
+    ghosttyNotLoaded: 'ghostty-web failed to load',
+    requestTimeout: 'Request timed out',
+    justNow: 'just now',
+    minutesAgo: (n) => `${n}m ago`,
+    hoursAgo: (n) => `${n}h ago`,
+    daysAgo: (n) => `${n}d ago`,
+    clipboardFailed: 'Failed to copy to clipboard',
+    defaultVal: 'Default',
+    appCurrentMeta: (base, cur) => `App ${base} · Current ${cur}`,
+    appCurrentLineMeta: (base, cur, px) => `App ${base} · Current ${cur} (${px}px)`,
+    inputFailed: (msg) => `Failed to send input: ${msg}`,
+    terminalExited: 'This terminal has exited',
+    desktopCols: (cols, src) => `${cols}c (Desktop ${src}c)`,
+    liveWord: 'Live',
+    linesCount: (n) => `${n} lines`,
+    noOutputYet: 'No terminal output yet',
+    livePaused: 'Paused',
+    liveReconnecting: 'Reconnecting',
+    liveHiddenTitle: 'Page hidden; polling slowed',
+    liveErrorTitle: (err) => (err ? `Connection issue: ${err}` : 'Connection issue'),
+    liveAutoTitle: 'Auto-refreshing',
+    listCount: (n) => `${n}`,
+    exitedLabel: (n) => (n > 0 ? `Exited (${n})` : 'Exited'),
+    doneWrittenTitle: 'done file written',
+    requestFailed: (err) => `Request failed: ${err}`,
+    confirmSidecarRunning: 'Please verify the sidecar is running.',
+    noActiveTasks: 'No active tasks',
+    hiddenExitedBody: (n) => `${n} exited ${n === 1 ? 'task is' : 'tasks are'} hidden by default.`,
+    showExitedBtn: (n) => `Show exited (${n})`,
+    noMatchingSubagents: 'No matching subagents',
+    noMatchingManagedBody: 'Managed scope only includes registered blocks or labels matching "<Prefix> - <Topic>".',
+    noMatchingAllBody: 'No active blocks running an agent were found.',
+    waitingTerminalOutput: 'Waiting for terminal output…',
+    terminalLoadFailed: (msg) => `Terminal engine failed to load: ${msg}`,
+    sidecarOfflineTitle: 'Unable to connect to sidecar',
+    detailHiddenExitedBody: (n) => `${n} exited ${n === 1 ? 'task is' : 'tasks are'} hidden. Toggle "Exited" to inspect them.`,
+    noAvailableTasks: 'No available tasks',
+    noAvailableTasksBody: 'Switch scopes above or dispatch a subagent with rex-superagent to interact here.',
+    selectTaskTitle: 'Select a task',
+    selectTaskBody: 'Select a card to inspect and interact with its Rex terminal.',
+    badgeOffline: (label) => `${label} · Offline`,
+    hintApproval: 'Approval prompt detected — interact directly in the terminal below',
+    hintExited: 'Process exited (read-only snapshot)',
+    hintInteractive: 'Click terminal to type / arrow keys / paste / Ctrl+C',
+    doneWritten: 'done written',
+    doneWaiting: 'waiting for done',
+    exitedNoOutput: 'Process exited (no captured output)',
+    exitedWithCode: (code) => `Exited (code ${code})`,
+    retryingConnection: (msg) => `Retrying: ${msg}`,
+    captureFailed: (msg) => `Capture failed: ${msg}`,
+    status: {
+      busy: 'Running',
+      waiting_approval: 'Needs Approval',
+      idle: 'Idle',
+      exited: 'Exited',
+      error: 'Error',
+      unknown: 'Unknown',
+      'non-agent': 'Non-agent',
+    },
+  },
+  zh: {
+    scopeAria: '任务范围',
+    scopeConv: '当前对话',
+    scopeManaged: '受管',
+    scopeAll: '全部',
+    refresh: '刷新',
+    settings: '设置',
+    settingsTitle: '终端设置',
+    resetAll: '恢复默认',
+    fontSizeLabel: '字号',
+    fontAdjustAria: '调整字号偏移',
+    fontDec: '减小字号',
+    fontResetTitle: '恢复字号默认偏移',
+    fontInc: '增大字号',
+    lineHeightLabel: '行高',
+    lineAdjustAria: '调整行高偏移',
+    lineDec: '减小行高',
+    lineResetTitle: '恢复行高默认偏移',
+    lineInc: '增大行高',
+    settingsFoot: '基于宿主应用当前值进行 +/- 偏移，不直接覆盖宿主默认配置。',
+    sidebarAria: '任务列表',
+    tasksHeading: '任务',
+    exitedToggleTitle: '切换是否显示已退出的任务',
+    emptyConvTitle: '当前对话还没有子任务',
+    emptyConvBody: '用 rex-superagent 派发子代理后，这里会直接显示可交互终端。',
+    viewManaged: '查看受管',
+    viewAll: '查看全部',
+    retry: '重试',
+    cardsAria: '子代理任务',
+    detailAria: '终端视图',
+    autoscrollTitle: '跟随最新输出',
+    termHostAria: '交互式终端',
+    toBottom: '回到底部',
+    ghosttyNotLoaded: 'ghostty-web 未加载',
+    requestTimeout: '请求超时',
+    justNow: '刚刚',
+    minutesAgo: (n) => `${n} 分钟前`,
+    hoursAgo: (n) => `${n} 小时前`,
+    daysAgo: (n) => `${n} 天前`,
+    clipboardFailed: '无法写入剪贴板',
+    defaultVal: '默认',
+    appCurrentMeta: (base, cur) => `App ${base} · 当前 ${cur}`,
+    appCurrentLineMeta: (base, cur, px) => `App ${base} · 当前 ${cur} (${px}px)`,
+    inputFailed: (msg) => `输入发送失败：${msg}`,
+    terminalExited: '该终端已退出',
+    desktopCols: (cols, src) => `${cols}c (桌面 ${src}c)`,
+    liveWord: '实时',
+    linesCount: (n) => `${n} 行`,
+    noOutputYet: '终端暂无输出',
+    livePaused: '暂停',
+    liveReconnecting: '重连中',
+    liveHiddenTitle: '页面不可见，刷新已降频',
+    liveErrorTitle: (err) => (err ? `连接异常：${err}` : '连接异常'),
+    liveAutoTitle: '自动刷新中',
+    listCount: (n) => `${n} 个`,
+    exitedLabel: (n) => (n > 0 ? `已退出 (${n})` : '已退出'),
+    doneWrittenTitle: 'done 文件已写入',
+    requestFailed: (err) => `请求失败：${err}`,
+    confirmSidecarRunning: '请确认 sidecar 正在运行。',
+    noActiveTasks: '暂无活跃任务',
+    hiddenExitedBody: (n) => `当前有 ${n} 个已退出任务（默认隐藏）。`,
+    showExitedBtn: (n) => `显示已退出 (${n})`,
+    noMatchingSubagents: '没有匹配的子代理',
+    noMatchingManagedBody: '受管范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。',
+    noMatchingAllBody: '当前没有发现任何带 agent 的活跃 block。',
+    waitingTerminalOutput: '等待终端输出…',
+    terminalLoadFailed: (msg) => `终端引擎加载失败：${msg}`,
+    sidecarOfflineTitle: '无法连接 sidecar',
+    detailHiddenExitedBody: (n) => `已隐藏 ${n} 个已退出任务，可开启「已退出」开关查看。`,
+    noAvailableTasks: '暂无可用任务',
+    noAvailableTasksBody: '切换顶部范围或用 rex-superagent 派发任务后，在这里直接交互终端。',
+    selectTaskTitle: '选择一个任务',
+    selectTaskBody: '选中后可直接在这里查看并操作 Rex 终端。',
+    badgeOffline: (label) => `${label} · 离线`,
+    hintApproval: '检测到审批确认 — 请直接在下方终端中按提示操作',
+    hintExited: '该进程已退出（只读快照）',
+    hintInteractive: '点击终端可直接键入 / 方向键 / 粘贴 / Ctrl+C',
+    doneWritten: 'done 已写入',
+    doneWaiting: 'done 等待中',
+    exitedNoOutput: '该进程已退出（无历史输出）',
+    exitedWithCode: (code) => `已退出 (code ${code})`,
+    retryingConnection: (msg) => `连接重试：${msg}`,
+    captureFailed: (msg) => `读取失败：${msg}`,
+    status: {
+      busy: '运行中',
+      waiting_approval: '等待审批',
+      idle: '空闲',
+      exited: '已退出',
+      error: '错误',
+      unknown: '未知',
+      'non-agent': '非代理',
+    },
+  },
+};
+
+function normalizeLocale(raw) {
+  const value = String(raw || '').trim();
+  return /^zh(?:$|[-_])/i.test(value) ? 'zh' : 'en';
+}
+
+function resolveInitialLocale() {
+  const explicit = params.get('lang') || params.get('locale');
+  if (explicit) return normalizeLocale(explicit);
+  const sidecarLocale = window.sidecar?.locale || window.sidecar?.language;
+  if (sidecarLocale) return normalizeLocale(sidecarLocale);
+  const navLocale = typeof navigator !== 'undefined'
+    ? navigator.language || (Array.isArray(navigator.languages) ? navigator.languages[0] : '')
+    : '';
+  return normalizeLocale(navLocale);
+}
+
+function t(key, ...args) {
+  const dict = I18N[state.locale] || I18N.en;
+  const entry = dict[key] !== undefined ? dict[key] : I18N.en[key];
+  return typeof entry === 'function' ? entry(...args) : entry;
+}
+
+const STATUS_CLS = {
+  busy: 'busy',
+  waiting_approval: 'waiting_approval',
+  idle: 'idle',
+  exited: 'exited',
+  error: 'error',
+  unknown: 'unknown',
+  'non-agent': 'exited',
+};
+const statusInfo = (st) => {
+  const dict = (I18N[state.locale] || I18N.en).status;
+  return {
+    label: dict[st] || st || dict.unknown,
+    cls: STATUS_CLS[st] || 'unknown',
+  };
+};
+
 const state = {
+  locale: resolveInitialLocale(),
+  hostLocale: '',
   scope: 'conv',
   userLockedScope: false,
   autoManagedFallback: false,
@@ -217,7 +436,7 @@ async function getJson(path, { timeoutMs = 12000, signal: externalSignal } = {})
     }
     return res.json();
   } catch (err) {
-    if (timedOut) throw new Error('请求超时');
+    if (timedOut) throw new Error(t('requestTimeout'));
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
@@ -252,12 +471,12 @@ function timeAgo(v) {
   const ms = toMs(v);
   if (!ms) return '';
   const diff = Date.now() - ms;
-  if (diff < 45_000) return '刚刚';
+  if (diff < 45_000) return t('justNow');
   const min = Math.round(diff / 60_000);
-  if (min < 60) return `${min} 分钟前`;
+  if (min < 60) return t('minutesAgo', min);
   const hr = Math.round(diff / 3_600_000);
-  if (hr < 24) return `${hr} 小时前`;
-  return `${Math.round(diff / 86_400_000)} 天前`;
+  if (hr < 24) return t('hoursAgo', hr);
+  return t('daysAgo', Math.round(diff / 86_400_000));
 }
 
 function clockTime(v) {
@@ -570,6 +789,38 @@ new MutationObserver(() => syncScheme()).observe(document.documentElement, {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => syncScheme());
 document.fonts?.addEventListener?.('loadingdone', () => applyTerminalTheme());
 document.fonts?.ready?.then(() => applyTerminalTheme()).catch(() => {});
+function applyStaticLocale() {
+  document.documentElement.lang = state.locale === 'zh' ? 'zh-CN' : 'en';
+  for (const el of document.querySelectorAll('[data-i18n]')) {
+    const key = el.getAttribute('data-i18n');
+    if (key) el.textContent = t(key);
+  }
+  for (const el of document.querySelectorAll('[data-i18n-title]')) {
+    const key = el.getAttribute('data-i18n-title');
+    if (key) el.setAttribute('title', t(key));
+  }
+  for (const el of document.querySelectorAll('[data-i18n-aria]')) {
+    const key = el.getAttribute('data-i18n-aria');
+    if (key) el.setAttribute('aria-label', t(key));
+  }
+}
+
+function setLocale(rawLocale) {
+  if (params.get('lang') || params.get('locale')) return;
+  const next = normalizeLocale(rawLocale);
+  if (next === state.locale) return;
+  state.locale = next;
+  applyStaticLocale();
+  renderSettingsControls();
+  renderLive();
+  renderCounts();
+  state.cardSig = '';
+  renderCards();
+  renderEmptyStates();
+  renderDetail();
+  refreshCaptureStatus();
+}
+
 window.addEventListener('message', (event) => {
   if (event.data?.type === 'theme-change') {
     if (!window.sidecar && (event.source === window || event.source === window.parent)) {
@@ -585,6 +836,11 @@ window.addEventListener('message', (event) => {
   } else if (event.data?.type === 'rex-host-context') {
     if (event.source === window || event.source === window.parent) {
       const payload = event.data.payload || {};
+      const nextLocale = typeof payload.locale === 'string' ? payload.locale.trim() : '';
+      if (nextLocale && nextLocale !== state.hostLocale) {
+        state.hostLocale = nextLocale;
+        setLocale(nextLocale);
+      }
       const nextConv = typeof payload.conversationId === 'string' ? payload.conversationId : '';
       const nextBlockId = typeof payload.blockId === 'string' ? payload.blockId : '';
       const nextScope = ['conv', 'managed', 'all'].includes(payload.scope) ? payload.scope : '';
@@ -658,7 +914,7 @@ function ensureTerminal() {
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.code === 'KeyC' && term.hasSelection()) {
       if (!document.execCommand('copy')) {
-        void navigator.clipboard?.writeText(term.getSelection()).catch(() => toast('无法写入剪贴板', 'error'));
+        void navigator.clipboard?.writeText(term.getSelection()).catch(() => toast(t('clipboardFailed'), 'error'));
       }
       return true;
     }
@@ -931,12 +1187,12 @@ function formatPx(value) {
 }
 
 function formatFontDelta(delta) {
-  if (!delta) return '默认';
+  if (!delta) return t('defaultVal');
   return `${delta > 0 ? '+' : ''}${Number.isInteger(delta) ? delta : Number(delta.toFixed(1))}px`;
 }
 
 function formatLineHeightDelta(delta) {
-  if (!delta) return '默认';
+  if (!delta) return t('defaultVal');
   return `${delta > 0 ? '+' : ''}${delta.toFixed(1)}`;
 }
 
@@ -948,14 +1204,14 @@ function renderSettingsControls(typo = readTerminalTypography()) {
   $('settings-btn').dataset.customized = String(customized);
   $('settings-reset-all').disabled = !customized;
 
-  $('setting-font-meta').textContent = `App ${formatPx(typo.baseFontSize)} · 当前 ${formatPx(typo.fontSize)}`;
+  $('setting-font-meta').textContent = t('appCurrentMeta', formatPx(typo.baseFontSize), formatPx(typo.fontSize));
   $('font-dec').disabled = typo.fontSize <= MIN_FONT_SIZE;
   $('font-inc').disabled = typo.fontSize >= MAX_FONT_SIZE;
   $('font-reset').textContent = formatFontDelta(typo.fontSizeDelta);
   $('font-reset').disabled = !fontChanged;
   $('font-reset').dataset.modified = String(fontChanged);
 
-  $('setting-line-meta').textContent = `App ${typo.baseLineHeight.toFixed(2)} · 当前 ${typo.lineHeight.toFixed(2)} (${typo.cellHeight}px)`;
+  $('setting-line-meta').textContent = t('appCurrentLineMeta', typo.baseLineHeight.toFixed(2), typo.lineHeight.toFixed(2), typo.cellHeight);
   $('line-dec').disabled = typo.lineHeight <= MIN_LINE_HEIGHT;
   $('line-inc').disabled = typo.lineHeight >= MAX_LINE_HEIGHT;
   $('line-reset').textContent = formatLineHeightDelta(typo.lineHeightDelta);
@@ -1075,7 +1331,7 @@ async function flushPendingInput() {
           scheduleInputBursts();
         }
       } catch (err) {
-        toast(`输入发送失败：${String(err.message || err).slice(0, 100)}`, 'error');
+        toast(t('inputFailed', String(err.message || err).slice(0, 100)), 'error');
       }
     }
   } finally {
@@ -1087,7 +1343,7 @@ function sendTerminalInput(data) {
   const agent = state.selected;
   if (!agent || !data) return;
   if (agent.status === 'exited' || !agent.alive) {
-    toast('该终端已退出', 'error');
+    toast(t('terminalExited'), 'error');
     return;
   }
   // Mode 1003 (any-event mouse tracking, e.g. opencode) emits continuous hover
@@ -1158,11 +1414,11 @@ function renderStreamStatus(owner, sourceCols, capturedAt) {
   if (state.term?.cols) {
     bits.push(
       owner && sourceCols && sourceCols !== state.term.cols
-        ? `${state.term.cols}c (桌面 ${sourceCols}c)`
+        ? t('desktopCols', state.term.cols, sourceCols)
         : `${state.term.cols}c`,
     );
   }
-  bits.push('实时');
+  bits.push(t('liveWord'));
   const ts = capturedAt || state.streamUpdatedAt;
   if (ts) bits.push(clockTime(ts));
   $('capture-status').textContent = bits.join(' · ');
@@ -1174,11 +1430,11 @@ function renderCaptureFallbackStatus() {
   if (cols) {
     bits.push(
       state.lastOwner && state.lastSourceCols && state.lastSourceCols !== cols
-        ? `${cols}c (桌面 ${state.lastSourceCols}c)`
+        ? t('desktopCols', cols, state.lastSourceCols)
         : `${cols}c`,
     );
   }
-  if (state.captureLineCount) bits.push(`${state.captureLineCount} 行`);
+  if (state.captureLineCount) bits.push(t('linesCount', state.captureLineCount));
   if (clockTime(state.captureAt)) bits.push(clockTime(state.captureAt));
   $('capture-status').textContent = bits.join(' · ');
 }
@@ -1218,7 +1474,7 @@ function paintVt(data, force = false) {
   writeTerminal(term, vt, true);
 
   $('terminal-empty').classList.toggle('hidden', vt.length > 0);
-  if (!vt) $('terminal-empty').textContent = '终端暂无输出';
+  if (!vt) $('terminal-empty').textContent = t('noOutputYet');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1310,12 +1566,12 @@ function renderLive() {
   const stale = !hidden && (!state.lastOk || Date.now() - state.lastOk > STALE_AFTER_MS);
   live.classList.toggle('paused', hidden);
   live.classList.toggle('stale', stale && !hidden);
-  label.textContent = hidden ? '暂停' : stale ? '重连中' : 'Live';
+  label.textContent = hidden ? t('livePaused') : stale ? t('liveReconnecting') : t('liveWord');
   live.title = hidden
-    ? '页面不可见，刷新已降频'
+    ? t('liveHiddenTitle')
     : stale
-      ? `连接异常${state.lastError ? `：${state.lastError}` : ''}`
-      : '自动刷新中';
+      ? t('liveErrorTitle', state.lastError)
+      : t('liveAutoTitle');
 }
 
 function isExitedAgent(agent) {
@@ -1362,15 +1618,15 @@ function renderCounts() {
   }
   const visibleCount = getVisibleAgents().length;
   const exitedCount = getExitedCount();
-  $('list-meta').textContent = visibleCount ? `${visibleCount} 个` : '';
+  $('list-meta').textContent = visibleCount ? t('listCount', visibleCount) : '';
   $('show-exited').checked = state.showExited;
-  $('show-exited-label').textContent = exitedCount > 0 ? `已退出 (${exitedCount})` : '已退出';
+  $('show-exited-label').textContent = t('exitedLabel', exitedCount);
 }
 
 function doneMark() {
   const span = document.createElement('span');
   span.className = 'done-mark';
-  span.title = 'done 文件已写入';
+  span.title = t('doneWrittenTitle');
   span.innerHTML =
     '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 5"></path></svg>';
   return span;
@@ -1488,8 +1744,8 @@ function renderEmptyStates() {
   $('list-skeleton').classList.toggle('hidden', settled);
   $('list-error').classList.toggle('hidden', !errored || (state.loaded && !empty));
   $('list-error-body').textContent = state.lastError
-    ? `请求失败：${state.lastError}`
-    : '请确认 sidecar 正在运行。';
+    ? t('requestFailed', state.lastError)
+    : t('confirmSidecarRunning');
   const showEmpty = settled && empty && !errored;
   const onlyHiddenExited = showEmpty && hiddenExited > 0;
   const showConv = showEmpty && !onlyHiddenExited && state.scope === 'conv';
@@ -1500,16 +1756,16 @@ function renderEmptyStates() {
   $('root').classList.toggle('has-hidden-exited', hiddenExited > 0);
   const showExitedBtn = $('empty-show-exited-btn');
   if (onlyHiddenExited) {
-    $('list-empty-other-title').textContent = '暂无活跃任务';
-    $('list-empty-other-body').textContent = `当前有 ${hiddenExited} 个已退出任务（默认隐藏）。`;
-    showExitedBtn.textContent = `显示已退出 (${hiddenExited})`;
+    $('list-empty-other-title').textContent = t('noActiveTasks');
+    $('list-empty-other-body').textContent = t('hiddenExitedBody', hiddenExited);
+    showExitedBtn.textContent = t('showExitedBtn', hiddenExited);
     showExitedBtn.classList.remove('hidden');
   } else if (showOther) {
-    $('list-empty-other-title').textContent = '没有匹配的子代理';
+    $('list-empty-other-title').textContent = t('noMatchingSubagents');
     $('list-empty-other-body').textContent =
       state.scope === 'managed'
-        ? '受管范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。'
-        : '当前没有发现任何带 agent 的活跃 block。';
+        ? t('noMatchingManagedBody')
+        : t('noMatchingAllBody');
     showExitedBtn.classList.add('hidden');
   } else {
     showExitedBtn.classList.add('hidden');
@@ -1609,7 +1865,7 @@ async function selectAgent(blockId, { auto = false } = {}) {
     writeTerminal(state.term, '', true, false);
   }
   $('terminal-empty').classList.remove('hidden');
-  $('terminal-empty').textContent = '等待终端输出…';
+  $('terminal-empty').textContent = t('waitingTerminalOutput');
   $('capture-status').textContent = '';
   updateToBottom();
   for (const [id, card] of state.cardNodes) {
@@ -1622,7 +1878,7 @@ async function selectAgent(blockId, { auto = false } = {}) {
   } catch (err) {
     if (state.selectedId === blockId) {
       $('terminal-empty').classList.remove('hidden');
-      $('terminal-empty').textContent = `终端引擎加载失败：${String(err?.message || err).slice(0, 80)}`;
+      $('terminal-empty').textContent = t('terminalLoadFailed', String(err?.message || err).slice(0, 80));
     }
     return;
   }
@@ -1709,17 +1965,17 @@ function renderDetail() {
     const visibleCount = getVisibleAgents().length;
     const hiddenExited = state.showExited ? 0 : getExitedCount();
     if (state.lastError && state.agents.length === 0) {
-      $('detail-empty-title').textContent = '无法连接 sidecar';
+      $('detail-empty-title').textContent = t('sidecarOfflineTitle');
       $('detail-empty-body').textContent = state.lastError;
     } else if (state.loaded && visibleCount === 0 && hiddenExited > 0) {
-      $('detail-empty-title').textContent = '暂无活跃任务';
-      $('detail-empty-body').textContent = `已隐藏 ${hiddenExited} 个已退出任务，可开启「已退出」开关查看。`;
+      $('detail-empty-title').textContent = t('noActiveTasks');
+      $('detail-empty-body').textContent = t('detailHiddenExitedBody', hiddenExited);
     } else if (state.loaded && visibleCount === 0) {
-      $('detail-empty-title').textContent = '暂无可用任务';
-      $('detail-empty-body').textContent = '切换顶部范围或用 rex-superagent 派发任务后，在这里直接交互终端。';
+      $('detail-empty-title').textContent = t('noAvailableTasks');
+      $('detail-empty-body').textContent = t('noAvailableTasksBody');
     } else {
-      $('detail-empty-title').textContent = '选择一个任务';
-      $('detail-empty-body').textContent = '选中后可直接在这里查看并操作 Rex 终端。';
+      $('detail-empty-title').textContent = t('selectTaskTitle');
+      $('detail-empty-body').textContent = t('selectTaskBody');
     }
     return;
   }
@@ -1729,7 +1985,7 @@ function renderDetail() {
   const info = statusInfo(agent.status);
   const badge = $('detail-badge');
   badge.className = `badge ${info.cls}`;
-  badge.textContent = state.selectedStale ? `${info.label} · 离线` : info.label;
+  badge.textContent = state.selectedStale ? t('badgeOffline', info.label) : info.label;
 
   $('detail-label').textContent = agentLabel(agent);
   $('detail-agent').textContent = agent.agentType || '';
@@ -1746,13 +2002,13 @@ function renderDetail() {
   const hint = $('term-hint');
   hint.className = 'term-hint';
   if (waiting) {
-    hint.textContent = '检测到审批确认 — 请直接在下方终端中按提示操作';
+    hint.textContent = t('hintApproval');
     hint.classList.add('warn');
   } else if (gone) {
-    hint.textContent = '该进程已退出（只读快照）';
+    hint.textContent = t('hintExited');
     hint.classList.add('readonly');
   } else {
-    hint.textContent = '点击终端可直接键入 / 方向键 / 粘贴 / Ctrl+C';
+    hint.textContent = t('hintInteractive');
   }
 }
 
@@ -1769,12 +2025,12 @@ function renderDone(agent) {
     cell.classList.add('ok');
     cell.appendChild(doneMark());
     const text = document.createElement('span');
-    text.textContent = 'done 已写入';
+    text.textContent = t('doneWritten');
     cell.appendChild(text);
   } else {
     cell.classList.add('missing');
     const text = document.createElement('span');
-    text.textContent = 'done 等待中';
+    text.textContent = t('doneWaiting');
     cell.appendChild(text);
   }
   cell.title = path;
@@ -1793,7 +2049,7 @@ async function startStreamLoop() {
   if (!agent || state.selectedStale || document.hidden) return;
   if (agent.status === 'exited' || !agent.alive) {
     state.streamMode = false;
-    if (!$('terminal-empty').classList.contains('hidden')) $('terminal-empty').textContent = '该进程已退出（无历史输出）';
+    if (!$('terminal-empty').classList.contains('hidden')) $('terminal-empty').textContent = t('exitedNoOutput');
     return;
   }
   if (!agent.sessionId) {
@@ -1846,7 +2102,7 @@ async function startStreamLoop() {
         const initial = String(data.chunk || '').replace(/\r?\n$/, '');
         writeTerminal(term, initial, true);
         $('terminal-empty').classList.toggle('hidden', initial.length > 0);
-        if (!initial) $('terminal-empty').textContent = '终端暂无输出';
+        if (!initial) $('terminal-empty').textContent = t('noOutputYet');
         renderStreamStatus(data.owner, data.cols, Date.now());
       } else if (data.chunk) {
         writeTerminal(term, String(data.chunk));
@@ -1858,13 +2114,13 @@ async function startStreamLoop() {
 
       if (data.closed || data.exitCode != null) {
         if (data.exitCode != null) {
-          $('capture-status').textContent = `已退出 (code ${data.exitCode})`;
+          $('capture-status').textContent = t('exitedWithCode', data.exitCode);
         }
         return;
       }
     } catch (err) {
       if (gen !== state.streamGen || ac?.signal?.aborted) return;
-      $('capture-status').textContent = `连接重试：${String(err.message || err).slice(0, 60)}`;
+      $('capture-status').textContent = t('retryingConnection', String(err.message || err).slice(0, 60));
       await new Promise((r) => setTimeout(r, 800));
     }
   }
@@ -1892,7 +2148,7 @@ async function pollCapture() {
     }
   } catch (err) {
     if (state.selectedId === agent.blockId) {
-      $('capture-status').textContent = `读取失败：${String(err.message || err).slice(0, 80)}`;
+      $('capture-status').textContent = t('captureFailed', String(err.message || err).slice(0, 80));
     }
   } finally {
     state.captureInFlight = false;
@@ -2049,6 +2305,7 @@ function boot() {
       state.scope = 'managed';
       state.autoManagedFallback = true;
     }
+    applyStaticLocale();
     syncScheme();
     bind();
     renderSettingsControls();
@@ -2056,7 +2313,7 @@ function boot() {
     renderEmptyStates();
     renderDetail();
     void ensureGhostty().catch((err) => {
-      toast(`终端引擎加载失败：${String(err?.message || err).slice(0, 80)}`, 'error');
+      toast(t('terminalLoadFailed', String(err?.message || err).slice(0, 80)), 'error');
     });
     void pollBoard();
   } catch (err) {

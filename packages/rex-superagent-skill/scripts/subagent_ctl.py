@@ -1258,7 +1258,7 @@ def send_prompt_to_block(
                 )
                 with open(task_handoff_file, "w", encoding="utf-8") as f:
                     f.write(text.rstrip() + "\n")
-                payload = f"请读取并严格执行任务文件（含全部约束与 Completion Contract）：{task_handoff_file}"
+                payload = f"Please read and strictly follow the task handoff file (including all constraints and the Completion Contract): {task_handoff_file}"
             except RuntimeError:
                 # Fallback if workspace has no gitignored temp dir: use bracketed paste
                 payload = f"\x1b[200~{text}\x1b[201~"
@@ -1957,7 +1957,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Example:\n"
             "  subagent_ctl.py spawn --agent opencode --cwd /path/to/repo --topic EditRouter \\\n"
-            "    --wait-ready --auto-done --task '实现 ...' --json"
+            "    --wait-ready --auto-done --task 'Implement ...' --json"
         ),
         formatter_class=raw,
     )
@@ -2017,7 +2017,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Example:\n"
-            "  subagent_ctl.py send <block_id> --task '继续处理 ...' --auto-done --json"
+            "  subagent_ctl.py send <block_id> --task 'Continue with ...' --auto-done --json"
         ),
         formatter_class=raw,
     )

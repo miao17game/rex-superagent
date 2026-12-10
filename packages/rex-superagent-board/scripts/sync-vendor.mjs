@@ -20,7 +20,7 @@ export function resolveGhosttyDist() {
   try {
     return path.dirname(require.resolve('ghostty-web'));
   } catch {
-    throw new Error('无法定位 ghostty-web：请先在仓库根目录执行 pnpm install。');
+    throw new Error('Cannot locate ghostty-web: please run `pnpm install` at the repository root first.');
   }
 }
 

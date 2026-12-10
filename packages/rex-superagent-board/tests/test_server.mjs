@@ -628,6 +628,27 @@ async function runTests() {
     }
   });
 
+  await test('Board frontend defaults to English and keeps en/zh i18n keys in parity', async () => {
+    const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web');
+    const html = await readFile(path.join(webDir, 'index.html'), 'utf8');
+    const js = await readFile(path.join(webDir, 'app.js'), 'utf8');
+    assert.match(html, /<html lang="en">/);
+    assert.doesNotMatch(html, /[\u4e00-\u9fff]/);
+    const match = js.match(/const I18N = (\{[\s\S]*?\n\});/);
+    assert.ok(match, 'expected I18N catalog in web/app.js');
+    const i18n = Function(`return (${match[1]});`)();
+    const enKeys = Object.keys(i18n.en).sort();
+    const zhKeys = Object.keys(i18n.zh).sort();
+    assert.deepEqual(enKeys, zhKeys);
+    assert.deepEqual(Object.keys(i18n.en.status).sort(), Object.keys(i18n.zh.status).sort());
+    for (const key of enKeys) {
+      if (key === 'status') continue;
+      assert.equal(typeof i18n.en[key], typeof i18n.zh[key], `type mismatch for I18N key ${key}`);
+    }
+    assert.match(js, /normalizeLocale[\s\S]*\^zh/);
+    assert.match(js, /payload\.locale/);
+  });
+
   console.log(`\n${passed} test groups passed; all servers and child processes stopped.`);
 }
 

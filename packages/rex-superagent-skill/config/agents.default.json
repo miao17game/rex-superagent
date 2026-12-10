@@ -7,8 +7,8 @@
       "cli": ["opencode"],
       "model_flag": "-m",
       "default_model": null,
-      "role": "日常代码编辑、中低难度功能实现、定向修改、终端任务",
-      "avoid": "文档编写、架构设计、复杂问题分析、探索性任务"
+      "role": "Day-to-day code edits, small-to-medium feature implementation, targeted fixes, and terminal tasks",
+      "avoid": "Documentation writing, architecture design, complex root-cause analysis, and open-ended exploration"
     },
     "codex": {
       "enabled": true,
@@ -17,8 +17,8 @@
       "yolo_cli": ["codex", "--yolo"],
       "model_flag": "-m",
       "default_model": null,
-      "role": "局部复杂逻辑与接口设计、复杂代码分析、高难度重构与方案设计",
-      "avoid": "文档交付类文书工作、Code Review"
+      "role": "Complex local logic, API design, deep code analysis, high-difficulty refactoring, and technical design",
+      "avoid": "Documentation deliverables and code review"
     },
     "claude-code": {
       "enabled": true,
@@ -26,8 +26,8 @@
       "cli": ["claude"],
       "model_flag": "--model",
       "default_model": null,
-      "role": "复杂架构设计、深度问题排查、跨模块推理、Code Review",
-      "avoid": "日常代码编辑、中低难度功能实现、定向修改、非开放性明确任务"
+      "role": "Complex architecture design, deep debugging, cross-module reasoning, and code review",
+      "avoid": "Routine code edits, small-to-medium feature work, and narrow mechanical changes"
     },
     "pi": {
       "enabled": true,
@@ -35,8 +35,8 @@
       "cli": ["pi"],
       "model_flag": "--model",
       "default_model": null,
-      "role": "文档编写、技术方案、总结报告、分析推理",
-      "avoid": "直接编写代码"
+      "role": "Documentation, technical specs, summary reports, and analytical reasoning",
+      "avoid": "Direct production code editing"
     },
     "deepseek-harness": {
       "enabled": false,
@@ -44,8 +44,8 @@
       "cli": ["dsh", "tui"],
       "model_flag": "--model",
       "default_model": null,
-      "role": "暂时闲置，仅明确放行时派发",
-      "avoid": "默认禁止全部任务"
+      "role": "Standby agent — dispatch only when explicitly enabled or allowed",
+      "avoid": "Disabled for all tasks by default"
     },
     "antigravity": {
       "enabled": false,
@@ -53,8 +53,8 @@
       "cli": ["agy"],
       "model_flag": "--model",
       "default_model": null,
-      "role": "暂时闲置，仅明确放行时派发",
-      "avoid": "默认禁止全部任务"
+      "role": "Standby agent — dispatch only when explicitly enabled or allowed",
+      "avoid": "Disabled for all tasks by default"
     }
   }
 }

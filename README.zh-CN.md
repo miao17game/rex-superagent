@@ -230,7 +230,7 @@ python3 "$CTL" stop <block_id> --close
 
 ## 文档导航
 
-- [安装与部署指南（环境变量、多客户端复用与排障手册）](docs/deployment.md)
-- [`@bigmogician/rex-superagent-skill` 控制器与协议详情](packages/rex-superagent-skill/README.md)
-- [`@bigmogician/rex-superagent-ui-antigravity` Sidecar 与 API 详情](packages/rex-superagent-ui-antigravity/README.md)
-- [English README](README.md)
+- [安装与部署指南（环境变量、多客户端复用与排障手册）](docs/deployment.zh-CN.md)
+- [`@bigmogician/rex-superagent-skill` 控制器与协议详情](packages/rex-superagent-skill/README.zh-CN.md)
+- [`@bigmogician/rex-superagent-ui-antigravity` Sidecar 与 API 详情](packages/rex-superagent-ui-antigravity/README.zh-CN.md)
+- [English README](README.md) · [English Deployment Guide](docs/deployment.md)

@@ -16,6 +16,7 @@ interface WindowSlot {
   focusScope: "" | "conv" | "managed" | "all";
   scheme: "light" | "dark";
   cssVariables: Record<string, string>;
+  locale: string;
   lastEtag: string;
 }
 
@@ -43,6 +44,7 @@ function buildInjectScript(slot: WindowSlot): string {
     type: "rex-host-context",
     payload: {
       conversationId: slot.conversationId,
+      ...(slot.locale ? { locale: slot.locale } : {}),
       ...(slot.focusBlockId ? { blockId: slot.focusBlockId } : {}),
       ...(slot.focusScope ? { scope: slot.focusScope } : {}),
     },
@@ -218,6 +220,7 @@ export async function setupMain(ctx: MainContext) {
         focusScope: "",
         scheme: "light",
         cssVariables: {},
+        locale: "",
         lastEtag: "",
       };
       slots.set(caller.window, slot);
@@ -267,6 +270,7 @@ export async function setupMain(ctx: MainContext) {
         slot.conversationId = input.conversationId;
         slot.scheme = input.scheme;
         slot.cssVariables = input.cssVariables;
+        if (typeof input.locale === "string") slot.locale = input.locale;
         if (input.blockId) slot.focusBlockId = input.blockId;
         if (input.scope) slot.focusScope = input.scope;
         await pushContext(slot);

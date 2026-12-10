@@ -81,7 +81,11 @@ function agentDisplayName(agent: BoardAgent): string {
   return topic || title || label || agent.agentType || agent.blockId;
 }
 
-function summarizeAgents(agents: readonly BoardAgent[]): {
+function isZhLocale(locale: string): boolean {
+  return /^zh(?:$|[-_])/i.test(locale.trim());
+}
+
+function summarizeAgents(agents: readonly BoardAgent[], zh: boolean): {
   label: string;
   tone?: ComposerPillTone;
   icon: "console" | "warning" | "circle-exclamation" | "circle-check";
@@ -93,50 +97,60 @@ function summarizeAgents(agents: readonly BoardAgent[]): {
 
   if (waiting > 0) {
     return {
-      label: `${waiting} 个子代理等待审批`,
+      label: zh
+        ? `${waiting} 个子代理等待审批`
+        : `${waiting} ${waiting === 1 ? "subagent needs" : "subagents need"} approval`,
       tone: "warning",
       icon: "warning",
     };
   }
   if (errored > 0) {
     return {
-      label: `${errored} 个子代理异常`,
+      label: zh
+        ? `${errored} 个子代理异常`
+        : `${errored} ${errored === 1 ? "subagent" : "subagents"} errored`,
       tone: "danger",
       icon: "circle-exclamation",
     };
   }
   if (busy > 0) {
     return {
-      label: `${busy} 个子代理运行中`,
+      label: zh
+        ? `${busy} 个子代理运行中`
+        : `${busy} ${busy === 1 ? "subagent" : "subagents"} running`,
       icon: "console",
     };
   }
   if (alive > 0) {
     return {
-      label: `${alive} 个子代理空闲`,
+      label: zh
+        ? `${alive} 个子代理空闲`
+        : `${alive} ${alive === 1 ? "subagent" : "subagents"} idle`,
       tone: "success",
       icon: "circle-check",
     };
   }
   return {
-    label: `${agents.length} 个子代理已结束`,
+    label: zh
+      ? `${agents.length} 个子代理已结束`
+      : `${agents.length} ${agents.length === 1 ? "subagent" : "subagents"} finished`,
     tone: "success",
     icon: "console",
   };
 }
 
-function statusMeta(status: string): { label: string; tone?: ComposerPillTone; icon: "console" | "warning" | "circle-exclamation" | "circle-check" } {
+function statusMeta(status: string, zh: boolean): { label: string; tone?: ComposerPillTone; icon: "console" | "warning" | "circle-exclamation" | "circle-check" } {
   switch (status) {
     case "waiting_approval":
-      return { label: "等待审批", tone: "warning", icon: "warning" };
+      return { label: zh ? "等待审批" : "Needs Approval", tone: "warning", icon: "warning" };
     case "error":
-      return { label: "错误", tone: "danger", icon: "circle-exclamation" };
+      return { label: zh ? "错误" : "Error", tone: "danger", icon: "circle-exclamation" };
     case "busy":
-      return { label: "运行中", icon: "console" };
+      return { label: zh ? "运行中" : "Running", icon: "console" };
     case "idle":
-      return { label: "空闲", tone: "success", icon: "circle-check" };
+      return { label: zh ? "空闲" : "Idle", tone: "success", icon: "circle-check" };
     default:
-      return { label: "已退出", icon: "console" };
+      return { label: zh ? "已退出" : "Exited", icon: "console" };
   }
 }
 
@@ -227,6 +241,14 @@ export function setupWindow(ctx: SetupContext<any>) {
   }
 
   const activeSessionId = () => ctx.sessions.current()?.id ?? "";
+  const uiLocale = () => {
+    const sdkLocale = typeof (ctx as { locale?: { locale?: () => string } }).locale?.locale === "function"
+      ? (ctx as { locale: { locale: () => string } }).locale.locale()
+      : "";
+    if (sdkLocale) return sdkLocale;
+    return typeof navigator !== "undefined" ? navigator.language || "" : "";
+  };
+  const isZh = () => isZhLocale(uiLocale());
 
   async function refreshBoard(conversationId = activeSessionId()) {
     if (!boardIpc) return;
@@ -247,11 +269,13 @@ export function setupWindow(ctx: SetupContext<any>) {
       const scheme = ctx.appearance.mode();
       const monoFont = ctx.appearance.font("mono");
       const cssVariables = collectThemeVariables(monoFont);
+      const locale = uiLocale();
       await boardIpc.syncContext(
         {
           conversationId,
           scheme,
           cssVariables,
+          ...(locale ? { locale } : {}),
           ...(options?.blockId ? { blockId: options.blockId } : {}),
           ...(options?.scope ? { scope: options.scope } : {}),
         },
@@ -305,8 +329,10 @@ export function setupWindow(ctx: SetupContext<any>) {
       const convId = activeSessionId();
       const _mode = ctx.appearance.mode();
       const _font = ctx.appearance.font("mono");
+      const _locale = uiLocale();
       void _mode;
       void _font;
+      void _locale;
       scheduleHostContextSync(convId);
       void refreshBoard(convId);
     });
@@ -585,10 +611,15 @@ export function setupWindow(ctx: SetupContext<any>) {
             fallback={
               <div class="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-v2-text-text-muted">
                 <ctx.ui.Icon name="console" size="large" />
-                <div class="text-sm font-medium text-v2-text-text-base">Rex Subagents 看板</div>
+                <div class="text-sm font-medium text-v2-text-text-base">
+                  {isZh() ? "Rex Subagents 看板" : "Rex Subagents Board"}
+                </div>
                 <div class="max-w-sm text-xs">
-                  内嵌实时终端面板仅在 OpenCode Desktop 桌面端可用；请在桌面客户端打开，或在本地终端执行{" "}
-                  <code>rex</code> 查看子代理状态。
+                  {isZh()
+                    ? "内嵌实时终端面板仅在 OpenCode Desktop 桌面端可用；请在桌面客户端打开，或在本地终端执行 "
+                    : "The embedded live terminal panel is only available in OpenCode Desktop; open it in the desktop app or run "}
+                  <code>rex</code>
+                  {isZh() ? " 查看子代理状态。" : " in your terminal to inspect subagents."}
                 </div>
               </div>
             }
@@ -598,7 +629,9 @@ export function setupWindow(ctx: SetupContext<any>) {
               fallback={
                 <div class="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-v2-text-text-muted">
                   <ctx.ui.Icon name="circle-exclamation" size="large" class="text-v2-state-fg-danger" />
-                  <div class="text-sm font-medium text-v2-text-text-base">无法加载 Rex Subagents 面板</div>
+                  <div class="text-sm font-medium text-v2-text-text-base">
+                    {isZh() ? "无法加载 Rex Subagents 面板" : "Failed to load Rex Subagents panel"}
+                  </div>
                   <div class="max-w-md break-all text-xs">{embedError()}</div>
                 </div>
               }
@@ -615,7 +648,7 @@ export function setupWindow(ctx: SetupContext<any>) {
                   <Show when={!isPageReady()} fallback={null}>
                     <div class="flex items-center gap-2">
                       <ctx.ui.Loader size="small" />
-                      <span>正在加载 Rex 终端看板…</span>
+                      <span>{isZh() ? "正在加载 Rex 终端看板…" : "Loading Rex terminal board…"}</span>
                     </div>
                   </Show>
                 </div>
@@ -645,31 +678,37 @@ export function setupWindow(ctx: SetupContext<any>) {
     };
   });
 
-  ctx.add(Command, () => ({
-    id: "toggle",
-    title: "切换 Rex Subagents 面板",
-    description: "打开或隐藏 Rex 子代理实时终端看板",
-    keywords: "rex subagent board terminal",
-    group: "视图",
-    section: "terminal" as const,
-    bind: isMac ? "ctrl+meta+r" : "ctrl+alt+r",
-    slash: { name: "rex-board", after: "terminal" },
-    featured: true as const,
-    editable: true as const,
-    enabled: Boolean(ctx.sessions.current()),
-    run: () => toggleBoard(),
-  }));
+  ctx.add(Command, () => {
+    const zh = isZh();
+    return {
+      id: "toggle",
+      title: zh ? "切换 Rex Subagents 面板" : "Toggle Rex Subagents Panel",
+      description: zh ? "打开或隐藏 Rex 子代理实时终端看板" : "Show or hide the live Rex subagent terminal board",
+      keywords: "rex subagent board terminal",
+      group: zh ? "视图" : "View",
+      section: "terminal" as const,
+      bind: isMac ? "ctrl+meta+r" : "ctrl+alt+r",
+      slash: { name: "rex-board", after: "terminal" },
+      featured: true as const,
+      editable: true as const,
+      enabled: Boolean(ctx.sessions.current()),
+      run: () => toggleBoard(),
+    };
+  });
 
-  ctx.add(Command, () => ({
-    id: "open",
-    title: "打开 Rex Subagents 面板",
-    description: "打开侧边栏并聚焦到 Rex 子代理终端看板",
-    keywords: "rex subagent board open",
-    group: "视图",
-    section: "terminal" as const,
-    enabled: Boolean(ctx.sessions.current()),
-    run: () => openBoard(),
-  }));
+  ctx.add(Command, () => {
+    const zh = isZh();
+    return {
+      id: "open",
+      title: zh ? "打开 Rex Subagents 面板" : "Open Rex Subagents Panel",
+      description: zh ? "打开侧边栏并聚焦到 Rex 子代理终端看板" : "Open the side panel and focus the Rex subagent terminal board",
+      keywords: "rex subagent board open",
+      group: zh ? "视图" : "View",
+      section: "terminal" as const,
+      enabled: Boolean(ctx.sessions.current()),
+      run: () => openBoard(),
+    };
+  });
 
   ctx.add(ComposerPill, {
     id: "subagents",
@@ -682,10 +721,11 @@ export function setupWindow(ctx: SetupContext<any>) {
       const visibleAgents = convAgents.length > 0 ? convAgents : snap.agents.filter((a) => a.status === "waiting_approval");
       if (visibleAgents.length === 0) return undefined;
 
-      const summary = summarizeAgents(visibleAgents);
+      const zh = isZh();
+      const summary = summarizeAgents(visibleAgents, zh);
       const rows: ComposerPillRow[] = [
         ...visibleAgents.slice(0, 6).map((agent) => {
-          const meta = statusMeta(agent.status);
+          const meta = statusMeta(agent.status, zh);
           const targetScope = agent.conversationId === convId ? "conv" : "managed";
           return {
             id: `agent-${agent.blockId}`,
@@ -698,7 +738,7 @@ export function setupWindow(ctx: SetupContext<any>) {
         }),
         {
           id: "open-board",
-          label: "打开 Rex Subagents 面板",
+          label: zh ? "打开 Rex Subagents 面板" : "Open Rex Subagents panel",
           icon: "console",
           detail: embedState()?.port ? `:${embedState()!.port}` : undefined,
           run: () => openBoard(input.session, { scope: convAgents.length > 0 ? "conv" : "managed" }),

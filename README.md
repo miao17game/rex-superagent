@@ -230,7 +230,7 @@ python3 "$CTL" stop <block_id> --close
 
 ## Documentation
 
-- [Installation, Environment Variables & Troubleshooting](docs/deployment.md) *(Chinese)*
-- [`@bigmogician/rex-superagent-skill` Reference](packages/rex-superagent-skill/README.md) *(Chinese)*
-- [`@bigmogician/rex-superagent-ui-antigravity` Reference](packages/rex-superagent-ui-antigravity/README.md) *(Chinese)*
-- [简体中文 README](README.zh-CN.md)
+- [Installation, Environment Variables & Troubleshooting](docs/deployment.md)
+- [`@bigmogician/rex-superagent-skill` Reference](packages/rex-superagent-skill/README.md)
+- [`@bigmogician/rex-superagent-ui-antigravity` Reference](packages/rex-superagent-ui-antigravity/README.md)
+- [简体中文 README](README.zh-CN.md) · [简体中文部署指南](docs/deployment.zh-CN.md)

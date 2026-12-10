@@ -566,12 +566,113 @@ async function testWindowDesktopSessionSyncLifecycle() {
   assert.equal(rpcCalls[0].opts.signal?.aborted, false);
 }
 
+async function testWindowLocaleFollowsHostApp() {
+  const code = await readFile(path.join(DIST_DIR, 'gui-experimental.cjs'), 'utf8');
+  const effectMod = require(require.resolve('effect'));
+  const contributions = [];
+  const syncContexts = [];
+  const effects = [];
+  const cleanups = [];
+  let currentLocale = 'en-US';
+
+  const fakeSolid = {
+    Show: () => null,
+    createMemo: fn => () => fn(),
+    createEffect: fn => { effects.push(fn); fn(); },
+    createSignal: init => {
+      let val = init;
+      return [() => val, next => { val = typeof next === 'function' ? next(val) : next; return val; }];
+    },
+    onCleanup: fn => { cleanups.push(fn); },
+    onMount: () => {},
+  };
+
+  const mod = { exports: {} };
+  const req = id => {
+    if (id === '@opencode/plugin/gui' || id === '@opencode/plugin/gui/main') {
+      return {
+        Plugin: { define: def => def },
+        Ipc: { define: spec => spec },
+        Command: { id: 'command' },
+        MenuItem: { id: 'menu-item' },
+        Panel: { id: 'panel' },
+        ComposerPill: { id: 'composer-pill' },
+        LinkHandler: { id: 'link-handler' },
+        createKeyed: () => {},
+        usePanel: () => ({ visible: () => true, placement: () => 'side' }),
+      };
+    }
+    if (id === '@opencode/plugin/rpc') return { Rpc: { define: spec => spec } };
+    if (id === 'effect') return effectMod;
+    if (id === 'solid-js') return fakeSolid;
+    if (id === 'solid-js/web') return createInertProxy(id);
+    if (id === 'electron' || id.startsWith('node:') || id === 'url') return createInertProxy(id);
+    throw new Error(`Unexpected window require: ${id}`);
+  };
+  Function('require', 'module', 'exports', 'process', code)(req, mod, mod.exports, undefined);
+  const plugin = mod.exports.default;
+
+  const abortController = new AbortController();
+  const fakeCtx = {
+    id: 'rex-superagent-ui',
+    signal: abortController.signal,
+    desktop: {},
+    locale: { locale: () => currentLocale },
+    main: () => ({
+      on: () => () => {},
+      ensureEmbed: async () => ({ embedId: 'e1', url: 'http://127.0.0.1:1/full', port: 1, pageReady: true }),
+      getBoard: async () => ({
+        ok: true,
+        rexAvailable: true,
+        etag: 'e',
+        conversationId: 'ses_1',
+        counts: { conv: 1, managed: 1, all: 1 },
+        agents: [{
+          blockId: 'blk_1', sessionId: 'ses_r', sessionLabel: '', windowId: '', windowLabel: '',
+          label: 'OC - Test', topic: 'Test', agentType: 'opencode', status: 'busy',
+          managed: true, cwd: '/tmp', title: '', taskSummary: '', conversationId: 'ses_1',
+          alive: true, doneDetected: false,
+        }],
+      }),
+      syncContext: async payload => { syncContexts.push(payload); },
+      setVisible: async () => {},
+    }),
+    sessions: { list: () => [], current: () => ({ id: 'ses_1', key: 'k1' }) },
+    appearance: { mode: () => 'dark', font: () => 'monospace' },
+    layout: { narrow: () => false, state: () => 'closed', open: () => {}, hide: () => {} },
+    add: (kind, entry) => { contributions.push({ kind: kind.id, entry }); },
+  };
+
+  plugin.setup(fakeCtx);
+  await new Promise(r => setTimeout(r, 80));
+
+  const toggleCmd = contributions.find(c => c.kind === 'command');
+  const pill = contributions.find(c => c.kind === 'composer-pill');
+  assert.equal(toggleCmd.entry().title, 'Toggle Rex Subagents Panel');
+  assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 subagent running');
+  assert.equal(syncContexts.at(-1)?.locale, 'en-US');
+
+  currentLocale = 'ja-JP';
+  assert.equal(toggleCmd.entry().title, 'Toggle Rex Subagents Panel');
+  assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 subagent running');
+
+  currentLocale = 'zh-CN';
+  for (const eff of effects) eff();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(toggleCmd.entry().title, '切换 Rex Subagents 面板');
+  assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 个子代理运行中');
+  assert.equal(syncContexts.at(-1)?.locale, 'zh-CN');
+  abortController.abort();
+  for (const fn of cleanups) fn();
+}
+
 async function run() {
   const tests = [
     ['build artifacts exist', testBuildArtifactsExist],
     ['server & rpc hooks and exports', testServerAndRpcBundleExportsAndHooks],
     ['gui bundle loads in main & window sandboxes', testGuiBundleSandboxLoadInMainAndWindow],
     ['window desktop session sync lifecycle', testWindowDesktopSessionSyncLifecycle],
+    ['window locale follows host app', testWindowLocaleFollowsHostApp],
     ['main lifecycle & in-memory board routes', testMainLifecycleAndInMemoryBoardServer],
   ];
   for (const [name, fn] of tests) {

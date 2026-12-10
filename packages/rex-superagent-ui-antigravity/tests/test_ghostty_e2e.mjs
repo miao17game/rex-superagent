@@ -22,18 +22,18 @@ const missing = [
 
 if (missing.length) {
   console.error([
-    '[test_ghostty_e2e] 缺少必需的环境变量：',
+    '[test_ghostty_e2e] Missing required environment variables:',
     ...missing.map(name => `  - ${name}`),
     '',
-    '这是需要真实 Rex 会话与 Playwright 的浏览器 E2E 测试，请这样运行：',
+    'This browser E2E test requires a live Rex session and Playwright. Run as:',
     '  REX_E2E_SESSION=session:<uuid> \\',
     '  REX_E2E_BLOCK_ID=block:<uuid> \\',
     '  REX_E2E_OTHER_BLOCK_ID=block:<uuid> \\',
     '  PLAYWRIGHT_CORE_PATH=/path/to/playwright-core/index.mjs \\',
-    '  node packages/rex-superagent-ui/tests/test_ghostty_e2e.mjs',
+    '  node packages/rex-superagent-ui-antigravity/tests/test_ghostty_e2e.mjs',
     '',
-    '可选：REX_BIN、REX_E2E_CHROME、REX_E2E_SDK_PRELOAD。',
-    '注意：REX_E2E_BLOCK_ID 对应的 block 仅作只读对照，不会被写入。',
+    'Optional: REX_BIN, REX_E2E_CHROME, REX_E2E_SDK_PRELOAD.',
+    'Note: REX_E2E_BLOCK_ID is treated as read-only and will never be written to.',
   ].join('\n'));
   process.exit(1);
 }
@@ -137,7 +137,7 @@ try {
 
   await page.evaluate(() => { document.body.style.fontSize = '19px'; });
   await select(page, temporaryId);
-  await page.waitForFunction(() => document.querySelector('#capture-status').textContent.includes('实时'));
+  await page.waitForFunction(() => /实时|Live/.test(document.querySelector('#capture-status').textContent));
   assert.ok(served.some(item => item.blockId === temporaryId && item.reset && item.hasData && item.status === 200));
   const initial = await page.evaluate(() => ({ size: e2eTerm.options.fontSize, computed: parseFloat(getComputedStyle(document.getElementById('terminal-host')).fontSize), cols: e2eTerm.cols }));
   assert.equal(initial.size, 19);
@@ -156,7 +156,7 @@ try {
   await theme(page, { '--card': '#21252a', '--foreground': '#e4e5e6', '--background': '#16191d' });
   await page.waitForFunction(old => e2eTerm.options.theme.background !== old && e2eTerm.renderer.getCanvas().getContext('2d').getImageData(0, 20, 1, 1).data[0] === 33, beforeTheme);
   assert.equal(await page.evaluate(() => e2eLoads), 1);
-  await page.waitForFunction(() => document.querySelector('#capture-status').textContent.includes('实时'));
+  await page.waitForFunction(() => /实时|Live/.test(document.querySelector('#capture-status').textContent));
 
   await focusCanvas();
   await command("printf 'REAL_%s\\n' ECHO_MARK");
@@ -255,7 +255,7 @@ try {
   assert.equal((await proxiedWasm).headers()['content-type'], 'application/wasm');
   assert.equal(await full.locator('#root').evaluate(root => root.classList.contains('mode-sidebar')), true);
   await select(full, protectedId);
-  await full.waitForFunction(() => document.querySelector('#capture-status').textContent.includes('实时') && document.querySelector('#terminal-empty').classList.contains('hidden'));
+  await full.waitForFunction(() => /实时|Live/.test(document.querySelector('#capture-status').textContent) && document.querySelector('#terminal-empty').classList.contains('hidden'));
   assert.ok(served.some(item => item.blockId === protectedId && item.reset && item.hasData && item.status === 200));
   assert.ok(await full.evaluate(() => Array.from({ length: e2eTerm.rows }, (_, row) => e2eTerm.wasmTerm.getLine(row)).flat().some(cell => cell.codepoint > 32)));
   const protectedWrites = blocked.filter(write => write.blockId === protectedId);
@@ -265,7 +265,7 @@ try {
   fallback = true;
   await page.reload();
   await select(page, temporaryId);
-  await page.waitForFunction(() => /\d+ 行/.test(document.querySelector('#capture-status').textContent));
+  await page.waitForFunction(() => /\d+\s*(?:行|lines)/.test(document.querySelector('#capture-status').textContent));
   assert.ok(served.some(item => item.route === '/api/capture' && item.blockId === temporaryId && item.hasData && item.status === 200));
   assert.deepEqual(errors, []);
   console.log('PASS mounted /full, SDK preload, protected read-only stream, capture fallback, zero browser errors');

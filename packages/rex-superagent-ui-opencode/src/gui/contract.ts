@@ -64,6 +64,7 @@ export const RexBoardIpc = Ipc.define({
         conversationId: Schema.String,
         scheme: Schema.Literals(["light", "dark"]),
         cssVariables: Schema.Record(Schema.String, Schema.String),
+        locale: Schema.optional(Schema.String),
         blockId: Schema.optional(Schema.String),
         scope: Schema.optional(Schema.Literals(["conv", "managed", "all"])),
       }),
