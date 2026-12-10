@@ -81,6 +81,11 @@
         <div class="sidebar-head">
           <span>任务</span>
           <span id="list-meta" class="list-meta"></span>
+          <label class="switch exited-toggle" title="切换是否显示已退出的任务">
+            <input type="checkbox" id="show-exited">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span id="show-exited-label">已退出</span>
+          </label>
         </div>
         <div id="task-list" class="task-list">
           <div id="list-skeleton" class="skeleton" aria-hidden="true">
@@ -111,9 +116,10 @@
               <rect x="9" y="10" width="30" height="28" rx="3"></rect>
               <path d="M15 18h18M15 24h18M15 30h11"></path>
             </svg>
-            <p class="empty-title">没有匹配的子代理</p>
+            <p id="list-empty-other-title" class="empty-title">没有匹配的子代理</p>
             <p id="list-empty-other-body" class="empty-body">切换到其他范围，或先派发一个子任务。</p>
             <div class="empty-actions">
+              <button id="empty-show-exited-btn" type="button" class="btn hidden">显示已退出任务</button>
               <button id="empty-refresh-btn" type="button" class="btn">刷新</button>
             </div>
           </div>

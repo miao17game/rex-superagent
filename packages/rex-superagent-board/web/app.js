@@ -20,6 +20,7 @@ const MIN_FONT_SIZE = 6;
 const MAX_FONT_SIZE = 72;
 const FONT_SIZE_DELTA_KEY = 'rex_board_font_size_delta';
 const LINE_HEIGHT_DELTA_KEY = 'rex_board_line_height_delta';
+const SHOW_EXITED_KEY = 'rex_board_show_exited';
 const LINE_HEIGHT_STEP = 0.1;
 const MIN_LINE_HEIGHT = 0.8;
 const MAX_LINE_HEIGHT = 3.0;
@@ -83,6 +84,24 @@ function saveDelta(key, delta) {
   try {
     if (!delta) window.localStorage?.removeItem(key);
     else window.localStorage?.setItem(key, String(delta));
+  } catch {}
+}
+
+function loadBool(key, fallback = false) {
+  try {
+    const raw = window.localStorage?.getItem(key);
+    if (raw === '1' || raw === 'true') return true;
+    if (raw === '0' || raw === 'false') return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveBool(key, value) {
+  try {
+    if (!value) window.localStorage?.removeItem(key);
+    else window.localStorage?.setItem(key, '1');
   } catch {}
 }
 
@@ -154,6 +173,7 @@ const state = {
   term: null,
   fontSizeDelta: loadDelta(FONT_SIZE_DELTA_KEY, 0),
   lineHeightDelta: loadDelta(LINE_HEIGHT_DELTA_KEY, 2),
+  showExited: loadBool(SHOW_EXITED_KEY, false),
   settingsOpen: false,
   termWriting: false,
   termThemeSig: '',
@@ -1298,6 +1318,39 @@ function renderLive() {
       : '自动刷新中';
 }
 
+function isExitedAgent(agent) {
+  return !agent || agent.status === 'exited' || agent.alive === false;
+}
+
+function getVisibleAgents() {
+  if (state.showExited) return state.agents;
+  return state.agents.filter((a) => !isExitedAgent(a));
+}
+
+function getExitedCount() {
+  let count = 0;
+  for (const agent of state.agents) {
+    if (isExitedAgent(agent)) count += 1;
+  }
+  return count;
+}
+
+function setShowExited(next, { persist = true } = {}) {
+  const value = Boolean(next);
+  if (persist) saveBool(SHOW_EXITED_KEY, value);
+  if (state.showExited === value) {
+    $('show-exited').checked = value;
+    return;
+  }
+  state.showExited = value;
+  $('show-exited').checked = value;
+  state.cardSig = '';
+  renderCounts();
+  renderCards();
+  syncSelection();
+  renderEmptyStates();
+}
+
 function renderCounts() {
   $('count-conv').textContent = String(state.counts.conv);
   $('count-managed').textContent = String(state.counts.managed);
@@ -1307,7 +1360,11 @@ function renderCounts() {
   for (const btn of document.querySelectorAll('.scope-btn')) {
     btn.setAttribute('aria-pressed', btn.dataset.scope === state.scope ? 'true' : 'false');
   }
-  $('list-meta').textContent = state.agents.length ? `${state.agents.length} 个` : '';
+  const visibleCount = getVisibleAgents().length;
+  const exitedCount = getExitedCount();
+  $('list-meta').textContent = visibleCount ? `${visibleCount} 个` : '';
+  $('show-exited').checked = state.showExited;
+  $('show-exited-label').textContent = exitedCount > 0 ? `已退出 (${exitedCount})` : '已退出';
 }
 
 function doneMark() {
@@ -1381,11 +1438,13 @@ function buildCard(agent) {
 
 function renderCards() {
   const list = $('cards');
-  const sig = state.agents
+  const visible = getVisibleAgents();
+  const sig = visible
     .map((a) =>
       [
         a.blockId,
         a.status,
+        a.alive === false ? '0' : '1',
         a.agentType,
         agentLabel(a),
         agentTask(a),
@@ -1408,8 +1467,10 @@ function renderCards() {
   const keepTop = scroller.scrollTop;
   const frag = document.createDocumentFragment();
   state.cardNodes.clear();
-  for (const agent of state.agents) {
+  for (const agent of visible) {
     const card = buildCard(agent);
+    card.classList.toggle('dim', isExitedAgent(agent));
+    card.classList.toggle('selected', agent.blockId === state.selectedId);
     card.addEventListener('click', () => selectAgent(agent.blockId));
     state.cardNodes.set(agent.blockId, card);
     frag.appendChild(card);
@@ -1419,7 +1480,9 @@ function renderCards() {
 }
 
 function renderEmptyStates() {
-  const empty = state.agents.length === 0;
+  const visible = getVisibleAgents();
+  const hiddenExited = state.showExited ? 0 : getExitedCount();
+  const empty = visible.length === 0;
   const errored = !!state.lastError;
   const settled = state.loaded || errored;
   $('list-skeleton').classList.toggle('hidden', settled);
@@ -1428,16 +1491,28 @@ function renderEmptyStates() {
     ? `请求失败：${state.lastError}`
     : '请确认 sidecar 正在运行。';
   const showEmpty = settled && empty && !errored;
-  const showConv = showEmpty && state.scope === 'conv';
-  const showOther = showEmpty && state.scope !== 'conv';
+  const onlyHiddenExited = showEmpty && hiddenExited > 0;
+  const showConv = showEmpty && !onlyHiddenExited && state.scope === 'conv';
+  const showOther = showEmpty && (onlyHiddenExited || state.scope !== 'conv');
   $('list-empty-conv').classList.toggle('hidden', !showConv);
   $('list-empty-other').classList.toggle('hidden', !showOther);
   $('root').classList.toggle('no-tasks', showEmpty);
-  if (showOther) {
+  $('root').classList.toggle('has-hidden-exited', hiddenExited > 0);
+  const showExitedBtn = $('empty-show-exited-btn');
+  if (onlyHiddenExited) {
+    $('list-empty-other-title').textContent = '暂无活跃任务';
+    $('list-empty-other-body').textContent = `当前有 ${hiddenExited} 个已退出任务（默认隐藏）。`;
+    showExitedBtn.textContent = `显示已退出 (${hiddenExited})`;
+    showExitedBtn.classList.remove('hidden');
+  } else if (showOther) {
+    $('list-empty-other-title').textContent = '没有匹配的子代理';
     $('list-empty-other-body').textContent =
       state.scope === 'managed'
         ? '受管范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。'
         : '当前没有发现任何带 agent 的活跃 block。';
+    showExitedBtn.classList.add('hidden');
+  } else {
+    showExitedBtn.classList.add('hidden');
   }
 }
 
@@ -1446,6 +1521,10 @@ function renderEmptyStates() {
 /* ------------------------------------------------------------------ */
 function findAgent(blockId) {
   return state.agents.find((a) => a.blockId === blockId) || null;
+}
+
+function findVisibleAgent(blockId) {
+  return getVisibleAgents().find((a) => a.blockId === blockId) || null;
 }
 
 function scrollCardIntoView(blockId) {
@@ -1565,6 +1644,14 @@ function syncSelection() {
   if (state.pendingFocusBlockId) {
     const target = findAgent(state.pendingFocusBlockId);
     if (target) {
+      if (!state.showExited && isExitedAgent(target)) {
+        state.showExited = true;
+        $('show-exited').checked = true;
+        state.cardSig = '';
+        renderCounts();
+        renderCards();
+        renderEmptyStates();
+      }
       state.pendingFocusBlockId = '';
       state.focusFallbackTried = false;
       if (state.selectedId !== target.blockId) {
@@ -1583,7 +1670,8 @@ function syncSelection() {
     }
   }
 
-  const found = state.selectedId ? findAgent(state.selectedId) : null;
+  const visible = getVisibleAgents();
+  const found = state.selectedId ? findVisibleAgent(state.selectedId) : null;
   const wasStale = state.selectedStale;
   if (found) {
     state.selected = found;
@@ -1593,8 +1681,8 @@ function syncSelection() {
     return;
   }
 
-  if (state.agents.length > 0) {
-    const preferred = pickPreferredAgent(state.agents, getConversationId());
+  if (visible.length > 0) {
+    const preferred = pickPreferredAgent(visible, getConversationId());
     if (preferred) {
       void selectAgent(preferred.blockId, { auto: true });
       scrollCardIntoView(preferred.blockId);
@@ -1618,10 +1706,15 @@ function renderDetail() {
   if (!agent) {
     bodyEl.classList.add('hidden');
     emptyEl.classList.remove('hidden');
+    const visibleCount = getVisibleAgents().length;
+    const hiddenExited = state.showExited ? 0 : getExitedCount();
     if (state.lastError && state.agents.length === 0) {
       $('detail-empty-title').textContent = '无法连接 sidecar';
       $('detail-empty-body').textContent = state.lastError;
-    } else if (state.loaded && state.agents.length === 0) {
+    } else if (state.loaded && visibleCount === 0 && hiddenExited > 0) {
+      $('detail-empty-title').textContent = '暂无活跃任务';
+      $('detail-empty-body').textContent = `已隐藏 ${hiddenExited} 个已退出任务，可开启「已退出」开关查看。`;
+    } else if (state.loaded && visibleCount === 0) {
       $('detail-empty-title').textContent = '暂无可用任务';
       $('detail-empty-body').textContent = '切换顶部范围或用 rex-superagent 派发任务后，在这里直接交互终端。';
     } else {
@@ -1856,6 +1949,8 @@ function bind() {
   $('refresh-btn').addEventListener('click', () => pollBoard(true));
   $('retry-btn').addEventListener('click', () => pollBoard(true));
   $('empty-refresh-btn').addEventListener('click', () => pollBoard(true));
+  $('show-exited').addEventListener('change', (e) => setShowExited(e.target.checked));
+  $('empty-show-exited-btn').addEventListener('click', () => setShowExited(true));
 
   const followBottom = () => {
     state.follow = true;

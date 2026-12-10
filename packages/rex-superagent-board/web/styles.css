@@ -395,15 +395,33 @@ button { cursor: pointer; }
 }
 .sidebar-head {
   flex: none;
-  display: flex; align-items: center; gap: 8px;
-  height: 28px; padding: 0 12px;
+  display: flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 12px;
   font-size: var(--rx-2xs);
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--rx-faint);
 }
-.list-meta { margin-left: auto; font-weight: 400; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
+.list-meta { font-weight: 400; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
+.exited-toggle {
+  margin-left: auto;
+  flex: none;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--rx-muted-fg);
+  font-variant-numeric: tabular-nums;
+}
+.exited-toggle:hover { color: var(--rx-fg); }
+.exited-toggle .switch-track { width: 20px; height: 12px; }
+.exited-toggle .switch-track::after {
+  width: 8px;
+  height: 8px;
+  background: var(--rx-card);
+}
+.exited-toggle input:checked + .switch-track { background: var(--rx-primary); }
+.exited-toggle input:checked + .switch-track::after { transform: translateX(8px); }
 .task-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px 10px 12px; }
 
 .cards { display: flex; flex-direction: column; gap: 6px; padding: 2px; }
@@ -411,14 +429,18 @@ button { cursor: pointer; }
   position: relative;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 4px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 10px 12px;
   border: 1px solid var(--rx-card-line);
   border-radius: var(--r-3);
   background: var(--rx-card);
   color: var(--rx-fg);
   text-align: left;
+  overflow: hidden;
   transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
 .card:hover { border-color: color-mix(in srgb, var(--rx-fg) 22%, transparent); background: var(--rx-muted); }
@@ -437,9 +459,10 @@ button { cursor: pointer; }
 }
 .card.dim { opacity: 0.62; }
 .card.dim:hover, .card.dim.selected { opacity: 1; }
-.card-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.card-top { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
 .card-label {
-  flex: 1 1 auto; min-width: 0;
+  flex: 1 1 0;
+  min-width: 0;
   font-size: var(--rx-sm);
   font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -457,6 +480,8 @@ button { cursor: pointer; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .card-task {
+  width: 100%;
+  min-width: 0;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -466,12 +491,28 @@ button { cursor: pointer; }
   color: var(--rx-muted-fg);
   word-break: break-word;
 }
-.card-foot { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.card-status { font-size: var(--rx-2xs); color: var(--rx-muted-fg); white-space: nowrap; }
+.card-foot { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
+.card-status { flex: none; font-size: var(--rx-2xs); color: var(--rx-muted-fg); white-space: nowrap; }
 .card-status.warn { color: var(--rx-warning); font-weight: 600; }
 .card-status.ok { color: var(--rx-success); }
 .card-status.bad { color: var(--rx-error); }
-.card-time { margin-left: auto; font-size: var(--rx-2xs); color: var(--rx-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.card-cwd {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--rx-mono);
+  font-size: var(--rx-2xs);
+  line-height: 1.4;
+  color: var(--rx-faint);
+}
+.card-cwd::before {
+  content: "·";
+  margin-right: 6px;
+  opacity: 0.7;
+}
+.card-time { flex: none; margin-left: auto; font-size: var(--rx-2xs); color: var(--rx-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .done-mark { flex: none; color: var(--rx-success); display: inline-flex; }
 .done-mark .icon { width: 12px; height: 12px; }
 
@@ -841,8 +882,8 @@ button { cursor: pointer; }
 .mode-aux .sidebar-head { height: 28px; }
 .mode-aux .task-list { padding: 2px 10px 8px; }
 .mode-aux .cards { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; gap: 8px; padding: 3px 2px 5px; }
-.mode-aux .card { flex: 0 0 232px; }
-.mode-aux .card-task { -webkit-line-clamp: 1; }
+.mode-aux .card { flex: 0 0 240px; width: 240px; max-width: 240px; min-width: 0; }
+.mode-aux .card-task { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mode-aux .detail-head { padding: 10px 12px 8px; }
 .mode-aux .meta-grid { grid-template-columns: minmax(0, 1fr); }
 .mode-aux .meta-item.wide { grid-column: auto; }
@@ -855,7 +896,7 @@ button { cursor: pointer; }
 /* With nothing to show, the list's empty state is the whole pane. */
 .mode-aux.no-tasks .workspace { grid-template-rows: minmax(0, 1fr); }
 .mode-aux.no-tasks .sidebar { max-height: none; }
-.mode-aux.no-tasks .sidebar-head { display: none; }
+.mode-aux.no-tasks:not(.has-hidden-exited) .sidebar-head { display: none; }
 .mode-aux.no-tasks .task-list { display: flex; align-items: center; justify-content: center; }
 .mode-aux.no-tasks .empty { max-width: 320px; }
 .mode-aux.no-tasks .detail { display: none; }
@@ -887,15 +928,15 @@ button { cursor: pointer; }
     gap: 8px;
     padding: 3px 2px 5px;
   }
-  .app:not(.mode-aux) .card { flex: 0 0 220px; }
-  .app:not(.mode-aux) .card-task { -webkit-line-clamp: 1; }
+  .app:not(.mode-aux) .card { flex: 0 0 240px; width: 240px; max-width: 240px; min-width: 0; }
+  .app:not(.mode-aux) .card-task { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .app:not(.mode-aux) .detail-head { padding: 10px 12px 8px; }
   .app:not(.mode-aux) .terminal-panel { margin: 10px 12px 12px; border-radius: var(--r-3); }
   .app:not(.mode-aux) .terminal-toolbar { padding: 0 12px; }
   .app:not(.mode-aux) .terminal-host { padding: 6px 8px 8px; }
   .app:not(.mode-aux).no-tasks .workspace { grid-template-rows: minmax(0, 1fr); }
   .app:not(.mode-aux).no-tasks .sidebar { max-height: none; }
-  .app:not(.mode-aux).no-tasks .sidebar-head { display: none; }
+  .app:not(.mode-aux).no-tasks:not(.has-hidden-exited) .sidebar-head { display: none; }
   .app:not(.mode-aux).no-tasks .task-list { display: flex; align-items: center; justify-content: center; }
   .app:not(.mode-aux).no-tasks .empty { max-width: 320px; }
   .app:not(.mode-aux).no-tasks .detail { display: none; }
