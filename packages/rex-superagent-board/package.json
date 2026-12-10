@@ -1,0 +1,21 @@
+{
+  "name": "@bigmogician/rex-superagent-board",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared Rex Superagent board backend, Unix socket RPC client, and ghostty-web frontend.",
+  "exports": {
+    "./package.json": "./package.json",
+    "./backend": "./src/backend.mjs",
+    "./rpc": "./src/rex_rpc.mjs",
+    "./sync-vendor": "./scripts/sync-vendor.mjs"
+  },
+  "dependencies": {
+    "ghostty-web": "^0.4.0"
+  },
+  "scripts": {
+    "build": "node ./scripts/sync-vendor.mjs",
+    "dev": "node ./src/backend.mjs --standalone-port=4319",
+    "test": "node ./scripts/sync-vendor.mjs --quiet && node ./tests/test_server.mjs"
+  }
+}

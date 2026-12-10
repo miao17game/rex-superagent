@@ -107,10 +107,16 @@ const statusInfo = (st) => STATUS[st] || { label: st || '未知', cls: 'unknown'
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const getConversationId = () => window.sidecar?.conversationId || params.get('conversationId') || '';
+let dynamicConversationId = '';
+let backendConversationId = '';
+const getConversationId = () => dynamicConversationId || window.sidecar?.conversationId || params.get('conversationId') || backendConversationId || '';
 
 const state = {
   scope: 'conv',
+  userLockedScope: false,
+  autoManagedFallback: false,
+  pendingFocusBlockId: params.get('blockId') || '',
+  focusFallbackTried: false,
   etag: '',
   agents: [],
   counts: { conv: 0, managed: 0, all: 0 },
@@ -523,13 +529,16 @@ function applyTerminalTheme() {
 function syncScheme() {
   const root = document.documentElement;
   const hostBg = root.style.getPropertyValue('--background').trim();
-  if (!hostBg && matchMedia('(prefers-color-scheme: dark)').matches) {
-    if (root.dataset.theme !== 'dark') root.dataset.theme = 'dark';
-  } else {
+  const explicitTheme = root.dataset.theme;
+  if (!hostBg && explicitTheme !== 'light' && explicitTheme !== 'dark' && matchMedia('(prefers-color-scheme: dark)').matches) {
+    root.dataset.theme = 'dark';
+  } else if (hostBg) {
     const bg = resolveCssColor('var(--background, #fafafa)');
     const lum = (0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b) / 255;
     const scheme = lum < 0.45 ? 'dark' : 'light';
     if (root.dataset.theme !== scheme) root.dataset.theme = scheme;
+  } else if (explicitTheme !== 'light' && explicitTheme !== 'dark') {
+    root.dataset.theme = 'light';
   }
   applyTerminalTheme();
 }
@@ -544,11 +553,56 @@ document.fonts?.ready?.then(() => applyTerminalTheme()).catch(() => {});
 window.addEventListener('message', (event) => {
   if (event.data?.type === 'theme-change') {
     if (!window.sidecar && (event.source === window || event.source === window.parent)) {
+      const scheme = event.data.payload?.scheme;
+      if (scheme === 'light' || scheme === 'dark') {
+        document.documentElement.dataset.theme = scheme;
+      }
       for (const [key, value] of Object.entries(event.data.payload?.cssVariables || {})) {
         if (key.startsWith('--')) document.documentElement.style.setProperty(key, value);
       }
     }
     requestAnimationFrame(syncScheme);
+  } else if (event.data?.type === 'rex-host-context') {
+    if (event.source === window || event.source === window.parent) {
+      const payload = event.data.payload || {};
+      const nextConv = typeof payload.conversationId === 'string' ? payload.conversationId : '';
+      const nextBlockId = typeof payload.blockId === 'string' ? payload.blockId : '';
+      const nextScope = ['conv', 'managed', 'all'].includes(payload.scope) ? payload.scope : '';
+      const convChanged = nextConv !== dynamicConversationId;
+      if (convChanged) {
+        dynamicConversationId = nextConv;
+        state.userLockedScope = false;
+      }
+      if (nextBlockId) {
+        state.pendingFocusBlockId = nextBlockId;
+        state.focusFallbackTried = false;
+      }
+      if (nextScope) {
+        state.userLockedScope = nextScope !== 'conv';
+        state.autoManagedFallback = false;
+        if (state.scope !== nextScope) {
+          setScope(nextScope, { userInitiated: false });
+          return;
+        }
+      } else if (convChanged && nextConv && !state.userLockedScope && state.scope !== 'conv') {
+        state.autoManagedFallback = false;
+        setScope('conv', { userInitiated: false });
+        return;
+      }
+      if (nextBlockId) {
+        const directMatch = findAgent(nextBlockId);
+        if (directMatch) {
+          state.pendingFocusBlockId = '';
+          void selectAgent(nextBlockId, { auto: true });
+          scrollCardIntoView(nextBlockId);
+          return;
+        }
+      }
+      if (convChanged || nextBlockId) {
+        state.etag = '';
+        void pollBoard(true);
+      }
+    }
   }
 });
 
@@ -1168,13 +1222,18 @@ async function pollBoard(force = false) {
     void btn.offsetWidth;
     btn.classList.add('spinning');
   }
-  const query = new URLSearchParams({ scope: state.scope });
+  const requestScope = state.scope;
   const convId = getConversationId();
+  const query = new URLSearchParams({ scope: requestScope });
   if (convId) query.set('conversationId', convId);
   if (state.etag) query.set('etag', state.etag);
 
   try {
     const data = await getJson(`${API.board}?${query.toString()}`);
+    if (requestScope !== state.scope || convId !== getConversationId()) {
+      state.pendingForce = true;
+      return;
+    }
     state.lastOk = Date.now();
     state.lastError = '';
     if (!data || data.unchanged) {
@@ -1185,12 +1244,20 @@ async function pollBoard(force = false) {
     }
     state.etag = data.etag || '';
     state.loaded = true;
+    if (typeof data.conversationId === 'string' && data.conversationId) {
+      backendConversationId = data.conversationId;
+    }
     state.counts = {
       conv: Number(data.counts?.conv) || 0,
       managed: Number(data.counts?.managed) || 0,
       all: Number(data.counts?.all) || 0,
     };
     state.agents = Array.isArray(data.agents) ? data.agents : [];
+    if (state.autoManagedFallback && !state.userLockedScope && state.scope === 'managed' && getConversationId() && state.counts.conv > 0) {
+      state.autoManagedFallback = false;
+      setScope('conv', { userInitiated: false });
+      return;
+    }
     renderCounts();
     renderCards();
     syncSelection();
@@ -1381,6 +1448,45 @@ function findAgent(blockId) {
   return state.agents.find((a) => a.blockId === blockId) || null;
 }
 
+function scrollCardIntoView(blockId) {
+  if (!blockId) return;
+  const card = state.cardNodes.get(blockId);
+  if (!card) return;
+  requestAnimationFrame(() => {
+    try {
+      card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } catch {}
+  });
+}
+
+function statusPriority(agent) {
+  switch (agent?.status) {
+    case 'waiting_approval':
+      return 4;
+    case 'busy':
+      return 3;
+    case 'idle':
+      return 2;
+    default:
+      return agent?.alive && agent?.status !== 'exited' ? 1 : 0;
+  }
+}
+
+function pickPreferredAgent(agents, convId) {
+  if (!Array.isArray(agents) || agents.length === 0) return null;
+  let best = agents[0];
+  let bestScore = -1;
+  for (const agent of agents) {
+    const convMatch = convId && agent.conversationId === convId ? 10 : 0;
+    const score = convMatch + statusPriority(agent);
+    if (score > bestScore) {
+      bestScore = score;
+      best = agent;
+    }
+  }
+  return best;
+}
+
 function stopStreamLoop() {
   state.streamGen += 1;
   if (state.streamAbort) {
@@ -1390,9 +1496,9 @@ function stopStreamLoop() {
   clearTimeout(scheduleCapture.timer);
 }
 
-async function selectAgent(blockId) {
+async function selectAgent(blockId, { auto = false } = {}) {
   if (state.selectedId === blockId) {
-    state.term?.focus();
+    if (!auto) state.term?.focus();
     void reenterTerminalView({ force: true, restartStream: false });
     return;
   }
@@ -1445,7 +1551,7 @@ async function selectAgent(blockId) {
   const term = ensureTerminal();
   fitTerminal();
   refreshCaptureStatus();
-  term.focus();
+  if (!auto) term.focus();
   const resizeRes = await syncTerminalSize({ force: true, claim: true, rehydrateOnChange: false });
   if (state.selectedId !== blockId) return;
   if (resizeRes?.applied && (resizeRes.claimed || resizeRes.sizeChanged)) {
@@ -1456,18 +1562,51 @@ async function selectAgent(blockId) {
 }
 
 function syncSelection() {
-  if (!state.selectedId) {
-    renderDetail();
-    return;
+  if (state.pendingFocusBlockId) {
+    const target = findAgent(state.pendingFocusBlockId);
+    if (target) {
+      state.pendingFocusBlockId = '';
+      state.focusFallbackTried = false;
+      if (state.selectedId !== target.blockId) {
+        void selectAgent(target.blockId, { auto: true });
+      }
+      scrollCardIntoView(target.blockId);
+      return;
+    }
+    if (state.loaded && state.scope === 'conv' && !state.focusFallbackTried) {
+      state.focusFallbackTried = true;
+      setScope('managed', { userInitiated: false });
+      return;
+    }
+    if (state.loaded) {
+      state.pendingFocusBlockId = '';
+    }
   }
-  const found = findAgent(state.selectedId);
+
+  const found = state.selectedId ? findAgent(state.selectedId) : null;
   const wasStale = state.selectedStale;
   if (found) {
     state.selected = found;
     state.selectedStale = false;
     if (wasStale) void startStreamLoop();
-  } else {
-    state.selectedStale = true;
+    renderDetail();
+    return;
+  }
+
+  if (state.agents.length > 0) {
+    const preferred = pickPreferredAgent(state.agents, getConversationId());
+    if (preferred) {
+      void selectAgent(preferred.blockId, { auto: true });
+      scrollCardIntoView(preferred.blockId);
+      return;
+    }
+  }
+
+  if (state.selectedId) {
+    stopStreamLoop();
+    state.selectedId = '';
+    state.selected = null;
+    state.selectedStale = false;
   }
   renderDetail();
 }
@@ -1687,7 +1826,11 @@ function updateToBottom() {
 /* ------------------------------------------------------------------ */
 /* Wiring                                                              */
 /* ------------------------------------------------------------------ */
-function setScope(scope) {
+function setScope(scope, { userInitiated = true } = {}) {
+  if (userInitiated) {
+    state.userLockedScope = true;
+    state.autoManagedFallback = false;
+  }
   if (scope === state.scope) return;
   state.scope = scope;
   state.etag = '';
@@ -1700,15 +1843,15 @@ function setScope(scope) {
   renderEmptyStates();
   renderCards();
   if (state.selectedId) syncSelection();
-  void pollBoard();
+  void pollBoard(true);
 }
 
 function bind() {
   for (const btn of document.querySelectorAll('.scope-btn')) {
-    btn.addEventListener('click', () => setScope(btn.dataset.scope));
+    btn.addEventListener('click', () => setScope(btn.dataset.scope, { userInitiated: true }));
   }
   for (const btn of document.querySelectorAll('[data-scope-jump]')) {
-    btn.addEventListener('click', () => setScope(btn.dataset.scopeJump));
+    btn.addEventListener('click', () => setScope(btn.dataset.scopeJump, { userInitiated: true }));
   }
   $('refresh-btn').addEventListener('click', () => pollBoard(true));
   $('retry-btn').addEventListener('click', () => pollBoard(true));
@@ -1803,8 +1946,13 @@ function boot() {
     const isSidebar = path.endsWith('/full');
     $('root').classList.remove('mode-aux');
     $('root').classList.add(isSidebar ? 'mode-sidebar' : 'mode-aux');
-    if (isSidebar && !getConversationId()) {
+    const urlScope = params.get('scope');
+    if (['conv', 'managed', 'all'].includes(urlScope)) {
+      state.scope = urlScope;
+      state.userLockedScope = urlScope !== 'conv';
+    } else if (isSidebar && !getConversationId()) {
       state.scope = 'managed';
+      state.autoManagedFallback = true;
     }
     syncScheme();
     bind();

@@ -5,11 +5,11 @@
   "type": "module",
   "description": "Antigravity sidecar UI plugin for rex-superagent CLI subagents.",
   "dependencies": {
-    "ghostty-web": "^0.4.0"
+    "@bigmogician/rex-superagent-board": "workspace:*"
   },
   "scripts": {
     "build": "node ./scripts/sync-vendor.mjs",
     "dev": "node ./sidecars/rex_board/main.mjs --standalone-port=4319",
-    "test": "node ./tests/test_server.mjs"
+    "test": "node ./scripts/sync-vendor.mjs --quiet && node ./tests/test_server.mjs"
   }
 }

@@ -1,2 +1,11 @@
 packages:
   - 'packages/*'
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@opencode/ai@2.5.0'
+  - '@opencode/client@2.5.0'
+  - '@opencode/plugin@2.5.0'
+  - '@opencode/protocol@2.5.0'
+  - '@opencode/schema@2.5.0'
+  - '@opencode/util@2.5.0'

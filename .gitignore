@@ -7,5 +7,10 @@ __pycache__/
 *.pyc
 .DS_Store
 *.log
-packages/rex-superagent-ui-antigravity/sidecars/rex_board/web/vendor/
+packages/rex-superagent-board/web/vendor/
+packages/rex-superagent-ui-antigravity/sidecars/rex_board/backend.mjs
+packages/rex-superagent-ui-antigravity/sidecars/rex_board/rex_rpc.mjs
+packages/rex-superagent-ui-antigravity/sidecars/rex_board/web/
 packages/rex-superagent-ui-antigravity/sidecars/rex_board/node_modules/
+packages/rex-superagent-ui-opencode/dist/
+packages/rex-superagent-ui-opencode/src/generated/

@@ -258,6 +258,32 @@ class AgentConfigTests(unittest.TestCase):
         self.assertIn("Warning:", warnings.getvalue())
         self.assertTrue(self.config_path.is_dir())
 
+    def test_record_block_event_conversation_id_precedence(self):
+        reg_path = self.root / "state" / "registry.json"
+        with mock.patch.dict(os.environ, {
+            "REX_SUPERAGENT_REGISTRY": str(reg_path),
+            "OPENCODE_SESSION_ID": "ses_opencode_1",
+        }, clear=False):
+            os.environ.pop("REX_SUPERAGENT_CONVERSATION_ID", None)
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            rec = controller.record_block_event("block:oc", last_action="spawn", agent_type="codex")
+            self.assertEqual(rec["conversation_id"], "ses_opencode_1")
+
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv_ag_1"}):
+                rec = controller.record_block_event("block:ag", last_action="spawn", agent_type="codex")
+                self.assertEqual(rec["conversation_id"], "conv_ag_1")
+
+            with mock.patch.dict(os.environ, {
+                "ANTIGRAVITY_CONVERSATION_ID": "conv_ag_1",
+                "REX_SUPERAGENT_CONVERSATION_ID": "conv_generic_1",
+            }):
+                rec = controller.record_block_event("block:gen", last_action="spawn", agent_type="codex")
+                self.assertEqual(rec["conversation_id"], "conv_generic_1")
+                rec_explicit = controller.record_block_event(
+                    "block:exp", last_action="spawn", agent_type="codex", conv_id="conv_explicit"
+                )
+                self.assertEqual(rec_explicit["conversation_id"], "conv_explicit")
+
 
 if __name__ == "__main__":
     unittest.main()

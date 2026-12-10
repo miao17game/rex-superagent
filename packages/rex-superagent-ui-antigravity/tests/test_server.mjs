@@ -14,11 +14,7 @@ const TEST_PATH = fileURLToPath(import.meta.url);
 const MAIN_PATH = fileURLToPath(new URL('../sidecars/rex_board/main.mjs', import.meta.url));
 
 function resolveGhosttyDist() {
-  try {
-    return path.join(path.dirname(require.resolve('ghostty-web/package.json')), 'dist');
-  } catch {
-    return path.dirname(require.resolve('ghostty-web'));
-  }
+  return fileURLToPath(new URL('../sidecars/rex_board/web/vendor', import.meta.url));
 }
 const SID = 'session:11111111-1111-7111-8111-111111111111';
 const BID = 'block:22222222-2222-7222-8222-222222222222';

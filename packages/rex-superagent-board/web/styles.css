@@ -857,11 +857,35 @@ button { cursor: pointer; }
 .mode-sidebar .terminal-panel { margin: 0; }
 .mode-sidebar .terminal-toolbar { padding: 0 16px; }
 
-@media (max-width: 560px) {
+@media (max-width: 780px) {
   .meta-grid { grid-template-columns: minmax(0, 1fr); }
   .meta-item.wide { grid-column: auto; }
-  .app:not(.mode-aux) .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(64px, 34vh) minmax(0, 1fr); }
-  .app:not(.mode-aux) .sidebar { border-right: 0; border-bottom: 1px solid var(--rx-line); }
+  .app:not(.mode-aux) .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(64px, auto) minmax(0, 1fr);
+  }
+  .app:not(.mode-aux) .sidebar {
+    border-right: 0;
+    border-bottom: 1px solid var(--rx-line);
+    max-height: 34vh;
+  }
+  .app:not(.mode-aux) .sidebar-head { height: 22px; }
+  .app:not(.mode-aux) .task-list { padding-bottom: 8px; }
+  .app:not(.mode-aux) .cards {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 4px;
+    padding-bottom: 2px;
+  }
+  .app:not(.mode-aux) .card { flex: 0 0 220px; }
+  .app:not(.mode-aux) .card-task { -webkit-line-clamp: 1; }
+  .app:not(.mode-aux).no-tasks .workspace { grid-template-rows: minmax(0, 1fr); }
+  .app:not(.mode-aux).no-tasks .sidebar { max-height: none; }
+  .app:not(.mode-aux).no-tasks .sidebar-head { display: none; }
+  .app:not(.mode-aux).no-tasks .task-list { display: flex; align-items: center; justify-content: center; }
+  .app:not(.mode-aux).no-tasks .empty { max-width: 320px; }
+  .app:not(.mode-aux).no-tasks .detail { display: none; }
   .brand-name { display: none; }
   .live-label { display: none; }
 }

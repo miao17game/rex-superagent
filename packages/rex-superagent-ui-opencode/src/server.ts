@@ -1,0 +1,225 @@
+import { Plugin } from "@opencode/plugin";
+import { createBackend } from "@bigmogician/rex-superagent-board/backend";
+import { RexSubagentsRpc } from "./rpc.ts";
+
+const SYSTEM_TAG = "rex-superagent-ui-integration";
+
+const CONTEXT_GUIDE = `<${SYSTEM_TAG}>
+When dispatching or managing CLI subagents via \`rex-superagent\` (\`subagent_ctl.py\`):
+- By default, always pass \`--detached\` to \`subagent_ctl.py spawn\` so new subagents run as background Rex blocks without opening tabs or split panes in the Rex desktop app window (the user monitors and interacts with them in the OpenCode \`Rex Subagents\` side panel). This overrides the skill's default visible-tab behavior unless the user explicitly asks to open a tab or split in Rex.
+- When you spawn a new managed subagent or resume an active one in this conversation, you may surface a one-click link once so the user can open the live side panel:
+  [Rex Subagents](https://rex-superagent.local/board)
+- Do not repeat that link on every turn if it was already surfaced in the conversation unless the user asks for it again.
+- Keep using \`subagent_ctl.py\` (\`--auto-done\` + background \`watch\`) as the authoritative completion wakeup mechanism.
+</${SYSTEM_TAG}>`;
+
+const PLUGIN_ID = "rex-superagent-ui";
+const DEFAULT_DESKTOP_SESSION_TTL_MS = 45_000;
+const MIN_DESKTOP_SESSION_TTL_MS = 5_000;
+const MAX_DESKTOP_SESSION_TTL_MS = 300_000;
+const MAX_PARENT_TRACE_DEPTH = 16;
+
+export interface DesktopSessionRegistry {
+  sync(clientId: string, sessionIds: readonly string[], ttlMs?: number, now?: number): number;
+  has(sessionId: string, now?: number): boolean;
+  prune(now?: number): void;
+  clear(): void;
+}
+
+export function createDesktopSessionRegistry(
+  defaultTtlMs = DEFAULT_DESKTOP_SESSION_TTL_MS,
+): DesktopSessionRegistry {
+  const clients = new Map<string, { sessionIds: Set<string>; expiresAt: number }>();
+
+  const prune = (now = Date.now()) => {
+    for (const [id, entry] of clients) {
+      if (entry.expiresAt <= now) {
+        clients.delete(id);
+      }
+    }
+  };
+
+  const countActive = () => {
+    const active = new Set<string>();
+    for (const entry of clients.values()) {
+      for (const sid of entry.sessionIds) active.add(sid);
+    }
+    return active.size;
+  };
+
+  return {
+    sync(clientId, sessionIds, ttlMs, now = Date.now()) {
+      prune(now);
+      const normalizedClientId = typeof clientId === "string" ? clientId.trim() : "";
+      if (!normalizedClientId) return countActive();
+
+      const normalizedIds = new Set<string>();
+      for (const raw of sessionIds ?? []) {
+        if (typeof raw !== "string") continue;
+        const trimmed = raw.trim();
+        if (trimmed) normalizedIds.add(trimmed);
+      }
+
+      if (normalizedIds.size === 0) {
+        clients.delete(normalizedClientId);
+        return countActive();
+      }
+
+      const rawTtl = typeof ttlMs === "number" && Number.isFinite(ttlMs) ? ttlMs : defaultTtlMs;
+      const effectiveTtl = Math.min(MAX_DESKTOP_SESSION_TTL_MS, Math.max(MIN_DESKTOP_SESSION_TTL_MS, rawTtl));
+      clients.set(normalizedClientId, {
+        sessionIds: normalizedIds,
+        expiresAt: now + effectiveTtl,
+      });
+      return countActive();
+    },
+
+    has(sessionId, now = Date.now()) {
+      const normalized = typeof sessionId === "string" ? sessionId.trim() : "";
+      if (!normalized) return false;
+      prune(now);
+      for (const entry of clients.values()) {
+        if (entry.sessionIds.has(normalized)) return true;
+      }
+      return false;
+    },
+
+    prune,
+
+    clear() {
+      clients.clear();
+    },
+  };
+}
+
+export async function isDesktopSession(
+  sessionId: string | undefined,
+  registry: Pick<DesktopSessionRegistry, "has">,
+  getSession: (id: string) => Promise<{ parentID?: string | null } | null | undefined>,
+  now = Date.now(),
+): Promise<boolean> {
+  let cur = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!cur) return false;
+
+  const visited = new Set<string>();
+  for (let depth = 0; depth < MAX_PARENT_TRACE_DEPTH && cur; depth++) {
+    if (registry.has(cur, now)) return true;
+    if (visited.has(cur)) return false;
+    visited.add(cur);
+
+    let info: { parentID?: string | null } | null | undefined;
+    try {
+      info = await getSession(cur);
+    } catch {
+      return false;
+    }
+    cur = typeof info?.parentID === "string" ? info.parentID.trim() : "";
+  }
+  return false;
+}
+
+export function injectContextGuide(system: Array<{ text: string }> | undefined): boolean {
+  if (!Array.isArray(system)) return false;
+  const alreadyPresent = system.some((part) => typeof part?.text === "string" && part.text.includes(`<${SYSTEM_TAG}>`));
+  if (alreadyPresent) return false;
+  system.push({ text: CONTEXT_GUIDE });
+  return true;
+}
+
+export function injectConversationEnv(
+  input: { command?: string; env?: Record<string, string | undefined> },
+): boolean {
+  const command = typeof input?.command === "string" ? input.command : "";
+  if (!command.includes("subagent_ctl.py")) return false;
+  const env = (input.env ??= {});
+  if (env.REX_SUPERAGENT_CONVERSATION_ID) return false;
+  const sessionId = env.OPENCODE_SESSION_ID || process.env.OPENCODE_SESSION_ID || "";
+  if (!sessionId) return false;
+  env.REX_SUPERAGENT_CONVERSATION_ID = sessionId;
+  return true;
+}
+
+export default Plugin.define({
+  id: PLUGIN_ID,
+  async setup(ctx) {
+    let backendPromise: ReturnType<typeof createBackend> | null = null;
+    const getBackend = () => (backendPromise ??= createBackend({ rexBin: undefined }));
+    const desktopRegistry = createDesktopSessionRegistry();
+
+    const regContext = await ctx.session.hook("context", async (input) => {
+      const fromDesktop = await isDesktopSession(input.sessionID, desktopRegistry, (id) =>
+        ctx.session.get({ sessionID: id as typeof input.sessionID }),
+      );
+      if (!fromDesktop) return;
+      injectContextGuide(input.system as Array<{ text: string }>);
+    });
+
+    const regShell = await ctx.shell.hook("create.before", (input) => {
+      injectConversationEnv(input);
+    });
+
+    const regRpc = await ctx.rpc.register(RexSubagentsRpc, {
+      async syncDesktopSessions(input) {
+        const activeCount = desktopRegistry.sync(input.clientId, input.sessionIds, input.ttlMs);
+        return { ok: true, activeCount };
+      },
+
+      async boardSummary(input) {
+        try {
+          const backend = await getBackend();
+          const res = await backend.handle("GET", "/api/board", {
+            scope: input.scope ?? "conv",
+            conversationId: input.conversationId ?? "",
+          });
+          const data = JSON.parse(String(res.body || "{}")) as {
+            counts?: { conv?: number; managed?: number; all?: number };
+            agents?: Array<Record<string, unknown>>;
+            conversationId?: string;
+          };
+          const agents = Array.isArray(data.agents)
+            ? data.agents.map((a) => ({
+                blockId: String(a.blockId ?? ""),
+                sessionId: String(a.sessionId ?? ""),
+                agentType: String(a.agentType ?? ""),
+                status: String(a.status ?? "unknown"),
+                label: String(a.label ?? ""),
+                topic: String(a.topic ?? ""),
+                taskSummary: String(a.taskSummary ?? ""),
+                cwd: String(a.cwd ?? ""),
+                title: String(a.title ?? ""),
+                alive: Boolean(a.alive),
+                managed: Boolean(a.managed),
+                conversationId: String(a.conversationId ?? ""),
+              }))
+            : [];
+          return {
+            ok: true,
+            conversationId: String(data.conversationId ?? input.conversationId ?? ""),
+            counts: {
+              conv: Number(data.counts?.conv) || 0,
+              managed: Number(data.counts?.managed) || 0,
+              all: Number(data.counts?.all) || 0,
+            },
+            agents,
+          };
+        } catch {
+          return {
+            ok: false,
+            conversationId: input.conversationId ?? "",
+            counts: { conv: 0, managed: 0, all: 0 },
+            agents: [],
+          };
+        }
+      },
+    });
+
+    return async () => {
+      desktopRegistry.clear();
+      await Promise.allSettled([regContext.dispose(), regShell.dispose(), regRpc.dispose()]);
+      if (backendPromise) {
+        const b = await backendPromise.catch(() => null);
+        b?.close?.();
+      }
+    };
+  },
+});
