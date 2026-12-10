@@ -57,7 +57,7 @@
 ## 系统架构与分包设计
 
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="Rex Superagent 系统架构图" width="100%" />
+  <img src="docs/assets/architecture.zh-CN.svg" alt="Rex Superagent 系统架构图" width="100%" />
 </p>
 
 本仓库采用 `pnpm` Monorepo 组织，拆分为四个职责清晰、按需组合的包：
@@ -76,7 +76,7 @@
 ## 编排链路与保障机制
 
 <p align="center">
-  <img src="docs/assets/lifecycle.svg" alt="Rex Superagent 派发与完成契约生命周期" width="100%" />
+  <img src="docs/assets/lifecycle.zh-CN.svg" alt="Rex Superagent 派发与完成契约生命周期" width="100%" />
 </p>
 
 ### 1. 配置驱动的角色路由
