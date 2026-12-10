@@ -1,4 +1,4 @@
-import { WebContentsView } from "electron";
+import { WebContentsView, type BrowserWindow } from "electron";
 import type { Embed, MainContext } from "@opencode/plugin/gui/main";
 import { createBackend, startStandaloneServer } from "@bigmogician/rex-superagent-board/backend";
 import { WEB_ASSETS } from "../generated/web-assets.ts";
@@ -17,10 +17,24 @@ interface WindowSlot {
   scheme: "light" | "dark";
   cssVariables: Record<string, string>;
   locale: string;
+  hostLocale: string;
+  localeInFlight: boolean;
   lastEtag: string;
 }
 
 const POLL_INTERVAL_MS = 2500;
+
+async function readWindowLocale(win: BrowserWindow): Promise<string> {
+  if (win.isDestroyed()) return "";
+  const contents = win.webContents;
+  if (contents.isDestroyed() || contents.isLoadingMainFrame()) return "";
+  try {
+    const locale: unknown = await contents.executeJavaScript("document.documentElement?.lang ?? ''");
+    return typeof locale === "string" ? locale.trim() : "";
+  } catch {
+    return "";
+  }
+}
 
 function decodeWebAssets(): Map<string, { body: string | Buffer; contentType: string }> {
   const map = new Map<string, { body: string | Buffer; contentType: string }>();
@@ -132,6 +146,30 @@ export async function setupMain(ctx: MainContext) {
     }
   }
 
+  function updateLocale(slot: WindowSlot, locale: string): boolean {
+    if (!locale || locale === slot.locale) return false;
+    ctx.log.write("info", "rex-board host locale updated", {
+      windowId: slot.windowId,
+      prev: slot.locale,
+      next: locale,
+    });
+    slot.locale = locale;
+    return true;
+  }
+
+  async function syncWindowLocale(win: BrowserWindow, slot: WindowSlot) {
+    if (slot.localeInFlight) return;
+    slot.localeInFlight = true;
+    try {
+      const locale = await readWindowLocale(win);
+      if (!locale || slots.get(win.id) !== slot || ctx.signal.aborted) return;
+      slot.hostLocale = locale;
+      if (updateLocale(slot, locale)) await pushContext(slot);
+    } finally {
+      slot.localeInFlight = false;
+    }
+  }
+
   function disposeSlot(windowId: number) {
     const slot = slots.get(windowId);
     if (!slot) return;
@@ -193,10 +231,13 @@ export async function setupMain(ctx: MainContext) {
       }
       const route = input.route && input.route.startsWith("/") ? input.route : "/full";
       const initialLocale = typeof input.locale === "string" ? input.locale.trim() : "";
+      const hostLocale = initialLocale ? "" : await readWindowLocale(win);
+      caller.signal.throwIfAborted();
+      if (win.isDestroyed()) throw new Error(`Window ${caller.window} is unavailable`);
       const existing = slots.get(caller.window);
       if (existing && !existing.view.webContents.isDestroyed()) {
-        const localeChanged = Boolean(initialLocale && initialLocale !== existing.locale);
-        if (localeChanged) existing.locale = initialLocale;
+        if (hostLocale) existing.hostLocale = hostLocale;
+        const localeChanged = updateLocale(existing, existing.hostLocale || initialLocale);
         const targetUrl = buildEmbedUrl(baseUrl, route, existing.locale);
         if (existing.route !== route) {
           existing.route = route;
@@ -244,7 +285,9 @@ export async function setupMain(ctx: MainContext) {
         focusScope: "",
         scheme: "light",
         cssVariables: {},
-        locale: initialLocale,
+        locale: hostLocale || initialLocale,
+        hostLocale,
+        localeInFlight: false,
         lastEtag: "",
       };
       slots.set(caller.window, slot);
@@ -299,14 +342,7 @@ export async function setupMain(ctx: MainContext) {
         return { ok: false };
       }
       const nextLocale = typeof input.locale === "string" ? input.locale.trim() : "";
-      if (nextLocale && nextLocale !== slot.locale) {
-        ctx.log.write("info", "rex-board host locale updated", {
-          windowId: caller.window,
-          prev: slot.locale,
-          next: nextLocale,
-        });
-        slot.locale = nextLocale;
-      }
+      updateLocale(slot, slot.hostLocale || nextLocale);
       slot.conversationId = input.conversationId;
       slot.scheme = input.scheme;
       slot.cssVariables = input.cssVariables;
@@ -349,9 +385,14 @@ export async function setupMain(ctx: MainContext) {
   let pollInFlight = false;
   const lastBoardHash = new Map<number, string>();
   const pollTimer = setInterval(() => {
-    if (pollInFlight || ctx.signal.aborted) return;
+    if (ctx.signal.aborted) return;
     const windows = ctx.windows.list();
-    if (!windows.length) return;
+    // 宿主可能只重载主进程，不能指望旧窗口插件主动发送语言变化。
+    for (const win of windows) {
+      const slot = slots.get(win.id);
+      if (slot) void syncWindowLocale(win, slot);
+    }
+    if (pollInFlight || !windows.length) return;
     pollInFlight = true;
     void (async () => {
       try {

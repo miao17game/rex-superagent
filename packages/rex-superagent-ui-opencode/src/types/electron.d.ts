@@ -11,6 +11,7 @@ declare module "electron" {
   export class WebContents {
     isDestroyed(): boolean;
     isLoading?(): boolean;
+    isLoadingMainFrame(): boolean;
     close(options?: { waitForBeforeUnload?: boolean }): void;
     loadURL(url: string): Promise<void>;
     executeJavaScript(code: string): Promise<unknown>;
@@ -28,6 +29,7 @@ declare module "electron" {
 
   export class BrowserWindow {
     readonly id: number;
+    readonly webContents: WebContents;
     isDestroyed(): boolean;
   }
 }

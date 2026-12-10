@@ -278,11 +278,15 @@ async function testMainLifecycleAndInMemoryBoardServer() {
   const effectMod = await import(path.join(PKG_ROOT, 'node_modules/effect/dist/index.js'));
 
   const executedScripts = [];
+  const appliedContexts = [];
   let loadedUrl = '';
+  let loadCount = 0;
   let embedShown = false;
   let embedDisposed = false;
   let ipcProviderImpl = null;
   let closeHandler = null;
+  let pollDesktop;
+  let hostDocumentLang = '';
 
   class FakeWebContentsView {
     constructor() {
@@ -292,10 +296,12 @@ async function testMainLifecycleAndInMemoryBoardServer() {
         close: () => {},
         loadURL: async url => {
           loadedUrl = url;
+          loadCount += 1;
           for (const fn of this._listeners.get('did-finish-load') || []) fn();
         },
         executeJavaScript: async script => {
           executedScripts.push(script);
+          Function('window', script)({ __rexApplyHostContext: payload => appliedContexts.push(payload) });
         },
         setWindowOpenHandler: () => {},
         on: (event, fn) => {
@@ -306,7 +312,17 @@ async function testMainLifecycleAndInMemoryBoardServer() {
     }
   }
 
-  const fakeWin = { id: 42, isDestroyed: () => false };
+  const fakeWin = {
+    id: 42,
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      isLoadingMainFrame: () => false,
+      executeJavaScript: async script => Function('document', `return (${script})`)({
+        documentElement: { lang: hostDocumentLang },
+      }),
+    },
+  };
   const fakeCtx = {
     signal: new AbortController().signal,
     log: { write: () => {} },
@@ -362,7 +378,9 @@ async function testMainLifecycleAndInMemoryBoardServer() {
   let cleanup;
   try {
     process.chdir(emptyDir);
-    Function('require', 'module', 'exports', code)(req, mod, mod.exports);
+    Function('require', 'module', 'exports', 'setInterval', code)(req, mod, mod.exports, callback => {
+      pollDesktop = callback;
+    });
     const plugin = mod.exports.default;
     cleanup = await plugin.main(fakeCtx);
     assert.ok(ipcProviderImpl, 'main should provide RexBoardIpc');
@@ -428,6 +446,22 @@ async function testMainLifecycleAndInMemoryBoardServer() {
       locale: 'en',
     }, caller);
     assert.equal(missingSlotSync.ok, false);
+
+    // 旧窗口插件没有给 ensureEmbed 传 locale，也不会在宿主切语言时发 IPC。
+    hostDocumentLang = 'zh-Hans';
+    const legacyEmbed = await ipcProviderImpl.ensureEmbed({ route: '/full' }, caller);
+    await new Promise(setImmediate);
+    assert.equal(new URL(legacyEmbed.url).searchParams.get('hostLocale'), 'zh-Hans');
+    assert.equal(appliedContexts.at(-1).locale, 'zh-Hans');
+    const loadsBeforeSwitch = loadCount;
+    hostDocumentLang = 'en';
+    pollDesktop();
+    await new Promise(setImmediate);
+    assert.equal(appliedContexts.at(-1).locale, 'en');
+    assert.equal(loadCount, loadsBeforeSwitch);
+
+    await ipcProviderImpl.syncContext({ conversationId: '', scheme: 'light', cssVariables: {}, locale: 'zh-Hans' }, caller);
+    assert.equal(appliedContexts.at(-1).locale, 'en');
   } finally {
     process.chdir(prevCwd);
     await cleanup?.();
