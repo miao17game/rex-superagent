@@ -43,6 +43,8 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     .map(([tag, id]) => [id, makeNode(tag.match(/\bclass="([^"]+)"/)?.[1])]));
   const scopes = [...html.matchAll(/\bdata-scope="(\w+)"/g)].map(([, scope]) =>
     Object.assign(makeNode(), { dataset: { scope } }));
+  const i18nNodes = [...html.matchAll(/\bdata-i18n="([\w-]+)"/g)].map(([, key]) =>
+    Object.assign(makeNode(), { getAttribute: attr => attr === 'data-i18n' ? key : null }));
   const node = id => nodes.get(id);
   const requests = [];
   const prefs = new Map();
@@ -51,7 +53,7 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     documentElement: makeNode(),
     getElementById: node,
     querySelector: selector => selector === 'meta[name="rex-host-locale"]' ? metaNode : makeNode(),
-    querySelectorAll: selector => selector === '.scope-btn' ? scopes : [],
+    querySelectorAll: selector => selector === '.scope-btn' ? scopes : selector === '[data-i18n]' ? i18nNodes : [],
     createElement: () => makeNode(),
     createDocumentFragment: () => makeNode(),
   });
@@ -80,6 +82,7 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
 
   return {
     node, requests, prefs, document,
+    i18nText: key => i18nNodes.find(item => item.getAttribute('data-i18n') === key)?.textContent ?? '',
     cards: () => node('cards').children.map(card => card.dataset.blockId),
     hidden: id => node(id).classList.contains('hidden'),
     setShowExited(checked) {
@@ -330,4 +333,14 @@ test('工作目录命中宿主 homeDir 时缩写为 ~', async () => {
     agents: [{ ...active, cwd: '/Users/bytedance2/other' }],
   });
   assert.equal(board.node('meta-cwd').textContent, '/Users/bytedance2/other');
+});
+
+test('顶栏移除冗余 brand 区块，Auto Scroll 随中英文语言切换', async () => {
+  assert.equal(html.includes('class="brand"'), false);
+  assert.equal(html.includes('brand-icon'), false);
+
+  const enBoard = makeBoard({ metaHostLocale: 'en' });
+  assert.equal(enBoard.i18nText('autoscrollLabel'), 'Auto Scroll');
+  enBoard.pushContext({ locale: 'zh-CN' });
+  assert.equal(enBoard.i18nText('autoscrollLabel'), '自动跟随');
 });

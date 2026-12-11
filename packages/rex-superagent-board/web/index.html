@@ -12,13 +12,6 @@
 <body>
   <div id="root" class="app">
     <header class="topbar">
-      <div class="brand">
-        <svg class="icon brand-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-          <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"></rect>
-          <path d="m4.75 6.25 2 1.75-2 1.75M8.5 10h2.75"></path>
-        </svg>
-        <span class="brand-name">Subagents</span>
-      </div>
       <div class="scope-switch" role="group" aria-label="Task scope" data-i18n-aria="scopeAria">
         <button type="button" class="scope-btn" data-scope="conv" aria-pressed="true"><span data-i18n="scopeConv">Conversation</span><span id="count-conv" class="count">0</span></button>
         <button type="button" class="scope-btn" data-scope="managed" aria-pressed="false"><span data-i18n="scopeManaged">Managed</span><span id="count-managed" class="count">0</span></button>
@@ -157,7 +150,7 @@
               <label class="switch detail-autoscroll" title="Follow latest output" data-i18n-title="autoscrollTitle">
                 <input type="checkbox" id="autoscroll" checked>
                 <span class="switch-track" aria-hidden="true"></span>
-                <span>Auto-scroll</span>
+                <span data-i18n="autoscrollLabel">Auto Scroll</span>
               </label>
             </div>
             <div class="meta-compact">

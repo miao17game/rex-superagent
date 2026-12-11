@@ -145,17 +145,9 @@ button { cursor: pointer; }
   align-items: center;
   gap: 8px;
   height: var(--topbar-h);
-  padding: 0 8px 0 12px;
+  padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--rx-line);
   background: var(--rx-bg);
-}
-.brand { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex: none; }
-.brand-icon { width: 15px; height: 15px; color: var(--rx-muted-fg); }
-.brand-name {
-  font-size: var(--rx-sm);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
 }
 .scope-switch {
   display: inline-flex;
@@ -947,7 +939,6 @@ button { cursor: pointer; }
   .app:not(.mode-aux).no-tasks .task-list { display: flex; align-items: center; justify-content: center; }
   .app:not(.mode-aux).no-tasks .empty { max-width: 320px; }
   .app:not(.mode-aux).no-tasks .detail { display: none; }
-  .brand-name { display: none; }
   .live-label { display: none; }
 }
 @media (max-width: 420px) {
