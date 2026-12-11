@@ -624,11 +624,23 @@ export async function createBackend({ conversationId, getConversationId = () => 
     }
     const live = new Map(activeBlocks.map(block => [block.blockId, block]));
     const ids = new Set([...records.keys(), ...live.keys()]);
+    const supersededBlocks = new Set();
+    for (const [blockId, record] of records.entries()) {
+      const targetId = field(record, 'restoredTo', 'restored_to') || '';
+      if (targetId && targetId !== blockId && (records.has(targetId) || live.has(targetId))) {
+        supersededBlocks.add(blockId);
+      }
+      const sourceId = field(record, 'restoredFrom', 'restored_from') || '';
+      if (sourceId && sourceId !== blockId && records.has(sourceId)) {
+        supersededBlocks.add(sourceId);
+      }
+    }
     const discoveredAt = Date.now();
     const agents = (await Promise.all([...ids].map(async blockId => {
+      const block = live.get(blockId);
+      if (supersededBlocks.has(blockId) && !block) return null;
       const registered = records.has(blockId);
       const record = records.get(blockId) || {};
-      const block = live.get(blockId);
       const details = block?.details || {};
       const label = field(details, 'label', 'block_label') || block?.label || record.label || '';
       const windowLabel = field(details, 'windowLabel', 'window_label') || block?.windowLabel || field(record, 'windowLabel', 'window_label') || '';

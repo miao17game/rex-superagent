@@ -409,10 +409,29 @@ test('已完成的受控任务展示 hover 关闭按钮，点击后调用 close 
   const closeBtn = findByClass(doneCard, 'done-close-btn');
   assert.ok(slot, '已完成的活跃受控任务应包含 done-slot');
   assert.ok(closeBtn, '已完成的活跃受控任务应包含关闭按钮');
-  assert.equal(closeBtn.title, '关闭已完成的子代理');
+  assert.equal(closeBtn.title, '关闭子代理');
 
   const activeCard = board.cardNode(active.blockId);
-  assert.equal(findByClass(activeCard, 'done-close-btn'), null, '未完成任务不应展示关闭按钮');
+  assert.equal(findByClass(activeCard, 'done-close-btn'), null, '运行中且未完成任务不应展示关闭按钮');
+
+  const restoredIdle = {
+    blockId: 'block:restored-idle',
+    sessionId: 'session:s1',
+    label: 'OC - RestoredNoDone',
+    agentType: 'opencode',
+    status: 'idle',
+    alive: true,
+    managed: true,
+    doneDetected: false,
+    restoredFrom: 'block:old-source',
+  };
+  const board2 = makeBoard({ metaHostLocale: 'zh-CN' });
+  await board2.reply(0, { agents: [restoredIdle, active] });
+  const restoredCard = board2.cardNode(restoredIdle.blockId);
+  const restoredSlot = findByClass(restoredCard, 'done-slot');
+  assert.ok(restoredSlot?.classList?.contains('close-only-slot'), '无 done 文件的空闲/恢复受控任务也应展示 hover 关闭按钮');
+  assert.equal(findByClass(restoredCard, 'done-mark'), null, '无 done 文件时不应显示完成绿勾');
+  assert.ok(findByClass(restoredCard, 'done-close-btn'), '无 done 文件的空闲/恢复受控任务应支持关闭');
 
   let stopped = false;
   const clickEvent = new Event('click');
@@ -531,4 +550,101 @@ test('存在快照的已退出受控任务展示恢复入口，点击恢复并�
   assert.equal(board.node('terminal-host').classList.contains('is-inactive'), false, '恢复为活跃任务后终端画布应恢复可见');
   assert.equal(board.node('autoscroll').disabled, false, '恢复为活跃任务后自动跟随开关应恢复可用');
   assert.match(styles, /\.terminal-surface\s*\{[^}]*caret-color:\s*transparent/, '终端容器需隐藏 contenteditable 原生 DOM 光标');
+});
+
+test('卡片对已知 subagent 类型使用内置图标替代胶囊，详情栏保留图标加文字，自定义类型回退纯文本胶囊', async () => {
+  const findByClass = (root, cls) => {
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur) continue;
+      if (cur.classList?.contains(cls)) return cur;
+      if (Array.isArray(cur.children)) queue.push(...cur.children);
+    }
+    return null;
+  };
+
+  const builtinAgents = [
+    ['claude-code', 'claude-code'],
+    ['codex', 'codex'],
+    ['opencode', 'opencode'],
+    ['pi', 'pi'],
+    ['antigravity', 'antigravity'],
+    ['deepseek-harness', 'deepseek-harness'],
+    ['claude', 'claude-code'],
+  ];
+
+  const items = builtinAgents.map(([agentType], idx) => ({
+    blockId: `block:builtin-${idx}`,
+    sessionId: 'session:s1',
+    label: `Task ${idx}`,
+    agentType,
+    status: 'idle',
+    alive: true,
+    managed: true,
+  }));
+  const custom = {
+    blockId: 'block:custom-1',
+    sessionId: 'session:s1',
+    label: 'Custom Task',
+    agentType: 'my-custom-cli',
+    status: 'idle',
+    alive: true,
+    managed: true,
+  };
+  const plain = {
+    blockId: 'block:plain-1',
+    sessionId: 'session:s1',
+    label: 'Plain Task',
+    agentType: '',
+    status: 'idle',
+    alive: true,
+    managed: false,
+  };
+
+  const board = makeBoard({ metaHostLocale: 'zh-CN' });
+  await board.reply(0, { agents: [...items, custom, plain] });
+
+  builtinAgents.forEach(([agentType, canonicalKey], idx) => {
+    const card = board.cardNode(`block:builtin-${idx}`);
+    assert.ok(card);
+    const icon = findByClass(card, 'agent-icon-card');
+    assert.ok(icon, `${agentType} 卡片应渲染内置图标`);
+    assert.ok(icon.classList.contains(`agent-type-${canonicalKey}`), `${agentType} 应映射到 agent-type-${canonicalKey}`);
+    assert.equal(icon.title, agentType);
+    assert.equal(icon['aria-label'], agentType);
+    assert.match(icon.innerHTML, /<svg\b[^>]*class="agent-svg"/);
+    assert.equal(findByClass(card, 'agent-chip'), null, `${agentType} 卡片不应再显示文字胶囊`);
+  });
+
+  const customCard = board.cardNode(custom.blockId);
+  assert.equal(findByClass(customCard, 'agent-icon-card'), null, '未知自定义 agent 卡片不应渲染内置图标');
+  const fallbackChip = findByClass(customCard, 'agent-chip');
+  assert.ok(fallbackChip, '未知自定义 agent 卡片应回退到文字胶囊');
+  assert.equal(fallbackChip.textContent, 'my-custom-cli');
+
+  // 默认选中第一个内置任务：详情栏应同时显示图标与文本
+  const detailAgent = board.node('detail-agent');
+  assert.equal(detailAgent.classList.contains('hidden'), false);
+  assert.equal(detailAgent.classList.contains('agent-chip-with-icon'), true);
+  assert.ok(findByClass(detailAgent, 'agent-icon-inline'), '详情栏应包含内联图标');
+  assert.equal(findByClass(detailAgent, 'agent-chip-label')?.textContent, 'claude-code');
+
+  // 切换到自定义任务：详情栏回退纯文本胶囊
+  customCard.dispatchEvent(new Event('click'));
+  assert.equal(detailAgent.classList.contains('hidden'), false);
+  assert.equal(detailAgent.classList.contains('agent-chip-with-icon'), false);
+  assert.equal(detailAgent.textContent, 'my-custom-cli');
+  assert.equal(detailAgent.children.length, 0);
+
+  // 切换到无 agentType 任务：详情栏应隐藏
+  board.cardNode(plain.blockId).dispatchEvent(new Event('click'));
+  assert.equal(detailAgent.classList.contains('hidden'), true);
+
+  // 切回第二个内置任务（codex）：详情栏应重新渲染图标 + 文本
+  board.cardNode('block:builtin-1').dispatchEvent(new Event('click'));
+  assert.equal(detailAgent.classList.contains('hidden'), false);
+  assert.equal(detailAgent.classList.contains('agent-chip-with-icon'), true);
+  assert.ok(findByClass(detailAgent, 'agent-icon-inline')?.classList.contains('agent-type-codex'));
+  assert.equal(findByClass(detailAgent, 'agent-chip-label')?.textContent, 'codex');
 });

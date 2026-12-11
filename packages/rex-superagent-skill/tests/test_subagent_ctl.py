@@ -470,6 +470,27 @@ class AgentConfigTests(unittest.TestCase):
                 reg_after["blocks"]["block:done-1"]["updated_at"],
             )
 
+            # Re-restoring the same source block while block:restored-2 is still alive must reuse it (no duplicate spawn)
+            dup_out = io.StringIO()
+            spawn_calls = []
+            def fail_if_spawn(cmd, **kwargs):
+                spawn_calls.append(cmd)
+                raise AssertionError(f"Should not spawn duplicate block: {cmd}")
+            with mock.patch.object(controller, "get_block_details", return_value={
+                "block_id": "block:restored-2",
+                "session_id": "session:s1",
+                "block_label": "OC - DoneTask",
+                "agent_type": "opencode",
+                "cwd": str(self.root),
+                "placement": "detached",
+            }), mock.patch.object(controller, "run_rex_json", side_effect=fail_if_spawn), \
+                    contextlib.redirect_stdout(dup_out):
+                self.assertEqual(controller.cmd_restore(restore_args), 0)
+            dup_res = json.loads(dup_out.getvalue())
+            self.assertEqual(dup_res["reused"], True)
+            self.assertEqual(dup_res["block_id"], "block:restored-2")
+            self.assertEqual(spawn_calls, [])
+
             # Restoring a historical task with empty conversation_id must keep it empty (never attach to current env conv)
             orphan_snap = snap_dir / "block_orphan-1.json"
             orphan_snap.write_text(json.dumps({

@@ -710,19 +710,32 @@ async function runTests() {
     const res = JSON.parse((await sortBackend.handle('GET', '/api/board', { scope: 'all' })).body);
     assert.deepEqual(res.agents.map(a => a.blockId), [newUuid, midNonUuid, oldUuid]);
 
-    // 恢复后的任务沿用原始 created_at 排序而不跳到最前面，且在 CLI 启动前显示 restoring 而非 error
+    // 恢复后的任务沿用原始 created_at 排序而不跳到最前面，且在 CLI 启动前显示 restoring 而非 error；
+    // 已被恢复取代的已退出源任务不再在看板上重复展示（避免老任务再次点击恢复产生副本）
     const restoredUuid = 'block:01a26600-0000-7000-8000-000000000099';
+    const supersededSource = 'block:01a26500-0000-7000-8000-000000000010';
     const restoreSortBackend = await createBackend({
       rexBin: '/mock/rex',
       loadRegistry: async () => ({
         blocks: {
           [oldUuid]: { block_id: oldUuid, session_id: SID, agent_type: 'codex', created_at: 1700000000000 },
+          [supersededSource]: {
+            block_id: supersededSource,
+            session_id: SID,
+            agent_type: 'claude-code',
+            label: 'CC - RestoredMid',
+            closed: true,
+            last_action: 'restore',
+            restored_to: restoredUuid,
+            created_at: 1730000000000,
+            updated_at: 1730000000000,
+          },
           [restoredUuid]: {
             block_id: restoredUuid,
             session_id: SID,
             agent_type: 'claude-code',
             label: 'CC - RestoredMid',
-            restored_from: 'block:old-source',
+            restored_from: supersededSource,
             last_action: 'restore',
             status_hint: 'restoring',
             created_at: 1730000000000,

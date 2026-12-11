@@ -2392,10 +2392,55 @@ def cmd_stop(args: argparse.Namespace) -> int:
 def cmd_restore(args: argparse.Namespace) -> int:
     """Restore a previously closed subagent from its saved snapshot into a new Rex block."""
     source_block_id = args.block_id
-    registry = _load_registry()
-    record = (registry.get("blocks") or {}).get(source_block_id)
-    if not isinstance(record, dict):
-        raise RuntimeError(f"Block {source_block_id} was not found in the rex-superagent registry.")
+    with _registry_lock():
+        registry = _load_registry()
+        blocks = registry.get("blocks") or {}
+        record = blocks.get(source_block_id)
+        if not isinstance(record, dict):
+            raise RuntimeError(f"Block {source_block_id} was not found in the rex-superagent registry.")
+        record = dict(record)
+        chain_targets: list[str] = []
+        seen_chain = {source_block_id}
+        cur_rec = record
+        while True:
+            nxt = str(cur_rec.get("restored_to") or "").strip()
+            if not nxt or nxt in seen_chain:
+                break
+            seen_chain.add(nxt)
+            chain_targets.append(nxt)
+            nxt_rec = blocks.get(nxt)
+            if not isinstance(nxt_rec, dict):
+                break
+            cur_rec = nxt_rec
+
+    # Idempotent guard: if this source block (or a descendant in its restore chain)
+    # already has a live block, reuse it instead of spawning a duplicate session.
+    for existing_target in reversed(chain_targets):
+        try:
+            existing_details = get_block_details(existing_target, capture_lines=5)
+            if existing_details.get("block_id"):
+                reused_result: dict[str, Any] = {
+                    "restored": True,
+                    "reused": True,
+                    "source_block_id": source_block_id,
+                    "block_id": existing_target,
+                    "session_id": existing_details.get("session_id") or record.get("session_id"),
+                    "window_id": existing_details.get("window_id"),
+                    "placement": existing_details.get("placement") or "detached",
+                    "label": existing_details.get("block_label") or record.get("label"),
+                    "agent_type": existing_details.get("agent_type") or record.get("agent_type"),
+                    "cwd": existing_details.get("cwd") or record.get("cwd"),
+                    "resume_mode": record.get("resume_mode") or "native",
+                }
+                if record.get("agent_session_id"):
+                    reused_result["agent_session_id"] = record["agent_session_id"]
+                if args.json:
+                    print(json.dumps(reused_result, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Block {source_block_id} is already restored as live block {existing_target}")
+                return 0
+        except RuntimeError:
+            continue
 
     snapshot_file = record.get("snapshot_file")
     snapshot = load_snapshot_file(snapshot_file)

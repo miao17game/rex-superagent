@@ -473,6 +473,49 @@ button { cursor: pointer; }
   line-height: 15px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.agent-chip-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  min-height: 22px;
+  padding: 4px 7px 4px 6px;
+  line-height: 14px;
+}
+.agent-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--rx-fg-2);
+}
+.agent-icon-card {
+  width: 14px;
+  height: 14px;
+}
+.agent-icon-card .agent-svg {
+  width: 13px;
+  height: 13px;
+}
+.agent-icon-inline {
+  width: 11px;
+  height: 11px;
+}
+.agent-icon-inline .agent-svg {
+  width: 11px;
+  height: 11px;
+}
+.agent-svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
 .card-task {
   width: 100%;
   min-width: 0;
@@ -518,6 +561,21 @@ button { cursor: pointer; }
   width: 18px;
   height: 18px;
   margin-right: -3px;
+}
+.done-slot.close-only-slot {
+  width: 0;
+  margin-right: 0;
+  margin-left: -6px;
+  overflow: hidden;
+  transition: width 0.12s ease, margin 0.12s ease;
+}
+.card:hover .done-slot.close-only-slot,
+.done-slot.close-only-slot:focus-within,
+.done-slot.close-only-slot.closing {
+  width: 18px;
+  margin-left: 0;
+  margin-right: -3px;
+  overflow: visible;
 }
 .done-slot .done-mark {
   transition: opacity 0.12s ease, transform 0.12s ease;
