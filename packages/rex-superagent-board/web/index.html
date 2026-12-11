@@ -164,7 +164,16 @@
 
           <div class="terminal-panel">
             <div id="terminal-host" class="terminal-host" aria-label="Interactive terminal" data-i18n-aria="termHostAria"></div>
-            <div id="terminal-empty" class="terminal-empty">Waiting for terminal output…</div>
+            <div id="terminal-empty" class="terminal-empty">
+              <span id="terminal-empty-spinner" class="terminal-empty-spinner hidden" aria-hidden="true"></span>
+              <span id="terminal-empty-text" class="terminal-empty-text">Waiting for terminal output…</span>
+              <button id="restore-btn" type="button" class="btn btn-restore hidden" title="Restore subagent from snapshot" data-i18n-title="restoreSubagentTitle">
+                <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2M3.5 3.5v3h3"></path>
+                </svg>
+                <span data-i18n="restoreSubagent">Restore</span>
+              </button>
+            </div>
             <button id="to-bottom" type="button" class="to-bottom hidden">
               <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M8 3v8M4.5 8.5 8 12l3.5-3.5"></path>

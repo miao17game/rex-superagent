@@ -432,7 +432,7 @@ async function runTests() {
     const backend = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, loadRegistry: async () => ({ blocks: {} }) });
     await withServer(backend, async base => {
       const post = body => jsonRequest(base, '/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      for (const action of ['approve', 'send', 'interrupt', 'close']) {
+      for (const action of ['approve', 'send', 'interrupt', 'close', 'restore']) {
         const task = '--dangerous "quoted"; $(touch /never)\n第二行';
         const result = await post({ action, blockId: BID, sessionId: SID, task });
         assert.equal(result.response.status, 200);
@@ -445,6 +445,7 @@ async function runTests() {
         assert.equal(call.options.shell, undefined);
         if (action === 'send') assert.equal(result.data.result.task, task);
         assert.equal(call.args.includes('--close'), action === 'close');
+        if (action === 'restore') assert.equal(call.args.includes('--conv-id'), false);
       }
       for (const body of [{ action: 'invalid', blockId: BID }, { action: '__proto__', blockId: BID }, { action: 'send', blockId: BID, task: ' ' }, { action: 'approve', blockId: '-bad' }, { action: 'approve', blockId: BID, sessionId: '-bad' }]) {
         assert.equal((await post(body)).response.status, 400);
@@ -623,6 +624,44 @@ async function runTests() {
 
       const invalidTheme = await themeBackend.handle('POST', '/api/theme', { theme: { palette: ['bad'] } });
       assert.equal(invalidTheme.status, 400);
+
+      const snapFilePath = path.join(testThemeDir, 'snap-gone.json');
+      await writeFile(snapFilePath, JSON.stringify({
+        version: 1,
+        block_id: 'block:snap-gone',
+        session_id: SID,
+        captured_at: 1797000123456,
+        terminal: { cols: 110, rows: 34, vt: '\x1b[32mrestorable output\x1b[0m\n', text: 'restorable output\n', line_count: 1, truncated: false },
+      }));
+      const snapBackend = await createBackend({
+        rexBin: '/mock/rex',
+        execute: mock.execute,
+        loadRegistry: async () => ({
+          blocks: {
+            'block:snap-gone': {
+              block_id: 'block:snap-gone',
+              session_id: SID,
+              label: 'OC - SnapGone',
+              agent_type: 'opencode',
+              conversation_id: 'conv-a',
+              closed: true,
+              snapshot_file: snapFilePath,
+              snapshot_at: 1797000123456,
+              resume_mode: 'native',
+            },
+          },
+        }),
+      });
+      const snapBoard = JSON.parse((await snapBackend.handle('GET', '/api/board', { scope: 'managed' })).body);
+      const snapAgent = snapBoard.agents.find(a => a.blockId === 'block:snap-gone');
+      assert.equal(snapAgent?.snapshotAvailable, true);
+      assert.equal(snapAgent?.resumeMode, 'native');
+      const snapCap = JSON.parse((await snapBackend.handle('GET', '/api/capture', { blockId: 'block:snap-gone', mode: 'vt', source: 'snapshot' })).body);
+      assert.equal(snapCap.snapshot, true);
+      assert.equal(snapCap.cols, 110);
+      assert.match(snapCap.vt, /restorable output/);
+      const missingCap = await snapBackend.handle('GET', '/api/capture', { blockId: 'block:missing-snap', mode: 'vt', source: 'snapshot' });
+      assert.equal(missingCap.status, 404);
     } finally {
       await rm(testThemeDir, { recursive: true, force: true });
     }
@@ -670,6 +709,52 @@ async function runTests() {
     });
     const res = JSON.parse((await sortBackend.handle('GET', '/api/board', { scope: 'all' })).body);
     assert.deepEqual(res.agents.map(a => a.blockId), [newUuid, midNonUuid, oldUuid]);
+
+    // 恢复后的任务沿用原始 created_at 排序而不跳到最前面，且在 CLI 启动前显示 restoring 而非 error
+    const restoredUuid = 'block:01a26600-0000-7000-8000-000000000099';
+    const restoreSortBackend = await createBackend({
+      rexBin: '/mock/rex',
+      loadRegistry: async () => ({
+        blocks: {
+          [oldUuid]: { block_id: oldUuid, session_id: SID, agent_type: 'codex', created_at: 1700000000000 },
+          [restoredUuid]: {
+            block_id: restoredUuid,
+            session_id: SID,
+            agent_type: 'claude-code',
+            label: 'CC - RestoredMid',
+            restored_from: 'block:old-source',
+            last_action: 'restore',
+            status_hint: 'restoring',
+            created_at: 1730000000000,
+            updated_at: 1730000000000,
+          },
+          [newUuid]: { block_id: newUuid, session_id: SID, agent_type: 'claude-code', created_at: 1760000000000 },
+        },
+      }),
+      execute: async (file, args) => {
+        if (file === 'python3' && args[1] === 'inspect') {
+          if (args[2] === restoredUuid) return { stdout: JSON.stringify({ agent_type: null, status: 'non-agent', managed: true }) };
+          return { stdout: JSON.stringify({ agent_type: 'claude-code', status: 'idle', managed: true }) };
+        }
+        if (args[0] === 'ls') return { stdout: JSON.stringify({ sessions: [{ session_id: SID, label: 'Sort' }] }) };
+        if (args[0] === 'session') return { stdout: JSON.stringify({ windows: [] }) };
+        if (args[0] === 'block' && args[1] === 'ls') {
+          return {
+            stdout: JSON.stringify({
+              blocks: [
+                { block_id: oldUuid, label: 'Cdx - Old', placement: 'detached' },
+                { block_id: restoredUuid, label: 'CC - RestoredMid', placement: 'detached' },
+                { block_id: newUuid, label: 'CC - New', placement: 'detached' },
+              ],
+            }),
+          };
+        }
+        return { stdout: '{}' };
+      },
+    });
+    const restoredRes = JSON.parse((await restoreSortBackend.handle('GET', '/api/board', { scope: 'managed' })).body);
+    assert.deepEqual(restoredRes.agents.map(a => a.blockId), [newUuid, restoredUuid, oldUuid]);
+    assert.equal(restoredRes.agents.find(a => a.blockId === restoredUuid)?.status, 'restoring');
   });
 
   await test('Standalone CLI starts, discovers executable mock Rex, captures, and exits cleanly', async () => {

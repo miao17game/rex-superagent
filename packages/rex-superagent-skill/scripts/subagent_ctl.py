@@ -15,10 +15,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -466,11 +468,16 @@ def normalize_path(path: str | None) -> str | None:
 REGISTRY_VERSION = 1
 REGISTRY_ENV_VAR = "REX_SUPERAGENT_REGISTRY"
 DEFAULT_REGISTRY_PATH = "~/.local/state/rex-superagent/registry.json"
+SNAPSHOT_DIR_ENV_VAR = "REX_SUPERAGENT_SNAPSHOTS_DIR"
+DEFAULT_SNAPSHOT_DIR = "~/.local/state/rex-superagent/snapshots"
+SNAPSHOT_MAX_BYTES = 512 * 1024
 THEME_ENV_VAR = "REX_SUPERAGENT_THEME_PATH"
 DEFAULT_THEME_PATH = "~/.local/state/rex-superagent/host-theme.json"
 TASK_SUMMARY_LIMIT = 240
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _PALETTE_ENTRY_RE = re.compile(r"^(\d{1,3})=#?([0-9a-fA-F]{6})$")
+_SAFE_BLOCK_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_CODEX_RESUME_RE = re.compile(r"\bcodex\s+resume\s+([0-9a-fA-F-]{36})\b")
 
 
 def resolve_theme_cache_path() -> str:
@@ -572,6 +579,358 @@ def resolve_registry_path() -> str:
     return path
 
 
+def resolve_snapshot_dir() -> str:
+    """Resolve the snapshot storage directory, creating it if missing."""
+    raw = os.environ.get(SNAPSHOT_DIR_ENV_VAR)
+    if not raw:
+        # Keep snapshots alongside a custom registry path when tests override REX_SUPERAGENT_REGISTRY.
+        if os.environ.get(REGISTRY_ENV_VAR):
+            raw = os.path.join(os.path.dirname(resolve_registry_path()), "snapshots")
+        else:
+            raw = DEFAULT_SNAPSHOT_DIR
+    path = os.path.abspath(os.path.expanduser(raw))
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def snapshot_path_for_block(block_id: str) -> str:
+    safe_name = _SAFE_BLOCK_FILENAME_RE.sub("_", str(block_id or "block")).strip("_") or "block"
+    return os.path.join(resolve_snapshot_dir(), f"{safe_name}.json")
+
+
+def _trim_utf8_tail(text: str, max_bytes: int = SNAPSHOT_MAX_BYTES) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    sliced = encoded[-max_bytes:].decode("utf-8", errors="ignore")
+    nl = sliced.find("\n")
+    if nl >= 0 and nl < len(sliced) - 1:
+        sliced = sliced[nl + 1:]
+    return sliced, True
+
+
+def generate_agent_session_id(agent: str) -> str | None:
+    """Pre-allocate a deterministic native session ID for CLIs that accept one at startup."""
+    if agent in ("claude-code", "pi"):
+        return str(uuid.uuid4())
+    if agent == "opencode":
+        return f"ses_{uuid.uuid4().hex[:26]}"
+    return None
+
+
+def attach_spawn_session_args(agent: str, cli_parts: list[str], agent_session_id: str | None) -> list[str]:
+    """Append native session-binding flags when launching a new subagent."""
+    if not agent_session_id:
+        return list(cli_parts)
+    parts = list(cli_parts)
+    if agent == "claude-code" and "--session-id" not in parts and "--resume" not in parts and "-r" not in parts:
+        parts.extend(["--session-id", agent_session_id])
+    elif agent == "pi" and "--session-id" not in parts and "--session" not in parts:
+        parts.extend(["--session-id", agent_session_id])
+    elif agent == "opencode" and "-s" not in parts and "--session" not in parts:
+        parts.extend(["-s", agent_session_id])
+    return parts
+
+
+def build_resume_cli_parts(
+    agent: str,
+    spec: dict[str, Any],
+    *,
+    agent_session_id: str | None = None,
+    resume_command: list[str] | None = None,
+    model: str | None = None,
+    yolo: bool = False,
+) -> list[str]:
+    """Construct the shell argv to resume a closed subagent session."""
+    if resume_command and all(isinstance(p, str) and p for p in resume_command):
+        return list(resume_command)
+
+    if yolo and spec.get("yolo_cli"):
+        base = list(spec["yolo_cli"])
+    else:
+        base = list(spec["cli"])
+    eff_model = model if model not in (None, "", "default") else spec.get("default_model")
+    if eff_model and spec.get("model_flag"):
+        base.extend([spec["model_flag"], eff_model])
+
+    if not agent_session_id:
+        return base
+
+    if agent == "claude-code":
+        return [*base, "--resume", agent_session_id]
+    if agent == "opencode":
+        return [*base, "-s", agent_session_id]
+    if agent == "pi":
+        return [*base, "--session-id", agent_session_id]
+    if agent == "codex":
+        # `codex resume` is a subcommand that accepts sandbox/approval/model flags plus SESSION_ID.
+        return [base[0], "resume", *base[1:], agent_session_id]
+    if agent == "deepseek-harness":
+        return [*base, "--resume", agent_session_id]
+    if agent == "antigravity":
+        return [*base, "--conversation", agent_session_id]
+    return base
+
+
+def _detect_codex_thread_id(
+    cwd: str | None,
+    created_at_ms: int | None,
+    *,
+    task_summary: str = "",
+) -> str | None:
+    """Best-effort locate the Codex thread UUID from ~/.codex/state_5.sqlite."""
+    db_path = os.path.expanduser("~/.codex/state_5.sqlite")
+    if not os.path.isfile(db_path):
+        return None
+    target_cwd = normalize_path(cwd)
+    since_sec = int((created_at_ms or 0) / 1000) - 15 if created_at_ms else 0
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        cur = con.cursor()
+        rows = cur.execute(
+            "SELECT id, cwd, created_at, updated_at, title, first_user_message "
+            "FROM threads WHERE created_at >= ? ORDER BY updated_at DESC LIMIT 30",
+            (since_sec,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            with contextlib.suppress(Exception):
+                con.close()
+
+    candidates: list[tuple[int, int, str]] = []
+    norm_summary = re.sub(r"\s+", " ", task_summary or "").strip().lower()[:80]
+    for tid, row_cwd, row_created, row_updated, row_title, row_first in rows:
+        if not tid:
+            continue
+        if target_cwd and normalize_path(row_cwd) != target_cwd:
+            continue
+        score = 0
+        if norm_summary:
+            haystack = re.sub(r"\s+", " ", f"{row_title or ''} {row_first or ''}").strip().lower()
+            if norm_summary[:32] and norm_summary[:32] in haystack:
+                score += 10
+        if created_at_ms and row_created:
+            delta = abs(int(row_created) - int(created_at_ms / 1000))
+            if delta <= 120:
+                score += 5
+            elif delta <= 600:
+                score += 2
+        candidates.append((score, int(row_updated or 0), str(tid)))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
+def _extract_native_resume_info(
+    block_id: str,
+    *,
+    session_id: str | None,
+    agent_type: str | None,
+    cwd: str | None,
+    record: dict[str, Any] | None = None,
+) -> tuple[str | None, list[str] | None, str]:
+    """Discover native CLI resume session ID/command before closing a block.
+
+    Returns (agent_session_id, resume_command, source).
+    """
+    rec = record or {}
+    scope = ["-s", session_id] if session_id else []
+
+    # 1. Rex native OSC 7577 program_resume_records (e.g. Claude Code emits this natively)
+    try:
+        resume_data = run_rex_json(["block", "call", *scope, "-b", block_id, "program_resume_records"])
+        records = resume_data.get("records") if isinstance(resume_data, dict) else None
+        if isinstance(records, list) and records:
+            chosen = next((r for r in records if isinstance(r, dict) and r.get("chosen")), records[0])
+            cmd = chosen.get("command") if isinstance(chosen, dict) else None
+            if isinstance(cmd, list) and cmd and all(isinstance(p, str) and p for p in cmd):
+                extracted_id = rec.get("agent_session_id")
+                for idx, part in enumerate(cmd):
+                    if part in ("--resume", "-r", "--session-id", "--session", "-s", "--conversation") and idx + 1 < len(cmd):
+                        extracted_id = cmd[idx + 1]
+                        break
+                return (str(extracted_id) if extracted_id else None), list(cmd), "rex_osc7577"
+    except RuntimeError:
+        pass
+
+    # 2. Pre-allocated native session ID saved at spawn time (Claude Code, OpenCode, Pi)
+    stored_sid = rec.get("agent_session_id")
+    if isinstance(stored_sid, str) and stored_sid.strip():
+        return stored_sid.strip(), None, "spawn_session_id"
+
+    # 3. Codex thread lookup from ~/.codex/state_5.sqlite
+    if agent_type == "codex":
+        tid = _detect_codex_thread_id(
+            cwd or rec.get("cwd"),
+            rec.get("created_at"),
+            task_summary=str(rec.get("task_summary") or ""),
+        )
+        if tid:
+            return tid, None, "codex_sqlite"
+
+    return None, None, "fresh_fallback"
+
+
+def capture_block_snapshot(
+    block_id: str,
+    *,
+    details: dict[str, Any],
+    record: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Capture terminal VT/text + native resume metadata and persist a snapshot file before closing."""
+    session_id = details.get("session_id") or (record or {}).get("session_id")
+    scope = ["-s", session_id] if session_id else []
+    agent_type = details.get("agent_type") or (record or {}).get("agent_type") or ""
+    cwd = details.get("cwd") or (record or {}).get("cwd") or ""
+
+    cols, rows = 120, 36
+    try:
+        size_info = run_rex_json(["block", "call", *scope, "-b", block_id, "size"])
+        if isinstance(size_info.get("columns"), int) and size_info["columns"] > 0:
+            cols = size_info["columns"]
+        if isinstance(size_info.get("rows"), int) and size_info["rows"] > 0:
+            rows = size_info["rows"]
+    except RuntimeError:
+        pass
+
+    raw_vt = ""
+    try:
+        formatted = run_rex_json([
+            "block", "call", *scope, "-b", block_id, "format",
+            json.dumps({
+                "format": "vt",
+                "trim": False,
+                "extra_cursor": True,
+                "extra_modes": True,
+                "extra_scrolling_region": True,
+                "extra_style": True,
+                "extra_palette": True,
+            }),
+        ])
+        if isinstance(formatted.get("content"), str):
+            raw_vt = formatted["content"]
+    except RuntimeError:
+        pass
+    if not raw_vt:
+        try:
+            raw_vt = run_rex(["capture", *scope, "-b", block_id, "--format=vt", "--trim"]).stdout
+        except RuntimeError:
+            raw_vt = ""
+
+    raw_text = ""
+    try:
+        raw_text = run_rex(["capture", *scope, "-b", block_id, "--trim"]).stdout
+    except RuntimeError:
+        raw_text = ""
+
+    vt_trimmed, vt_truncated = _trim_utf8_tail(raw_vt.rstrip("\r\n")) if raw_vt else ("", False)
+    text_trimmed, _ = _trim_utf8_tail(raw_text.rstrip("\r\n"), max_bytes=128 * 1024) if raw_text else ("", False)
+
+    agent_sid, resume_cmd, resume_source = _extract_native_resume_info(
+        block_id,
+        session_id=session_id,
+        agent_type=agent_type,
+        cwd=cwd,
+        record=record,
+    )
+
+    # Check if Codex printed a resume hint in its terminal capture (e.g. after /quit)
+    if agent_type == "codex" and not agent_sid and text_trimmed:
+        m = _CODEX_RESUME_RE.search(text_trimmed)
+        if m:
+            agent_sid = m.group(1)
+            resume_source = "codex_capture"
+
+    rec = record or {}
+    specs = load_agent_specs()
+    spec = specs.get(agent_type)
+    resolved_resume_cmd = (
+        build_resume_cli_parts(
+            agent_type,
+            spec,
+            agent_session_id=agent_sid,
+            resume_command=resume_cmd,
+            model=rec.get("model"),
+            yolo=bool(rec.get("yolo")),
+        )
+        if spec
+        else (resume_cmd or [])
+    )
+
+    now_ms = int(time.time() * 1000)
+    snap_path = snapshot_path_for_block(block_id)
+    snapshot_payload: dict[str, Any] = {
+        "version": 1,
+        "block_id": block_id,
+        "session_id": session_id or "",
+        "window_id": details.get("window_id") or rec.get("window_id") or "",
+        "placement": rec.get("placement") or ("placed" if details.get("window_id") else "detached"),
+        "label": details.get("block_label") or rec.get("label") or "",
+        "topic": rec.get("topic") or "",
+        "agent_type": agent_type,
+        "cwd": cwd,
+        "model": rec.get("model") or "default",
+        "yolo": bool(rec.get("yolo", False)),
+        "conversation_id": rec.get("conversation_id") or "",
+        "task_summary": rec.get("task_summary") or "",
+        "done_file": rec.get("done_file") or None,
+        "created_at": rec.get("created_at") or None,
+        "agent_session_id": agent_sid,
+        "resume_command": resolved_resume_cmd,
+        "resume_mode": "native" if (agent_sid or resume_cmd) else "fresh",
+        "resume_source": resume_source,
+        "captured_at": now_ms,
+        "terminal": {
+            "cols": cols,
+            "rows": rows,
+            "vt": vt_trimmed,
+            "text": text_trimmed,
+            "line_count": len(vt_trimmed.splitlines()) if vt_trimmed else 0,
+            "truncated": vt_truncated,
+        },
+    }
+
+    directory = os.path.dirname(snap_path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".snap-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(snapshot_payload, f, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, snap_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+    return {
+        "snapshot_file": snap_path,
+        "snapshot_at": now_ms,
+        "agent_session_id": agent_sid,
+        "resume_command": resolved_resume_cmd,
+        "resume_mode": snapshot_payload["resume_mode"],
+        "resume_source": resume_source,
+    }
+
+
+def load_snapshot_file(path: str | None) -> dict[str, Any] | None:
+    if not path or not isinstance(path, str):
+        return None
+    expanded = os.path.abspath(os.path.expanduser(path))
+    try:
+        with open(expanded, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _empty_registry() -> dict[str, Any]:
     return {"version": REGISTRY_VERSION, "blocks": {}}
 
@@ -658,11 +1017,25 @@ def record_block_event(
     agent_type: str | None = None,
     cwd: str | None = None,
     model: str | None = None,
+    yolo: bool | None = None,
     conv_id: str | None = None,
     task_text: str | None = None,
     done_file: str | None = None,
     status_hint: str | None = None,
     closed: bool = False,
+    agent_session_id: str | None = None,
+    snapshot_file: str | None = None,
+    snapshot_at: int | None = None,
+    resume_command: list[str] | None = None,
+    resume_mode: str | None = None,
+    restored_from: str | None = None,
+    restored_to: str | None = None,
+    restored_at: int | None = None,
+    conv_id_override: str | None = None,
+    use_env_conv: bool = True,
+    created_at_override: int | None = None,
+    updated_at_override: int | None = None,
+    preserve_updated_at: bool = False,
 ) -> dict[str, Any]:
     """Insert or update one block entry in the conversation registry.
 
@@ -671,7 +1044,7 @@ def record_block_event(
     """
     if not block_id:
         raise ValueError("block_id is required")
-    if last_action not in ("spawn", "send", "watch", "approve", "interrupt", "close"):
+    if last_action not in ("spawn", "send", "watch", "approve", "interrupt", "close", "restore"):
         raise ValueError(f"Unsupported last_action: {last_action}")
 
     with _registry_lock():
@@ -687,8 +1060,23 @@ def record_block_event(
             or os.environ.get("OPENCODE_SESSION_ID")
             or ""
         ).strip()
-        resolved_conv = (conv_id or "").strip() or env_conv or str(record.get("conversation_id") or "")
+        if conv_id_override is not None:
+            resolved_conv = conv_id_override.strip()
+        else:
+            existing_conv = str(record.get("conversation_id") or "").strip()
+            resolved_conv = (conv_id or "").strip() or existing_conv or (env_conv if use_env_conv else "")
         resolved_done = done_file or record.get("done_file") or ""
+        resolved_created = (
+            created_at_override
+            if created_at_override is not None
+            else (record.get("created_at") or now_ms)
+        )
+        if updated_at_override is not None:
+            resolved_updated = updated_at_override
+        elif preserve_updated_at and record.get("updated_at"):
+            resolved_updated = record["updated_at"]
+        else:
+            resolved_updated = now_ms
 
         updates: dict[str, Any] = {
             "block_id": block_id,
@@ -700,12 +1088,21 @@ def record_block_event(
             "agent_type": agent_type,
             "cwd": cwd,
             "model": model,
+            "yolo": yolo,
             "conversation_id": resolved_conv,
             "done_file": resolved_done or None,
             "last_action": last_action,
-            "created_at": record.get("created_at") or now_ms,
-            "updated_at": now_ms,
+            "created_at": resolved_created,
+            "updated_at": resolved_updated,
             "closed": True if closed else bool(record.get("closed", False)),
+            "agent_session_id": agent_session_id,
+            "snapshot_file": snapshot_file,
+            "snapshot_at": snapshot_at,
+            "resume_command": resume_command,
+            "resume_mode": resume_mode,
+            "restored_from": restored_from,
+            "restored_to": restored_to,
+            "restored_at": restored_at,
         }
         for key, value in updates.items():
             if value is None:
@@ -1420,6 +1817,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     model = args.model if args.model is not None else spec.get("default_model")
     if model:
         cli_parts.extend([spec["model_flag"], model])
+    agent_session_id = generate_agent_session_id(agent)
+    cli_parts = attach_spawn_session_args(agent, cli_parts, agent_session_id)
 
     # Resolve the target session: explicit -> cwd (if --cwd given) -> current -> cwd -> create
     session_info = resolve_or_create_session(
@@ -1519,6 +1918,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         "model": model or "default",
         "command": launch_line,
     }
+    if agent_session_id:
+        result["agent_session_id"] = agent_session_id
     if done_file:
         result["done_file"] = done_file
 
@@ -1533,10 +1934,12 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         agent_type=agent,
         cwd=cwd,
         model=result["model"],
+        yolo=bool(args.yolo),
         conv_id=getattr(args, "conv_id", None),
         task_text=task_text,
         done_file=done_file,
         status_hint="spawned",
+        agent_session_id=agent_session_id,
     )
 
     if args.wait_ready or final_prompt:
@@ -1911,11 +2314,13 @@ def cmd_stop(args: argparse.Namespace) -> int:
     action = "closed" if args.close else "interrupted"
     succeeded: list[str] = []
     succeeded_details: dict[str, dict[str, Any]] = {}
+    succeeded_snapshots: dict[str, dict[str, Any]] = {}
     errors: list[dict[str, str]] = []
+    registry_blocks = _load_registry().get("blocks") or {} if args.close else {}
 
     for bid in target_ids:
         try:
-            details = get_block_details(bid, capture_lines=5)
+            details = get_block_details(bid, session_id=args.session, capture_lines=5)
             if not details["managed"] and not args.allow_unmanaged:
                 raise RuntimeError(
                     f"Block {bid} (tab={details['window_label']!r}) is not a managed subagent. "
@@ -1923,6 +2328,17 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 )
             scope = ["-s", details["session_id"]] if details.get("session_id") else []
             if args.close:
+                if not getattr(args, "no_snapshot", False):
+                    try:
+                        snap = capture_block_snapshot(
+                            bid,
+                            details=details,
+                            record=registry_blocks.get(bid) if isinstance(registry_blocks, dict) else None,
+                        )
+                        if snap:
+                            succeeded_snapshots[bid] = snap
+                    except Exception as snap_exc:  # noqa: BLE001 - snapshot is best-effort before close
+                        print(f"Warning: failed to snapshot block {bid}: {snap_exc}", file=sys.stderr)
                 run_rex(["block", "close", *scope, bid])
             else:
                 run_rex(["send-key", *scope, "-b", bid, "ctrl+c"])
@@ -1933,6 +2349,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     for bid in succeeded:
         details = succeeded_details.get(bid) or {}
+        snap = succeeded_snapshots.get(bid) or {}
         record_block_event_safe(
             bid,
             last_action="close" if args.close else "interrupt",
@@ -1943,16 +2360,26 @@ def cmd_stop(args: argparse.Namespace) -> int:
             cwd=details.get("cwd"),
             status_hint=action,
             closed=bool(args.close),
+            agent_session_id=snap.get("agent_session_id"),
+            snapshot_file=snap.get("snapshot_file"),
+            snapshot_at=snap.get("snapshot_at"),
+            resume_command=snap.get("resume_command"),
+            resume_mode=snap.get("resume_mode"),
         )
 
     if args.json:
-        print(
-            json.dumps(
-                {"action": action, "succeeded": succeeded, "errors": errors},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload_out: dict[str, Any] = {"action": action, "succeeded": succeeded, "errors": errors}
+        if succeeded_snapshots:
+            payload_out["snapshots"] = {
+                bid: {
+                    "snapshot_file": snap.get("snapshot_file"),
+                    "resume_mode": snap.get("resume_mode"),
+                    "resume_source": snap.get("resume_source"),
+                    "agent_session_id": snap.get("agent_session_id"),
+                }
+                for bid, snap in succeeded_snapshots.items()
+            }
+        print(json.dumps(payload_out, ensure_ascii=False, indent=2))
     else:
         for bid in succeeded:
             print(f"Block {bid} {action}.")
@@ -1960,6 +2387,161 @@ def cmd_stop(args: argparse.Namespace) -> int:
             print(f"Error ({err['block_id']}): {err['error']}", file=sys.stderr)
 
     return 1 if errors and not succeeded else 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """Restore a previously closed subagent from its saved snapshot into a new Rex block."""
+    source_block_id = args.block_id
+    registry = _load_registry()
+    record = (registry.get("blocks") or {}).get(source_block_id)
+    if not isinstance(record, dict):
+        raise RuntimeError(f"Block {source_block_id} was not found in the rex-superagent registry.")
+
+    snapshot_file = record.get("snapshot_file")
+    snapshot = load_snapshot_file(snapshot_file)
+    if not snapshot:
+        raise RuntimeError(
+            f"Block {source_block_id} has no usable snapshot on disk; cannot restore."
+        )
+
+    agent = normalize_agent(str(snapshot.get("agent_type") or record.get("agent_type") or ""))
+    spec = load_agent_specs()[agent]
+    if not spec["enabled"] and not getattr(args, "allow_disabled", False):
+        raise RuntimeError(
+            f"{agent} is disabled in {agent_config_path()}. "
+            "Enable it or pass --allow-disabled to restore."
+        )
+
+    cwd = os.path.abspath(snapshot.get("cwd") or record.get("cwd") or os.getcwd())
+    if not os.path.isdir(cwd):
+        cwd = os.getcwd()
+
+    topic = str(snapshot.get("topic") or record.get("topic") or "").strip()
+    saved_label = str(snapshot.get("label") or record.get("label") or "").strip()
+    if is_managed_name(agent, None, saved_label):
+        label = saved_label
+    else:
+        label = format_managed_label(agent, topic or "Restored", None)
+
+    agent_sid = snapshot.get("agent_session_id") or record.get("agent_session_id")
+    saved_resume_cmd = snapshot.get("resume_command") or record.get("resume_command")
+    cli_parts = build_resume_cli_parts(
+        agent,
+        spec,
+        agent_session_id=str(agent_sid) if agent_sid else None,
+        resume_command=saved_resume_cmd if isinstance(saved_resume_cmd, list) else None,
+        model=snapshot.get("model") or record.get("model"),
+        yolo=bool(snapshot.get("yolo", record.get("yolo", False))),
+    )
+    launch_line = " ".join(shlex_quote(p) for p in cli_parts)
+
+    preferred_session = args.session or snapshot.get("session_id") or record.get("session_id")
+    if preferred_session:
+        try:
+            run_rex_json(["session", "inspect", preferred_session, "--json"])
+            session_info = {"session_id": preferred_session, "source": "snapshot"}
+        except RuntimeError:
+            session_info = resolve_or_create_session(None, cwd=cwd, create_if_missing=True, prefer_cwd_match=True)
+    else:
+        session_info = resolve_or_create_session(None, cwd=cwd, create_if_missing=True, prefer_cwd_match=True)
+    session_id = session_info["session_id"]
+
+    explicit_conv = (getattr(args, "conv_id", None) or "").strip()
+    orig_conv = str(snapshot.get("conversation_id") or record.get("conversation_id") or "").strip()
+    target_conv = explicit_conv if explicit_conv else orig_conv
+    spawn_theme = resolve_spawn_theme(explicit_conv or None) or resolve_spawn_theme(orig_conv or None)
+    term_meta = snapshot.get("terminal") if isinstance(snapshot.get("terminal"), dict) else {}
+    cols = max(20, int(getattr(args, "cols", None) or term_meta.get("cols") or 120))
+    rows = max(8, int(getattr(args, "rows", None) or term_meta.get("rows") or 36))
+
+    placement = "placed" if getattr(args, "window", False) else "detached"
+    if placement == "placed":
+        created = run_rex_json(["window", "new", "-s", session_id, label, "-c", cwd, "--focus=false", "--json"])
+        block_ids = created.get("block_ids") or []
+        if not block_ids:
+            raise RuntimeError(f"Rex did not return block_ids: {created}")
+        new_block_id = block_ids[0]
+        window_id = created.get("window_id")
+        time.sleep(0.4)
+        apply_block_theme_safe(new_block_id, spawn_theme, session_id=session_id)
+        send_prompt_to_block(new_block_id, launch_line, session_id=session_id)
+    else:
+        block_options: dict[str, Any] = {
+            "cwd": cwd,
+            "size": {"columns": cols, "rows": rows},
+            "initial_input": f"{launch_line}\n",
+            "exit": {"on_completion": False},
+        }
+        if spawn_theme:
+            block_options["theme"] = spawn_theme
+        payload = {
+            "session_id": session_id,
+            "flavor": "com.superlogical.terminal.shell",
+            "label": label,
+            "options": block_options,
+        }
+        created = run_rex_json(["api", "call", "session.new_block", json.dumps(payload, ensure_ascii=False)])
+        new_block_id = created.get("block_id")
+        if not new_block_id:
+            raise RuntimeError(f"Rex did not return block_id: {created}")
+        window_id = None
+
+    resume_mode = "native" if (agent_sid or (isinstance(saved_resume_cmd, list) and len(saved_resume_cmd) > len(spec["cli"]))) else "fresh"
+    orig_created_at = record.get("created_at") or snapshot.get("created_at")
+    orig_updated_at = record.get("updated_at") or orig_created_at
+    record_block_event_safe(
+        new_block_id,
+        last_action="restore",
+        session_id=session_id,
+        window_id=window_id,
+        placement=placement,
+        label=label,
+        topic=topic or (label.split(" - ", 1)[1] if " - " in label else label),
+        agent_type=agent,
+        cwd=cwd,
+        model=str(snapshot.get("model") or record.get("model") or "default"),
+        yolo=bool(snapshot.get("yolo", record.get("yolo", False))),
+        conv_id_override=target_conv,
+        task_text=snapshot.get("task_summary") or record.get("task_summary") or None,
+        done_file=snapshot.get("done_file") or record.get("done_file") or None,
+        status_hint="restoring",
+        agent_session_id=str(agent_sid) if agent_sid else None,
+        resume_mode=resume_mode,
+        restored_from=source_block_id,
+        restored_at=int(time.time() * 1000),
+        created_at_override=orig_created_at if isinstance(orig_created_at, (int, float)) else None,
+        updated_at_override=orig_updated_at if isinstance(orig_updated_at, (int, float)) else None,
+    )
+    record_block_event_safe(
+        source_block_id,
+        last_action="restore",
+        restored_to=new_block_id,
+        closed=True,
+        use_env_conv=False,
+        preserve_updated_at=True,
+    )
+
+    result: dict[str, Any] = {
+        "restored": True,
+        "source_block_id": source_block_id,
+        "block_id": new_block_id,
+        "session_id": session_id,
+        "window_id": window_id,
+        "placement": placement,
+        "label": label,
+        "agent_type": agent,
+        "cwd": cwd,
+        "command": launch_line,
+        "resume_mode": resume_mode,
+    }
+    if agent_sid:
+        result["agent_session_id"] = agent_sid
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"Restored {agent} from {source_block_id} into block {new_block_id} ({resume_mode})")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2227,12 +2809,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--all", action="store_true", help="Target all managed subagents in session")
     p_stop.add_argument("--agent", help="Filter by agent type when using --all")
     p_stop.add_argument("--idle-only", action="store_true", help="Only target idle subagents when using --all")
-    p_stop.add_argument("--session", help="Target session ID when using --all")
+    p_stop.add_argument("--session", help="Target session ID (optional; auto-resolved for block_ids)")
     p_stop.add_argument("--cwd", help="Working directory used for pwd-matched session lookup when using --all")
     p_stop.add_argument("--close", action="store_true", help="Close the block(s) instead of sending Ctrl+C")
+    p_stop.add_argument("--no-snapshot", action="store_true", help="Skip saving terminal & resume snapshot before closing")
     p_stop.add_argument("--allow-unmanaged", action="store_true", help="Allow stopping unmanaged/user-renamed panes")
     p_stop.add_argument("--json", action="store_true", help="Output JSON")
     p_stop.set_defaults(func=cmd_stop)
+
+    p_restore = sub.add_parser(
+        "restore",
+        help="Restore an exited managed subagent from its saved snapshot into a new Rex block",
+        description=(
+            "Restore a previously closed managed subagent using the snapshot saved before closing. "
+            "Resumes the native agent CLI session when available and preserves label, cwd, conversation_id, and theme."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  subagent_ctl.py restore <block_id> --json\n"
+            "  subagent_ctl.py restore <block_id> --window --json"
+        ),
+        formatter_class=raw,
+    )
+    p_restore.add_argument("block_id", help="Source exited block ID with a saved snapshot")
+    p_restore.add_argument("--session", help="Override target Rex session ID")
+    p_restore.add_argument("--conv-id", help="Override conversation ID for registry/theme attribution")
+    p_restore.add_argument("--window", action="store_true", help="Restore into a visible Rex tab instead of a detached block")
+    p_restore.add_argument("--cols", type=int, help="Terminal columns override for detached block")
+    p_restore.add_argument("--rows", type=int, help="Terminal rows override for detached block")
+    p_restore.add_argument("--allow-disabled", action="store_true", help="Allow restoring an agent currently disabled in config")
+    p_restore.add_argument("--json", action="store_true", help="Output JSON")
+    p_restore.set_defaults(func=cmd_restore)
 
     return parser
 

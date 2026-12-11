@@ -18,6 +18,7 @@ export const BoardAgentSchema = Schema.Struct({
   conversationId: Schema.String,
   alive: Schema.Boolean,
   doneDetected: Schema.Boolean,
+  snapshotAvailable: Schema.optional(Schema.Boolean),
 });
 
 export type BoardAgent = typeof BoardAgentSchema.Type;
@@ -82,7 +83,7 @@ export const RexBoardIpc = Ipc.define({
     },
     action: {
       input: Schema.Struct({
-        action: Schema.Literals(["approve", "interrupt", "close", "send"]),
+        action: Schema.Literals(["approve", "interrupt", "close", "send", "restore"]),
         blockId: Schema.String,
         sessionId: Schema.optional(Schema.String),
         task: Schema.optional(Schema.String),

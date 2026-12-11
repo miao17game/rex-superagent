@@ -101,6 +101,7 @@ function normalizeAgent(raw: Record<string, unknown>): BoardAgent {
     conversationId: String(raw.conversationId ?? ""),
     alive: Boolean(raw.alive),
     doneDetected: Boolean(raw.doneDetected),
+    snapshotAvailable: Boolean(raw.snapshotAvailable),
   };
 }
 

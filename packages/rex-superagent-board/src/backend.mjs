@@ -77,7 +77,7 @@ const MAX_LINES = 600;
 const TERMINAL_HTML_OPEN = '<div style="font-family: monospace; white-space: pre;">';
 const TERMINAL_HTML_CLOSE = '</div>';
 const AGENT_PREFIXES = { CC: 'claude-code', Cdx: 'codex', OC: 'opencode', Pi: 'pi', DSH: 'deepseek-harness', Agy: 'antigravity' };
-const STATUSES = new Set(['busy', 'idle', 'waiting_approval', 'exited', 'error']);
+const STATUSES = new Set(['busy', 'idle', 'waiting_approval', 'exited', 'error', 'restoring', 'closing']);
 const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' };
 
 class HttpError extends Error {
@@ -483,9 +483,11 @@ export async function createBackend({ conversationId, getConversationId = () => 
   const enqueue = queue(4);
   const inspections = new Map();
   const firstSeen = new Map();
+  const closingBlocks = new Map();
   let snapshot;
   let snapshotAt = 0;
   let discovering;
+  let discoverGen = 0;
   let rpcInstance = injectedRpc ?? null;
   let rpcResolved = injectedRpc !== undefined;
 
@@ -543,6 +545,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
   async function discover() {
     if (snapshot && Date.now() - snapshotAt < cacheTtl) return snapshot;
     if (!discovering) {
+      const gen = discoverGen;
       discovering = (async () => {
         const listed = await rexJson(['ls', '--json']).catch(() => ({ sessions: [] }));
         const sessions = Array.isArray(listed) ? listed : listed.sessions || [];
@@ -597,10 +600,12 @@ export async function createBackend({ conversationId, getConversationId = () => 
         const enriched = await Promise.all(unique.map(async block => ({ ...block, details: await inspect(block) })));
         const activeKeys = new Set(enriched.map(block => `${block.sessionId}/${block.blockId}`));
         for (const key of inspections.keys()) if (!activeKeys.has(key)) inspections.delete(key);
-        snapshot = enriched;
-        snapshotAt = Date.now();
-        return snapshot;
-      })().finally(() => { discovering = null; });
+        if (gen === discoverGen) {
+          snapshot = enriched;
+          snapshotAt = Date.now();
+        }
+        return enriched;
+      })().finally(() => { if (gen === discoverGen) discovering = null; });
     }
     if (snapshot && staleWhileRevalidate) return snapshot;
     return discovering;
@@ -633,12 +638,38 @@ export async function createBackend({ conversationId, getConversationId = () => 
       if (!firstSeen.has(blockId)) firstSeen.set(blockId, discoveredAt);
       const doneFile = field(record, 'doneFile', 'done_file') || '';
       const doneDetected = typeof doneFile === 'string' && !!doneFile && await stat(expandHome(doneFile)).then(info => info.isFile() && info.size > 0).catch(() => false);
+      const snapshotFile = field(record, 'snapshotFile', 'snapshot_file') || '';
+      const snapshotAvailable = typeof snapshotFile === 'string' && !!snapshotFile && await stat(expandHome(snapshotFile)).then(info => info.isFile() && info.size > 0).catch(() => false);
+      const snapshotAt = field(record, 'snapshotAt', 'snapshot_at') || 0;
+      const resumeMode = field(record, 'resumeMode', 'resume_mode') || '';
+      const restoredFrom = field(record, 'restoredFrom', 'restored_from') || '';
+      const restoredTo = field(record, 'restoredTo', 'restored_to') || '';
       const tail = field(details, 'tailPreview', 'tail_preview') || [];
-      const status = block ? details.status || field(record, 'status', 'status_hint') || 'idle' : 'exited';
+      const rawStatusHint = field(record, 'status', 'status_hint') || '';
+      const rawLastAction = field(record, 'lastAction', 'last_action') || '';
+      const isClosingNow = closingBlocks.has(blockId) && (discoveredAt - closingBlocks.get(blockId) < 20_000);
+      if (!isClosingNow && closingBlocks.has(blockId)) closingBlocks.delete(blockId);
+      const isClosedInRegistry = record.closed === true && rawLastAction === 'close';
+      const effectiveAlive = !!block && !isClosedInRegistry;
+      const rawStatus = effectiveAlive ? (details.status || rawStatusHint || 'idle') : 'exited';
+      const restoredAtMs = toEpochMs(field(record, 'restoredAt', 'restored_at'));
+      const recentlyRestored = !!restoredFrom && (!restoredAtMs || (discoveredAt - restoredAtMs) < 30_000);
+      const isWarmStarting = effectiveAlive
+        && (rawStatus === 'non-agent' || rawStatus === 'unknown' || rawStatus === 'error' || !STATUSES.has(rawStatus))
+        && (rawStatusHint === 'restoring' || rawStatusHint === 'restored' || rawStatusHint === 'spawned' || rawLastAction === 'restore' || recentlyRestored);
+      let status;
+      if (isClosingNow && effectiveAlive) {
+        status = 'closing';
+      } else if (isWarmStarting) {
+        status = (rawStatusHint === 'restoring' || rawStatusHint === 'restored' || rawLastAction === 'restore' || recentlyRestored) ? 'restoring' : 'busy';
+      } else {
+        status = STATUSES.has(rawStatus) ? rawStatus : 'error';
+      }
       const uuidTs = uuidv7Ms(blockId);
       const rawCreatedAt = field(record, 'createdAt', 'created_at');
       const rawUpdatedAt = field(record, 'updatedAt', 'updated_at');
-      const sortTs = uuidTs || toEpochMs(rawCreatedAt) || toEpochMs(rawUpdatedAt) || firstSeen.get(blockId);
+      const restoredFromTs = restoredFrom ? (toEpochMs(rawCreatedAt) || uuidv7Ms(restoredFrom)) : 0;
+      const sortTs = restoredFromTs || uuidTs || toEpochMs(rawCreatedAt) || toEpochMs(rawUpdatedAt) || firstSeen.get(blockId);
       return {
         _sortTs: sortTs,
         blockId, sessionId: block?.sessionId || field(record, 'sessionId', 'session_id') || '',
@@ -646,13 +677,18 @@ export async function createBackend({ conversationId, getConversationId = () => 
         windowId: block?.windowId || field(record, 'windowId', 'window_id') || '', windowLabel, label,
         placement: block?.placement || field(record, 'placement') || (block?.windowId ? 'placed' : ''),
         owner: block?.owner || '',
-        topic: record.topic || named.topic || '', agentType, status: STATUSES.has(status) ? status : 'error',
+        topic: record.topic || named.topic || '', agentType, status,
         managed: registered || !!named.agentType || details.managed === true,
         cwd: details.cwd || record.cwd || '', title: details.title || record.title || '',
         taskSummary: field(record, 'taskSummary', 'task_summary') || '', doneFile, doneDetected: !!doneDetected,
+        snapshotAvailable: !!snapshotAvailable,
+        ...(snapshotAt ? { snapshotAt } : {}),
+        ...(resumeMode ? { resumeMode } : {}),
+        ...(restoredFrom ? { restoredFrom } : {}),
+        ...(restoredTo ? { restoredTo } : {}),
         conversationId: field(record, 'conversationId', 'conversation_id') || '',
         createdAt: rawCreatedAt || uuidTs || firstSeen.get(blockId),
-        updatedAt: rawUpdatedAt || uuidTs || firstSeen.get(blockId), alive: !!block,
+        updatedAt: rawUpdatedAt || uuidTs || firstSeen.get(blockId), alive: effectiveAlive,
         tailPreview: trimText(Array.isArray(tail) ? tail.join('\n') : String(tail)).text.split('\n').filter(Boolean).slice(-40),
       };
     }))).filter(Boolean).sort((left, right) => (right._sortTs - left._sortTs) || right.blockId.localeCompare(left.blockId)).map(({ _sortTs, ...agent }) => agent);
@@ -673,8 +709,47 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
   }
 
+  async function readBlockSnapshot(blockId) {
+    const registry = await Promise.resolve().then(loadRegistry).catch(() => ({ blocks: {} }));
+    const record = registry?.blocks?.[blockId];
+    if (!record || typeof record !== 'object') return null;
+    const snapPath = field(record, 'snapshotFile', 'snapshot_file');
+    if (typeof snapPath !== 'string' || !snapPath) return null;
+    try {
+      const parsed = JSON.parse(await readFile(expandHome(snapPath), 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   async function capture(data) {
     const { blockId, sessionId } = validateTarget(data);
+    if (data.source === 'snapshot') {
+      const snapshot = await readBlockSnapshot(blockId);
+      if (!snapshot) throw new HttpError(404, 'Snapshot not found');
+      const term = snapshot.terminal && typeof snapshot.terminal === 'object' ? snapshot.terminal : {};
+      const cols = Number.isInteger(term.cols) && term.cols > 0 ? term.cols : 120;
+      const rows = Number.isInteger(term.rows) && term.rows > 0 ? term.rows : 36;
+      const rawVt = typeof term.vt === 'string' ? term.vt : (typeof term.text === 'string' ? term.text : '');
+      const normalized = String(rawVt).replace(/\r?\n$/, '');
+      const lines = normalized ? normalized.split(/\r?\n/) : [];
+      const tail = lines.slice(-1200).join('\n');
+      const vt = byteTail(tail, MAX_BYTES);
+      return {
+        blockId,
+        sessionId: sessionId || snapshot.session_id || '',
+        vt,
+        text: typeof term.text === 'string' ? term.text : '',
+        cols,
+        rows,
+        owner: '',
+        snapshot: true,
+        lineCount: vt ? vt.split('\n').length : 0,
+        truncated: !!term.truncated || lines.length > 1200 || Buffer.byteLength(tail) > MAX_BYTES,
+        capturedAt: Number(snapshot.captured_at) || Date.now(),
+      };
+    }
     const scope = sessionId ? ['-s', sessionId] : [];
     const rpc = await getRpc();
     const sizeInfo = rpc && sessionId
@@ -901,7 +976,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
 
   async function action(data) {
     const { blockId, sessionId } = validateTarget(data);
-    const commands = { approve: 'approve', send: 'send', interrupt: 'stop', close: 'stop' };
+    const commands = { approve: 'approve', send: 'send', interrupt: 'stop', close: 'stop', restore: 'restore' };
     if (!Object.hasOwn(commands, data.action)) throw new HttpError(400, 'Unsupported action');
     if (data.action === 'send' && (typeof data.task !== 'string' || !data.task.trim())) throw new HttpError(400, 'task must be a non-empty string');
     if (data.action === 'send' && Buffer.byteLength(data.task) > MAX_BYTES / 2) throw new HttpError(413, 'task is too large');
@@ -910,12 +985,33 @@ export async function createBackend({ conversationId, getConversationId = () => 
     if (data.action === 'send') args.push(`--task=${data.task}`);
     if (data.action === 'close') args.push('--close');
     args.push('--json');
-    const output = await command('python3', args, sessionId);
+    if (data.action === 'close') {
+      closingBlocks.set(blockId, Date.now());
+    }
+    let output;
+    try {
+      output = await command('python3', args, sessionId);
+    } catch (err) {
+      if (data.action === 'close') closingBlocks.delete(blockId);
+      throw err;
+    }
     let result;
     try { result = JSON.parse(output); } catch { result = output.trim(); }
-    if (result?.ok === false || (Array.isArray(result?.errors) && result.errors.length)) throw new HttpError(502, result.error || JSON.stringify(result.errors));
+    if (result?.ok === false || (Array.isArray(result?.errors) && result.errors.length)) {
+      if (data.action === 'close') closingBlocks.delete(blockId);
+      throw new HttpError(502, result.error || JSON.stringify(result.errors));
+    }
+    discoverGen += 1;
+    discovering = null;
+    snapshot = null;
     snapshotAt = 0;
     inspections.clear();
+    if (data.action === 'close') {
+      closingBlocks.delete(blockId);
+      if (rpcInstance && sessionId && typeof rpcInstance.invalidateStream === 'function') {
+        rpcInstance.invalidateStream(sessionId, blockId);
+      }
+    }
     return { ok: true, action: data.action, result };
   }
 
@@ -1076,7 +1172,7 @@ async function main() {
     for (const pathname of ['/', '/full']) app.page(pathname, () => adapter('GET', pathname, {}));
     for (const pathname of Object.keys(STATIC_ASSETS)) app.api(pathname, () => adapter('GET', pathname, {}), 'GET');
     for (const pathname of ['/api/health', '/api/board', '/api/capture', '/api/stream']) app.api(pathname, data => adapter('GET', pathname, data), 'GET');
-    for (const pathname of ['/api/action', '/api/input', '/api/resize']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
+    for (const pathname of ['/api/action', '/api/input', '/api/resize', '/api/theme']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
     server = await app.run();
     close = async () => { backend.close?.(); await app.close(); };
   } else {

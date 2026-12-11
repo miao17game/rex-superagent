@@ -365,6 +365,164 @@ class AgentConfigTests(unittest.TestCase):
             self.assertEqual(payload["options"]["theme"]["background"], "#f9f5d7")
             self.assertEqual(len(payload["options"]["theme"]["palette"]), 16)
 
+    def test_stop_close_forwards_session_and_marks_registry_closed(self):
+        reg_path = self.root / "state" / "registry.json"
+        snap_dir = self.root / "state" / "snapshots"
+        args = controller.build_parser().parse_args([
+            "stop", "block:done-1", "--session", "session:s1", "--close", "--json",
+        ])
+        details = {
+            "block_id": "block:done-1",
+            "session_id": "session:s1",
+            "window_id": None,
+            "window_label": None,
+            "block_label": "OC - DoneTask",
+            "agent_type": "opencode",
+            "managed": True,
+            "cwd": str(self.root),
+            "status": "idle",
+        }
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {
+            "REX_SUPERAGENT_REGISTRY": str(reg_path),
+            "REX_SUPERAGENT_SNAPSHOTS_DIR": str(snap_dir),
+        }):
+            controller.record_block_event(
+                "block:done-1",
+                last_action="spawn",
+                session_id="session:s1",
+                label="OC - DoneTask",
+                topic="DoneTask",
+                agent_type="opencode",
+                cwd=str(self.root),
+                model="default",
+                conv_id="conv-snap",
+                agent_session_id="ses_snaptest1234567890abcd",
+            )
+            def fake_rex_json(cmd, **kwargs):
+                if "size" in cmd:
+                    return {"columns": 100, "rows": 32}
+                if "format" in cmd:
+                    return {"content": "\x1b[32mhello snapshot\x1b[0m\n"}
+                if "program_resume_records" in cmd:
+                    return {"records": []}
+                return {}
+            def fake_rex(cmd, **kwargs):
+                if cmd[0] == "capture":
+                    return subprocess.CompletedProcess(cmd, 0, "hello snapshot\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(controller, "get_block_details", return_value=details) as get_details, \
+                    mock.patch.object(controller, "run_rex_json", side_effect=fake_rex_json), \
+                    mock.patch.object(controller, "run_rex", side_effect=fake_rex) as run_rex, \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(controller.cmd_stop(args), 0)
+            get_details.assert_called_once_with("block:done-1", session_id="session:s1", capture_lines=5)
+            self.assertTrue(any(call.args[0] == ["block", "close", "-s", "session:s1", "block:done-1"] for call in run_rex.call_args_list))
+            res = json.loads(output.getvalue())
+            self.assertEqual(res["action"], "closed")
+            self.assertEqual(res["succeeded"], ["block:done-1"])
+            self.assertEqual(res["errors"], [])
+            snap_meta = res["snapshots"]["block:done-1"]
+            self.assertEqual(snap_meta["resume_mode"], "native")
+            self.assertEqual(snap_meta["agent_session_id"], "ses_snaptest1234567890abcd")
+            snap_file = Path(snap_meta["snapshot_file"])
+            self.assertTrue(snap_file.is_file())
+            snap_data = json.loads(snap_file.read_text(encoding="utf-8"))
+            self.assertEqual(snap_data["resume_command"], ["opencode", "-s", "ses_snaptest1234567890abcd"])
+            self.assertIn("hello snapshot", snap_data["terminal"]["vt"])
+
+            # Now test cmd_restore from the saved snapshot while running under a DIFFERENT active conversation env
+            restore_args = controller.build_parser().parse_args([
+                "restore", "block:done-1", "--json",
+            ])
+            restore_out = io.StringIO()
+            def fake_restore_rex_json(cmd, **kwargs):
+                if cmd[:2] == ["session", "inspect"]:
+                    return {"session_id": "session:s1", "windows": []}
+                if cmd[:3] == ["api", "call", "session.new_block"]:
+                    payload = json.loads(cmd[3])
+                    self.assertEqual(payload["label"], "OC - DoneTask")
+                    self.assertEqual(payload["options"]["cwd"], str(self.root))
+                    self.assertIn("opencode -s ses_snaptest1234567890abcd", payload["options"]["initial_input"])
+                    return {"block_id": "block:restored-2"}
+                return {}
+            with mock.patch.dict(os.environ, {"OPENCODE_SESSION_ID": "conv-current-unrelated"}), \
+                    mock.patch.object(controller, "run_rex_json", side_effect=fake_restore_rex_json), \
+                    contextlib.redirect_stdout(restore_out):
+                self.assertEqual(controller.cmd_restore(restore_args), 0)
+            restored = json.loads(restore_out.getvalue())
+            self.assertEqual(restored["restored"], True)
+            self.assertEqual(restored["source_block_id"], "block:done-1")
+            self.assertEqual(restored["block_id"], "block:restored-2")
+            self.assertEqual(restored["resume_mode"], "native")
+            reg_after = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(reg_after["blocks"]["block:restored-2"]["restored_from"], "block:done-1")
+            self.assertEqual(reg_after["blocks"]["block:done-1"]["restored_to"], "block:restored-2")
+            self.assertEqual(reg_after["blocks"]["block:restored-2"]["status_hint"], "restoring")
+            self.assertEqual(reg_after["blocks"]["block:restored-2"]["conversation_id"], "conv-snap")
+            self.assertEqual(reg_after["blocks"]["block:done-1"]["conversation_id"], "conv-snap")
+            self.assertEqual(
+                reg_after["blocks"]["block:restored-2"]["created_at"],
+                reg_after["blocks"]["block:done-1"]["created_at"],
+            )
+            self.assertEqual(
+                reg_after["blocks"]["block:restored-2"]["updated_at"],
+                reg_after["blocks"]["block:done-1"]["updated_at"],
+            )
+
+            # Restoring a historical task with empty conversation_id must keep it empty (never attach to current env conv)
+            orphan_snap = snap_dir / "block_orphan-1.json"
+            orphan_snap.write_text(json.dumps({
+                "version": 1,
+                "block_id": "block:orphan-1",
+                "session_id": "session:s1",
+                "label": "OC - OrphanTask",
+                "topic": "OrphanTask",
+                "agent_type": "opencode",
+                "cwd": str(self.root),
+                "conversation_id": "",
+                "agent_session_id": "ses_orphan1234567890abcdef",
+                "resume_command": ["opencode", "-s", "ses_orphan1234567890abcdef"],
+            }), encoding="utf-8")
+            controller.record_block_event(
+                "block:orphan-1",
+                last_action="close",
+                session_id="session:s1",
+                label="OC - OrphanTask",
+                agent_type="opencode",
+                cwd=str(self.root),
+                conv_id_override="",
+                snapshot_file=str(orphan_snap),
+                closed=True,
+            )
+            orphan_args = controller.build_parser().parse_args(["restore", "block:orphan-1", "--json"])
+            orphan_out = io.StringIO()
+            with mock.patch.dict(os.environ, {"OPENCODE_SESSION_ID": "conv-current-unrelated"}), \
+                    mock.patch.object(controller, "run_rex_json", side_effect=lambda cmd, **kw: (
+                        {"session_id": "session:s1", "windows": []} if cmd[:2] == ["session", "inspect"]
+                        else {"block_id": "block:orphan-restored"}
+                    )), \
+                    contextlib.redirect_stdout(orphan_out):
+                self.assertEqual(controller.cmd_restore(orphan_args), 0)
+            reg_orphan = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(reg_orphan["blocks"]["block:orphan-restored"]["conversation_id"], "")
+            self.assertEqual(reg_orphan["blocks"]["block:orphan-1"]["conversation_id"], "")
+
+    def test_spawn_attaches_native_session_id_for_supported_agents(self):
+        for agent, flag in [("opencode", "-s"), ("claude-code", "--session-id"), ("pi", "--session-id")]:
+            res = self.spawn(agent=agent)
+            self.assertTrue(res.get("agent_session_id"))
+            self.assertIn(f"{flag} {res['agent_session_id']}", res["command"])
+
+    def test_build_resume_cli_parts_for_codex_and_others(self):
+        specs = controller.load_agent_specs()
+        cdx = controller.build_resume_cli_parts("codex", specs["codex"], agent_session_id="01a2658f-e323-75a3-9fa1-b87d49a29c27", model="gpt-5")
+        self.assertEqual(cdx[:2], ["codex", "resume"])
+        self.assertEqual(cdx[-1], "01a2658f-e323-75a3-9fa1-b87d49a29c27")
+        self.assertIn("-m", cdx)
+        cc = controller.build_resume_cli_parts("claude-code", specs["claude-code"], agent_session_id="uuid-123")
+        self.assertEqual(cc[-2:], ["--resume", "uuid-123"])
+
 
 if __name__ == "__main__":
     unittest.main()

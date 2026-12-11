@@ -109,6 +109,7 @@ const API = {
   board: '/api/board',
   capture: '/api/capture',
   stream: '/api/stream',
+  action: '/api/action',
   input: '/api/input',
   resize: '/api/resize',
   theme: '/api/theme',
@@ -179,6 +180,20 @@ const I18N = {
     listCount: (n) => `${n}`,
     exitedLabel: (n) => (n > 0 ? `Exited (${n})` : 'Exited'),
     doneWrittenTitle: 'done file written',
+    closeSubagentTitle: 'Close completed subagent',
+    closeSubagentAria: (label) => `Close subagent ${label}`,
+    closedSubagentToast: (label) => `Closed ${label}`,
+    closeSubagentFailed: (msg) => `Failed to close subagent: ${msg}`,
+    restoreSubagent: 'Restore',
+    restoringSubagent: 'Restoring…',
+    restoreSubagentTitle: 'Restore subagent from saved snapshot',
+    restoreSubagentAria: (label) => `Restore subagent ${label}`,
+    restoredSubagentToast: (label) => `Restored ${label}`,
+    restoreSubagentFailed: (msg) => `Failed to restore subagent: ${msg}`,
+    exitedSnapshotReady: 'This subagent has exited. Restore it to resume the session.',
+    hintRestoring: 'Restoring session…',
+    hintClosing: 'Closing subagent…',
+    snapshotWord: 'Snapshot',
     requestFailed: (err) => `Request failed: ${err}`,
     confirmSidecarRunning: 'Please verify the sidecar is running.',
     noActiveTasks: 'No active tasks',
@@ -197,13 +212,15 @@ const I18N = {
     selectTaskBody: 'Select a card to inspect and interact with its Rex terminal.',
     badgeOffline: (label) => `${label} · Offline`,
     hintApproval: 'Approval prompt detected — interact directly in the terminal below',
-    hintExited: 'Process exited (read-only snapshot)',
+    hintExited: 'Process exited',
     exitedNoOutput: 'Process exited (no captured output)',
     exitedWithCode: (code) => `Exited (code ${code})`,
     retryingConnection: (msg) => `Retrying: ${msg}`,
     captureFailed: (msg) => `Capture failed: ${msg}`,
     status: {
       busy: 'Running',
+      restoring: 'Restoring',
+      closing: 'Closing',
       waiting_approval: 'Needs Approval',
       idle: 'Idle',
       exited: 'Exited',
@@ -270,6 +287,20 @@ const I18N = {
     listCount: (n) => `${n} 个`,
     exitedLabel: (n) => (n > 0 ? `已退出 (${n})` : '已退出'),
     doneWrittenTitle: 'done 文件已写入',
+    closeSubagentTitle: '关闭已完成的子代理',
+    closeSubagentAria: (label) => `关闭子代理 ${label}`,
+    closedSubagentToast: (label) => `已关闭 ${label}`,
+    closeSubagentFailed: (msg) => `关闭子代理失败：${msg}`,
+    restoreSubagent: '恢复任务',
+    restoringSubagent: '恢复中…',
+    restoreSubagentTitle: '从已保存的快照恢复该子代理',
+    restoreSubagentAria: (label) => `恢复子代理 ${label}`,
+    restoredSubagentToast: (label) => `已恢复 ${label}`,
+    restoreSubagentFailed: (msg) => `恢复子代理失败：${msg}`,
+    exitedSnapshotReady: '该子代理已退出，可从已保存的快照恢复会话。',
+    hintRestoring: '正在恢复会话…',
+    hintClosing: '正在关闭子代理…',
+    snapshotWord: '快照',
     requestFailed: (err) => `请求失败：${err}`,
     confirmSidecarRunning: '请确认 sidecar 正在运行。',
     noActiveTasks: '暂无活跃任务',
@@ -288,13 +319,15 @@ const I18N = {
     selectTaskBody: '选中后可直接在这里查看并操作 Rex 终端。',
     badgeOffline: (label) => `${label} · 离线`,
     hintApproval: '检测到审批确认 — 请直接在下方终端中按提示操作',
-    hintExited: '该进程已退出（只读快照）',
+    hintExited: '该进程已退出',
     exitedNoOutput: '该进程已退出（无历史输出）',
     exitedWithCode: (code) => `已退出 (code ${code})`,
     retryingConnection: (msg) => `连接重试：${msg}`,
     captureFailed: (msg) => `读取失败：${msg}`,
     status: {
       busy: '运行中',
+      restoring: '恢复中',
+      closing: '退出中',
       waiting_approval: '等待审批',
       idle: '空闲',
       exited: '已退出',
@@ -337,6 +370,8 @@ function t(key, ...args) {
 
 const STATUS_CLS = {
   busy: 'busy',
+  restoring: 'busy',
+  closing: 'closing',
   waiting_approval: 'waiting_approval',
   idle: 'idle',
   exited: 'exited',
@@ -402,6 +437,8 @@ const state = {
   loaded: false,
   cardNodes: new Map(),
   cardSig: null,
+  closingIds: new Set(),
+  restoringIds: new Set(),
   toastTimer: 0,
   term: null,
   fontSizeDelta: loadDelta(FONT_SIZE_DELTA_KEY, 0),
@@ -1111,6 +1148,11 @@ function attachTerminalMouse(term) {
   }
 
   canvas.addEventListener('mousedown', (event) => {
+    const cur = state.selected;
+    const curStatus = effectiveStatus(cur);
+    if (!cur || !cur.alive || curStatus === 'exited' || curStatus === 'closing' || curStatus === 'restoring') {
+      return;
+    }
     term.focus();
     if (!tracking(event) || !inLiveView() || event.button > 2) return;
     pressed = event.button;
@@ -1564,6 +1606,20 @@ function refreshCaptureStatus() {
   }
 }
 
+function effectiveStatus(agent) {
+  if (!agent) return 'unknown';
+  if (state.closingIds.has(agent.blockId)) return 'closing';
+  if (state.restoringIds.has(agent.blockId)) return 'restoring';
+  return agent.status;
+}
+
+function setTerminalEmptyState(message, { showSpinner = false } = {}) {
+  const textEl = $('terminal-empty-text');
+  if (textEl) textEl.textContent = message;
+  else $('terminal-empty').textContent = message;
+  $('terminal-empty-spinner')?.classList?.toggle('hidden', !showSpinner);
+}
+
 function paintVt(data, force = false) {
   const term = ensureTerminal();
   const raw = typeof data.vt === 'string' ? data.vt : '';
@@ -1590,7 +1646,7 @@ function paintVt(data, force = false) {
   writeTerminal(term, vt, true);
 
   $('terminal-empty').classList.toggle('hidden', vt.length > 0);
-  if (!vt) $('terminal-empty').textContent = t('noOutputYet');
+  if (!vt) setTerminalEmptyState(t('noOutputYet'));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1764,11 +1820,143 @@ function doneMark() {
   return span;
 }
 
+function canCloseDoneAgent(agent) {
+  return !!(agent && agent.doneDetected && agent.managed !== false && !isExitedAgent(agent));
+}
+
+function canRestoreExitedAgent(agent) {
+  return !!(agent && agent.managed !== false && isExitedAgent(agent) && agent.snapshotAvailable);
+}
+
+async function closeSubagent(agent) {
+  if (!canCloseDoneAgent(agent)) return;
+  const blockId = agent.blockId;
+  if (!blockId || state.closingIds.has(blockId)) return;
+  state.closingIds.add(blockId);
+  if (state.selectedId === blockId) {
+    stopStreamLoop();
+  }
+  renderTaskList();
+  renderDetail();
+  let succeeded = false;
+  try {
+    await postJson(API.action, {
+      action: 'close',
+      blockId,
+      ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
+    });
+    succeeded = true;
+    toast(t('closedSubagentToast', agentLabel(agent)));
+    state.etag = '';
+    await pollBoard(true);
+  } catch (err) {
+    toast(t('closeSubagentFailed', err?.message || String(err)), 'error');
+  } finally {
+    state.closingIds.delete(blockId);
+    if (!succeeded) {
+      renderTaskList();
+      renderDetail();
+    } else {
+      renderTaskList();
+      renderDetail();
+    }
+  }
+}
+
+async function restoreSubagent(agent) {
+  if (!canRestoreExitedAgent(agent)) return;
+  const blockId = agent.blockId;
+  if (!blockId || state.restoringIds.has(blockId)) return;
+  state.restoringIds.add(blockId);
+  renderTaskList();
+  renderDetail();
+  try {
+    const res = await postJson(API.action, {
+      action: 'restore',
+      blockId,
+      ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
+    });
+    const newBlockId = res?.result?.block_id || res?.result?.blockId || '';
+    if (newBlockId) {
+      state.pendingFocusBlockId = newBlockId;
+      state.focusFallbackTried = false;
+    }
+    toast(t('restoredSubagentToast', agentLabel(agent)));
+    state.etag = '';
+    await pollBoard(true);
+  } catch (err) {
+    toast(t('restoreSubagentFailed', err?.message || String(err)), 'error');
+  } finally {
+    state.restoringIds.delete(blockId);
+    renderTaskList();
+    renderDetail();
+  }
+}
+
+function doneActionSlot(agent) {
+  const slot = document.createElement('span');
+  slot.className = 'done-slot';
+  const closing = state.closingIds.has(agent.blockId);
+  slot.classList.toggle('closing', closing);
+
+  const check = doneMark();
+  slot.appendChild(check);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'done-close-btn';
+  closeBtn.disabled = closing;
+  closeBtn.title = t('closeSubagentTitle');
+  closeBtn.setAttribute('aria-label', t('closeSubagentAria', agentLabel(agent)));
+  closeBtn.innerHTML =
+    '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"></path></svg>';
+  closeBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    void closeSubagent(agent);
+  });
+  slot.appendChild(closeBtn);
+  return slot;
+}
+
+function restoreActionSlot(agent) {
+  const slot = document.createElement('span');
+  slot.className = 'done-slot restore-slot';
+  const restoring = state.restoringIds.has(agent.blockId);
+  slot.classList.toggle('closing', restoring);
+
+  if (agent.doneDetected) {
+    slot.appendChild(doneMark());
+  } else {
+    const snapIcon = document.createElement('span');
+    snapIcon.className = 'done-mark snap-mark';
+    snapIcon.title = t('restoreSubagentTitle');
+    snapIcon.innerHTML =
+      '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2M3.5 3.5v3h3"></path></svg>';
+    slot.appendChild(snapIcon);
+  }
+
+  const restoreBtn = document.createElement('button');
+  restoreBtn.type = 'button';
+  restoreBtn.className = 'done-close-btn restore-card-btn';
+  restoreBtn.disabled = restoring;
+  restoreBtn.title = t('restoreSubagentTitle');
+  restoreBtn.setAttribute('aria-label', t('restoreSubagentAria', agentLabel(agent)));
+  restoreBtn.innerHTML =
+    '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2M3.5 3.5v3h3"></path></svg>';
+  restoreBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    void restoreSubagent(agent);
+  });
+  slot.appendChild(restoreBtn);
+  return slot;
+}
+
 function buildCard(agent) {
-  const info = statusInfo(agent.status);
-  const card = document.createElement('button');
-  card.type = 'button';
+  const info = statusInfo(effectiveStatus(agent));
+  const card = document.createElement('div');
   card.className = 'card';
+  card.tabIndex = 0;
+  card.setAttribute('role', 'button');
   card.dataset.blockId = agent.blockId;
   card.setAttribute('aria-pressed', agent.blockId === state.selectedId ? 'true' : 'false');
 
@@ -1791,7 +1979,13 @@ function buildCard(agent) {
     chip.title = agent.agentType;
     top.appendChild(chip);
   }
-  if (agent.doneDetected) top.appendChild(doneMark());
+  if (canCloseDoneAgent(agent)) {
+    top.appendChild(doneActionSlot(agent));
+  } else if (canRestoreExitedAgent(agent)) {
+    top.appendChild(restoreActionSlot(agent));
+  } else if (agent.doneDetected) {
+    top.appendChild(doneMark());
+  }
   card.appendChild(top);
 
   const summary = agentTask(agent);
@@ -1838,6 +2032,10 @@ function renderCards(visible) {
         agentTask(a),
         formatCwd(a.cwd),
         a.doneDetected ? '1' : '0',
+        a.managed === false ? '0' : '1',
+        a.snapshotAvailable ? '1' : '0',
+        state.closingIds.has(a.blockId) ? '1' : '0',
+        state.restoringIds.has(a.blockId) ? '1' : '0',
       ].join('\u0001'),
     )
     .join('\u0002');
@@ -1860,6 +2058,13 @@ function renderCards(visible) {
     card.classList.toggle('dim', isExitedAgent(agent));
     card.classList.toggle('selected', agent.blockId === state.selectedId);
     card.addEventListener('click', () => selectAgent(agent.blockId));
+    card.addEventListener('keydown', (event) => {
+      if (event.target !== card) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        void selectAgent(agent.blockId);
+      }
+    });
     state.cardNodes.set(agent.blockId, card);
     frag.appendChild(card);
   }
@@ -1964,8 +2169,11 @@ function stopStreamLoop() {
 
 async function selectAgent(blockId, { auto = false } = {}) {
   if (state.selectedId === blockId) {
-    if (!auto) state.term?.focus();
-    void reenterTerminalView({ force: true, restartStream: false });
+    const cur = state.selected;
+    const curStatus = effectiveStatus(cur);
+    const interactive = !!cur && cur.alive && curStatus !== 'exited' && curStatus !== 'closing' && curStatus !== 'restoring';
+    if (!auto && interactive) state.term?.focus();
+    if (interactive) void reenterTerminalView({ force: true, restartStream: false });
     return;
   }
   stopStreamLoop();
@@ -1997,7 +2205,11 @@ async function selectAgent(blockId, { auto = false } = {}) {
     writeTerminal(state.term, '', true, false);
   }
   $('terminal-empty').classList.remove('hidden');
-  $('terminal-empty').textContent = t('waitingTerminalOutput');
+  const initialStatus = effectiveStatus(state.selected);
+  setTerminalEmptyState(
+    initialStatus === 'restoring' ? t('hintRestoring') : t('waitingTerminalOutput'),
+    { showSpinner: initialStatus === 'restoring' },
+  );
   $('capture-status').textContent = '';
   updateToBottom();
   for (const [id, card] of state.cardNodes) {
@@ -2005,12 +2217,15 @@ async function selectAgent(blockId, { auto = false } = {}) {
     card.setAttribute('aria-pressed', id === blockId ? 'true' : 'false');
   }
   renderDetail();
+  if (state.selected && isExitedAgent(state.selected)) {
+    return;
+  }
   try {
     await ensureGhostty();
   } catch (err) {
     if (state.selectedId === blockId) {
       $('terminal-empty').classList.remove('hidden');
-      $('terminal-empty').textContent = t('terminalLoadFailed', String(err?.message || err).slice(0, 80));
+      setTerminalEmptyState(t('terminalLoadFailed', String(err?.message || err).slice(0, 80)));
     }
     return;
   }
@@ -2116,7 +2331,8 @@ function renderDetail() {
   emptyEl.classList.add('hidden');
   bodyEl.classList.remove('hidden');
 
-  const info = statusInfo(agent.status);
+  const effStatus = effectiveStatus(agent);
+  const info = statusInfo(effStatus);
   const badge = $('detail-badge');
   badge.className = `badge ${info.cls}`;
   badge.textContent = state.selectedStale ? t('badgeOffline', info.label) : info.label;
@@ -2130,16 +2346,66 @@ function renderDetail() {
 
   const detailHead = $('detail-head') || document.querySelector('.detail-head');
   const panel = document.querySelector('.terminal-panel');
-  const waiting = agent.status === 'waiting_approval';
+  const waiting = effStatus === 'waiting_approval';
+  const closingStatus = effStatus === 'closing';
+  const restoringStatus = effStatus === 'restoring';
   const gone = agent.status === 'exited' || !agent.alive;
+  const inactive = gone || closingStatus || restoringStatus || state.selectedStale;
   detailHead?.classList?.toggle('is-waiting', waiting);
   panel?.classList?.toggle('is-waiting', waiting);
+  panel?.classList?.toggle('is-inactive', inactive);
+  $('terminal-host')?.classList?.toggle('is-inactive', inactive);
+  if (inactive) {
+    state.term?.blur?.();
+  }
+
+  const autoscrollInput = $('autoscroll');
+  if (autoscrollInput) {
+    autoscrollInput.disabled = inactive;
+    autoscrollInput.closest?.('.switch')?.classList?.toggle('is-disabled', inactive);
+  }
+
+  const restorable = canRestoreExitedAgent(agent);
+  const restoring = state.restoringIds.has(agent.blockId);
+  const restoreBtn = $('restore-btn');
+  if (restoreBtn) {
+    restoreBtn.classList.toggle('hidden', !restorable || restoring);
+    restoreBtn.disabled = restoring;
+    const labelSpan = restoreBtn.querySelector?.('[data-i18n="restoreSubagent"]');
+    if (labelSpan) labelSpan.textContent = restoring ? t('restoringSubagent') : t('restoreSubagent');
+  }
+
+  if (restoringStatus) {
+    if (state.term && gone) {
+      writeTerminal(state.term, '', true, false);
+    }
+    if (!$('terminal-empty').classList.contains('hidden') || gone) {
+      $('terminal-empty').classList.remove('hidden');
+      setTerminalEmptyState(t('hintRestoring'), { showSpinner: true });
+    }
+    if (gone) $('capture-status').textContent = '';
+  } else if (closingStatus) {
+    $('capture-status').textContent = '';
+  } else if (gone) {
+    if (state.term) {
+      writeTerminal(state.term, '', true, false);
+    }
+    $('terminal-empty').classList.remove('hidden');
+    setTerminalEmptyState(restorable ? t('exitedSnapshotReady') : t('exitedNoOutput'), { showSpinner: false });
+    $('capture-status').textContent = '';
+  }
 
   const hint = $('term-hint');
   hint.className = 'term-hint';
   if (waiting) {
     hint.textContent = t('hintApproval');
     hint.classList.add('warn');
+  } else if (closingStatus) {
+    hint.textContent = t('hintClosing');
+    hint.classList.add('readonly');
+  } else if (restoringStatus) {
+    hint.textContent = t('hintRestoring');
+    hint.classList.add('readonly');
   } else if (gone) {
     hint.textContent = t('hintExited');
     hint.classList.add('readonly');
@@ -2162,7 +2428,12 @@ async function startStreamLoop() {
   if (!agent || state.selectedStale || document.hidden) return;
   if (agent.status === 'exited' || !agent.alive) {
     state.streamMode = false;
-    if (!$('terminal-empty').classList.contains('hidden')) $('terminal-empty').textContent = t('exitedNoOutput');
+    $('terminal-empty').classList.remove('hidden');
+    const restoring = state.restoringIds.has(agent.blockId);
+    setTerminalEmptyState(
+      restoring ? t('hintRestoring') : (canRestoreExitedAgent(agent) ? t('exitedSnapshotReady') : t('exitedNoOutput')),
+      { showSpinner: restoring },
+    );
     return;
   }
   if (!agent.sessionId) {
@@ -2214,8 +2485,11 @@ async function startStreamLoop() {
       if (data.reset) {
         const initial = String(data.chunk || '').replace(/\r?\n$/, '');
         writeTerminal(term, initial, true);
+        const stillRestoring = !initial && effectiveStatus(state.selected) === 'restoring';
         $('terminal-empty').classList.toggle('hidden', initial.length > 0);
-        if (!initial) $('terminal-empty').textContent = t('noOutputYet');
+        if (!initial) {
+          setTerminalEmptyState(stillRestoring ? t('hintRestoring') : t('noOutputYet'), { showSpinner: stillRestoring });
+        }
         renderStreamStatus(data.owner, data.cols, Date.now());
       } else if (data.chunk) {
         writeTerminal(term, String(data.chunk));
@@ -2330,7 +2604,11 @@ function bind() {
   };
 
   $('to-bottom').addEventListener('click', followBottom);
+  $('restore-btn')?.addEventListener('click', () => {
+    if (state.selected) void restoreSubagent(state.selected);
+  });
   $('autoscroll').addEventListener('change', (e) => {
+    if (e.target.disabled) return;
     state.follow = e.target.checked;
     if (state.follow) followBottom();
     else updateToBottom();

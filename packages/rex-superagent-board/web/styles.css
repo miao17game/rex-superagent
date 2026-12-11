@@ -432,6 +432,8 @@ button { cursor: pointer; }
   background: var(--rx-card);
   color: var(--rx-fg);
   text-align: left;
+  cursor: pointer;
+  user-select: none;
   overflow: hidden;
   transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -505,8 +507,66 @@ button { cursor: pointer; }
   opacity: 0.7;
 }
 .card-time { flex: none; margin-left: auto; font-size: var(--rx-2xs); color: var(--rx-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.done-mark { flex: none; color: var(--rx-success); display: inline-flex; }
+.done-mark { flex: none; color: var(--rx-success); display: inline-flex; align-items: center; justify-content: center; }
 .done-mark .icon { width: 12px; height: 12px; }
+.done-slot {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-right: -3px;
+}
+.done-slot .done-mark {
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.done-close-btn {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--rx-muted-fg);
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.86);
+  transition: opacity 0.12s ease, transform 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.done-close-btn .icon { width: 12px; height: 12px; }
+.card:hover .done-slot .done-mark,
+.done-slot:focus-within .done-mark,
+.done-slot.closing .done-mark {
+  opacity: 0;
+  transform: scale(0.86);
+}
+.card:hover .done-slot .done-close-btn,
+.done-slot:focus-within .done-close-btn,
+.done-slot.closing .done-close-btn {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+.done-close-btn:hover {
+  background: color-mix(in srgb, var(--rx-error) 14%, transparent);
+  color: var(--rx-error);
+}
+.done-close-btn.restore-card-btn:hover {
+  background: color-mix(in srgb, var(--rx-primary) 16%, transparent);
+  color: var(--rx-primary);
+}
+.snap-mark {
+  color: var(--rx-muted-fg);
+}
+.done-close-btn:disabled {
+  cursor: progress;
+  opacity: 0.45;
+}
 
 /* Status dot + badge */
 .status-dot {
@@ -519,8 +579,10 @@ button { cursor: pointer; }
 }
 /* Working states pulse with a ring, the way IDE task indicators do. */
 .status-dot.busy,
+.status-dot.closing,
 .status-dot.waiting_approval { box-shadow: none; }
 .status-dot.busy::after,
+.status-dot.closing::after,
 .status-dot.waiting_approval::after {
   content: "";
   position: absolute; inset: 0; border-radius: 50%;
@@ -529,6 +591,7 @@ button { cursor: pointer; }
   animation: ping 2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 .status-dot.busy { background: var(--rx-primary); }
+.status-dot.closing { background: var(--rx-muted-fg); }
 .status-dot.waiting_approval { background: var(--rx-warning); }
 .status-dot.idle { background: var(--rx-success); box-shadow: none; }
 .status-dot.exited { background: transparent; box-shadow: inset 0 0 0 1.5px var(--rx-faint); }
@@ -547,6 +610,7 @@ button { cursor: pointer; }
   white-space: nowrap;
 }
 .badge.busy { border-color: color-mix(in srgb, var(--rx-primary) 35%, transparent); background: var(--rx-tint); color: var(--rx-primary); }
+.badge.closing { border-color: var(--rx-line); background: var(--rx-fill); color: var(--rx-muted-fg); }
 .badge.waiting_approval { border-color: var(--rx-warning-line); background: var(--rx-warning-fill); color: var(--rx-warning); }
 .badge.idle { border-color: color-mix(in srgb, var(--rx-success) 30%, transparent); background: color-mix(in srgb, var(--rx-success) 8%, transparent); color: var(--rx-success); }
 .badge.exited { color: var(--rx-faint); }
@@ -717,21 +781,76 @@ button { cursor: pointer; }
   background: var(--term-bg);
   cursor: text;
 }
+.terminal-panel.is-inactive .terminal-host,
+.terminal-host.is-inactive {
+  visibility: hidden;
+  pointer-events: none;
+  cursor: default;
+}
 .terminal-surface {
   position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
+  caret-color: transparent;
+  outline: none;
+}
+.terminal-surface:focus,
+.terminal-surface:focus-visible {
+  outline: none;
 }
 .terminal-empty {
   position: absolute; inset: 0;
-  display: flex; align-items: center; justify-content: center;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+  text-align: center;
+  background: var(--term-bg);
   color: var(--rx-muted-fg);
   font-family: var(--rx-font);
   font-size: var(--rx-xs);
-  pointer-events: none;
+  cursor: default;
+  pointer-events: auto;
+  user-select: none;
 }
 .terminal-empty.hidden { display: none !important; }
+.terminal-empty-spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--rx-primary) 22%, transparent);
+  border-top-color: var(--rx-primary);
+  animation: spin 0.8s linear infinite;
+}
+.terminal-empty-text { max-width: 320px; line-height: 1.5; }
+.btn-restore {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: var(--r-2);
+  border: 1px solid color-mix(in srgb, var(--rx-primary) 42%, var(--rx-line));
+  background: color-mix(in srgb, var(--rx-primary) 12%, var(--rx-card));
+  color: var(--rx-primary);
+  font-size: var(--rx-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.btn-restore:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--rx-primary) 20%, var(--rx-card));
+  border-color: var(--rx-primary);
+}
+.btn-restore:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
 
 .to-bottom {
   position: absolute;
@@ -855,6 +974,22 @@ button { cursor: pointer; }
 .switch input:checked + .switch-track { background: var(--rx-success); }
 .switch input:checked + .switch-track::after { transform: translateX(9px); }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--rx-ring); outline-offset: 2px; }
+.switch.is-disabled,
+.switch:has(input:disabled) {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.switch input:disabled {
+  cursor: not-allowed;
+}
+.switch.is-disabled:hover,
+.switch:has(input:disabled):hover {
+  color: var(--rx-muted-fg);
+}
+.switch input:disabled + .switch-track,
+.switch input:checked:disabled + .switch-track {
+  background: color-mix(in srgb, currentColor 22%, transparent);
+}
 
 /* Toast */
 .toast {

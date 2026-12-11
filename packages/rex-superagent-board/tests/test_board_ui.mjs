@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 
-const [script, html] = await Promise.all(['app.js', 'index.html'].map(file =>
+const [script, html, styles] = await Promise.all(['app.js', 'index.html', 'styles.css'].map(file =>
   readFile(new URL(`../web/${file}`, import.meta.url), 'utf8'),
 ));
 const SHOW_EXITED_KEY = 'rex_board_show_exited';
@@ -47,6 +47,7 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     Object.assign(makeNode(), { getAttribute: attr => attr === 'data-i18n' ? key : null }));
   const node = id => nodes.get(id);
   const requests = [];
+  const actions = [];
   const prefs = new Map();
   const metaNode = metaHostLocale ? { getAttribute: attr => attr === 'content' ? metaHostLocale : null } : null;
   const document = Object.assign(new EventTarget(), {
@@ -70,7 +71,19 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     window, document, URLSearchParams,
     navigator: { language: navigatorLanguage, languages: [navigatorLanguage] },
     location: { pathname: '/full', search },
-    fetch: url => new Promise((resolve, reject) => {
+    fetch: (url, options = {}) => new Promise((resolve, reject) => {
+      if (url === '/api/action') {
+        actions.push({ url, options, body: JSON.parse(options.body || '{}'), resolve, reject });
+        return;
+      }
+      if (url.startsWith('/api/capture?')) {
+        resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ vt: 'snapshot output', cols: 100, rows: 30, lineCount: 1, capturedAt: Date.now() }),
+        });
+        return;
+      }
       assert.ok(url.startsWith('/api/board?'), url);
       requests.push({ url: new URL(url, 'http://localhost'), resolve, reject });
     }),
@@ -81,9 +94,10 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
   }, { filename: 'web/app.js' });
 
   return {
-    node, requests, prefs, document,
+    node, requests, actions, prefs, document,
     i18nText: key => i18nNodes.find(item => item.getAttribute('data-i18n') === key)?.textContent ?? '',
     cards: () => node('cards').children.map(card => card.dataset.blockId),
+    cardNode: blockId => node('cards').children.find(card => card.dataset.blockId === blockId) || null,
     hidden: id => node(id).classList.contains('hidden'),
     setShowExited(checked) {
       const toggle = node('show-exited');
@@ -93,6 +107,15 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     setScope(scope) { scopes.find(button => button.dataset.scope === scope).dispatchEvent(new Event('click')); },
     resumePolling() { document.dispatchEvent(new Event('visibilitychange')); },
     pushContext(payload) { window.__rexApplyHostContext(payload); },
+    async replyAction(index, { ok = true, status = 200, error = '' } = {}) {
+      assert.ok(actions[index], `缺少第 ${index + 1} 次 /api/action 请求`);
+      actions[index].resolve({
+        ok,
+        status,
+        json: async () => (ok ? { ok: true } : { ok: false, error }),
+      });
+      await setImmediate();
+    },
     async reply(index, { agents = [], unchanged = false, hostLocale = undefined, homeDir = undefined } = {}) {
       assert.ok(requests[index], `缺少第 ${index + 1} 次看板请求`);
       const convAgents = agents.filter(agent => !agent.conversationId || agent.conversationId === 'conv-a');
@@ -343,4 +366,169 @@ test('顶栏移除冗余 brand 区块，Auto Scroll 随中英文语言切换', a
   assert.equal(enBoard.i18nText('autoscrollLabel'), 'Auto Scroll');
   enBoard.pushContext({ locale: 'zh-CN' });
   assert.equal(enBoard.i18nText('autoscrollLabel'), '自动跟随');
+});
+
+test('已完成的受控任务展示 hover 关闭按钮，点击后调用 close 并在已退出筛选可见', async () => {
+  const findByClass = (root, cls) => {
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur) continue;
+      if (cur.classList?.contains(cls)) return cur;
+      if (Array.isArray(cur.children)) queue.push(...cur.children);
+    }
+    return null;
+  };
+
+  const doneActive = {
+    blockId: 'block:done-1',
+    sessionId: 'session:s1',
+    label: 'OC - DoneTask',
+    agentType: 'opencode',
+    status: 'idle',
+    alive: true,
+    managed: true,
+    doneDetected: true,
+  };
+  const doneExited = {
+    blockId: 'block:done-exited',
+    sessionId: 'session:s1',
+    label: 'OC - OldDone',
+    agentType: 'opencode',
+    status: 'exited',
+    alive: false,
+    managed: true,
+    doneDetected: true,
+  };
+  const board = makeBoard({ metaHostLocale: 'zh-CN' });
+  await board.reply(0, { agents: [doneActive, active, doneExited] });
+
+  const doneCard = board.cardNode(doneActive.blockId);
+  assert.ok(doneCard);
+  const slot = findByClass(doneCard, 'done-slot');
+  const closeBtn = findByClass(doneCard, 'done-close-btn');
+  assert.ok(slot, '已完成的活跃受控任务应包含 done-slot');
+  assert.ok(closeBtn, '已完成的活跃受控任务应包含关闭按钮');
+  assert.equal(closeBtn.title, '关闭已完成的子代理');
+
+  const activeCard = board.cardNode(active.blockId);
+  assert.equal(findByClass(activeCard, 'done-close-btn'), null, '未完成任务不应展示关闭按钮');
+
+  let stopped = false;
+  const clickEvent = new Event('click');
+  clickEvent.stopPropagation = () => { stopped = true; };
+  closeBtn.dispatchEvent(clickEvent);
+  assert.equal(stopped, true, '点击关闭按钮不应触发外层卡片点击');
+  assert.equal(board.actions.length, 1);
+  assert.deepEqual(board.actions[0].body, {
+    action: 'close',
+    blockId: 'block:done-1',
+    sessionId: 'session:s1',
+  });
+  const closingCard = board.cardNode(doneActive.blockId);
+  assert.equal(findByClass(closingCard, 'card-status')?.textContent, '退出中', '点击关闭后应立即显示退出中状态');
+
+  await board.replyAction(0, { ok: true });
+  assert.equal(board.requests.length, 2, '关闭成功后应立即刷新看板');
+  assert.equal(findByClass(board.cardNode(doneActive.blockId), 'card-status')?.textContent, '退出中', '刷新未返回前保持退出中状态');
+  const closedRecord = { ...doneActive, status: 'exited', alive: false };
+  await board.reply(1, { agents: [closedRecord, active, doneExited] });
+
+  assert.deepEqual(board.cards(), [active.blockId], '默认隐藏已退出任务，关闭后不再出现在活跃列表');
+  board.setShowExited(true);
+  assert.deepEqual(board.cards(), [doneActive.blockId, active.blockId, doneExited.blockId], '开启已退出筛选后应能看到刚关闭的任务');
+
+  const closedCard = board.cardNode(doneActive.blockId);
+  assert.ok(findByClass(closedCard, 'done-mark'), '已退出但有 done 标记的任务仍保留完成对勾');
+  assert.equal(findByClass(closedCard, 'done-close-btn'), null, '无快照的已退出任务不展示关闭或恢复按钮');
+});
+
+test('存在快照的已退出受控任务展示恢复入口，点击恢复并自动聚焦新任务', async () => {
+  const findByClass = (root, cls) => {
+    const queue = [root];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (!cur) continue;
+      if (cur.classList?.contains(cls)) return cur;
+      if (Array.isArray(cur.children)) queue.push(...cur.children);
+    }
+    return null;
+  };
+
+  const snapExited = {
+    blockId: 'block:snap-1',
+    sessionId: 'session:s1',
+    label: 'OC - SnapTask',
+    agentType: 'opencode',
+    status: 'exited',
+    alive: false,
+    managed: true,
+    doneDetected: true,
+    snapshotAvailable: true,
+  };
+  const legacyExited = {
+    blockId: 'block:legacy-1',
+    sessionId: 'session:s1',
+    label: 'OC - LegacyTask',
+    agentType: 'opencode',
+    status: 'exited',
+    alive: false,
+    managed: true,
+    doneDetected: false,
+    snapshotAvailable: false,
+  };
+
+  const board = makeBoard({ metaHostLocale: 'zh-CN' });
+  await board.reply(0, { agents: [snapExited, legacyExited] });
+  board.setShowExited(true);
+
+  const snapCard = board.cardNode(snapExited.blockId);
+  const legacyCard = board.cardNode(legacyExited.blockId);
+  assert.ok(snapCard && legacyCard);
+  const cardRestoreBtn = findByClass(snapCard, 'restore-card-btn');
+  assert.ok(cardRestoreBtn, '有快照的已退出任务卡片应包含 hover 恢复按钮');
+  assert.equal(findByClass(legacyCard, 'restore-card-btn'), null, '存量无快照任务不展示恢复按钮');
+  assert.equal(board.hidden('restore-btn'), false, '选中带快照的已退出任务时终端空态区应展示恢复按钮');
+  assert.ok(html.indexOf('id="restore-btn"') > html.indexOf('id="terminal-empty"'), '恢复按钮应位于终端空态区而非详情头部');
+  assert.equal(board.node('terminal-empty').classList.contains('hidden'), false, '不渲染关闭后的只读终端快照');
+  assert.equal(board.node('terminal-host').classList.contains('is-inactive'), true, '已退出任务应隐藏终端画布避免残留光标与误聚焦');
+  assert.equal(board.node('autoscroll').disabled, true, '已退出任务的自动跟随开关应处于禁用状态');
+
+  board.node('restore-btn').dispatchEvent(new Event('click'));
+  assert.equal(board.node('detail-badge').textContent, '恢复中', '点击恢复后应立即进入恢复中状态');
+  assert.equal(findByClass(board.cardNode(snapExited.blockId), 'card-status')?.textContent, '恢复中', '卡片状态应同步变为恢复中');
+  assert.equal(board.hidden('terminal-empty-spinner'), false, '恢复中时终端区域应展示加载动画');
+  assert.equal(board.hidden('restore-btn'), true, '恢复中时应隐藏恢复按钮避免重复点击');
+  assert.equal(board.actions.length, 1);
+  assert.deepEqual(board.actions[0].body, {
+    action: 'restore',
+    blockId: 'block:snap-1',
+    sessionId: 'session:s1',
+  });
+
+  board.actions[0].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, result: { block_id: 'block:reborn-1', restored: true } }),
+  });
+  await setImmediate();
+  assert.equal(board.requests.length, 2, '恢复后应立即刷新看板');
+
+  const reborn = {
+    blockId: 'block:reborn-1',
+    sessionId: 'session:s1',
+    label: 'OC - SnapTask',
+    agentType: 'opencode',
+    status: 'idle',
+    alive: true,
+    managed: true,
+    doneDetected: false,
+    snapshotAvailable: false,
+  };
+  await board.reply(1, { agents: [reborn, snapExited, legacyExited] });
+  assert.equal(board.node('detail-label').textContent, 'OC - SnapTask');
+  assert.equal(board.hidden('restore-btn'), true, '聚焦到恢复后的活跃任务后应隐藏恢复按钮');
+  assert.equal(board.node('terminal-host').classList.contains('is-inactive'), false, '恢复为活跃任务后终端画布应恢复可见');
+  assert.equal(board.node('autoscroll').disabled, false, '恢复为活跃任务后自动跟随开关应恢复可用');
+  assert.match(styles, /\.terminal-surface\s*\{[^}]*caret-color:\s*transparent/, '终端容器需隐藏 contenteditable 原生 DOM 光标');
 });
