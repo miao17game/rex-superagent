@@ -270,7 +270,7 @@ async function runTests() {
       const board = await jsonRequest(base, '/api/board?scope=all');
       assert.equal(board.response.status, 200);
       assert.deepEqual(board.data.agents, []);
-      assert.deepEqual(board.data.counts, { conv: 0, managed: 0, all: 0 });
+      assert.deepEqual(board.data.counts, { conv: 0, managed: 0, all: 0, activeConv: 0, activeManaged: 0 });
       assert.match(board.data.etag, /^[a-f\d]{24}$/);
       const unchanged = await jsonRequest(base, `/api/board?scope=all&etag=${board.data.etag}`);
       assert.deepEqual(unchanged.data, { unchanged: true, etag: board.data.etag });
@@ -299,7 +299,7 @@ async function runTests() {
       const requests = await Promise.all(Array.from({ length: 5 }, () => jsonRequest(base, '/api/board?scope=all')));
       const board = requests[0].data;
       assert.equal(board.agents.length, 8);
-      assert.deepEqual(board.counts, { conv: 2, managed: 8, all: 8 });
+      assert.deepEqual(board.counts, { conv: 2, managed: 8, all: 8, activeConv: 1, activeManaged: 6 });
       assert.equal(mock.metrics.inspectCalls, 9);
       assert.ok(mock.metrics.maximum <= 4, `Concurrency was ${mock.metrics.maximum}`);
       assert.ok(mock.metrics.maximum > 1);
@@ -565,6 +565,67 @@ async function runTests() {
     assert.equal(invalidated, 1);
     assert.ok(ownedRpcCalls.some(c => c.method === 'session.own_block' && c.payload.mode === 'take' && c.payload.block_ids[0] === BID));
     assert.ok(ownedRpcCalls.some(c => c.method === 'resize' && c.args.columns === 122 && c.args.rows === 45));
+    const testThemeDir = await mkdtemp(path.join(os.tmpdir(), 'rex-theme-cache-'));
+    const testThemePath = path.join(testThemeDir, 'host-theme.json');
+    try {
+      let rpcCurrentOwner = 'client:desktop';
+      const themeRpcCalls = [];
+      const themeBackend = await createBackend({
+        rexBin: '/mock/rex',
+        execute: mock.execute,
+        themePath: testThemePath,
+        rpc: {
+          getClientId() { return 'client:board'; },
+          async blockCall(sid, bid, method, args) {
+            themeRpcCalls.push({ sid, bid, method, args });
+            if (method === 'size') return { columns: 100, rows: 30, owner: rpcCurrentOwner };
+            return {};
+          },
+          close() {},
+        },
+      });
+      const palette16 = [
+        '0=#1f2328', '1=#cf222e', '2=#1a7f37', '3=#9a6700',
+        '4=#0969da', '5=#8250df', '6=#0e7490', '7=#5d676f',
+        '8=#5d676f', '9=#a40e26', '10=#116329', '11=#7d4e00',
+        '12=#0550ae', '13=#6639ba', '14=#155e75', '15=#4f3829',
+      ];
+      const themeSample = { scheme: 'light', foreground: '#4f3829', background: '#f9f5d7', cursor: '#c35e0a', palette: palette16 };
+      const blockedTheme = JSON.parse((await themeBackend.handle('POST', '/api/theme', {
+        blockId: BID,
+        sessionId: SID,
+        conversationId: 'conv-agy',
+        host: 'antigravity',
+        theme: themeSample,
+      })).body);
+      assert.equal(blockedTheme.saved, true);
+      assert.equal(blockedTheme.applied, false);
+      assert.equal(blockedTheme.reason, 'owned_by_other');
+      assert.equal(themeRpcCalls.some(c => c.method === 'set_theme'), false);
+
+      rpcCurrentOwner = 'client:board';
+      const appliedTheme = JSON.parse((await themeBackend.handle('POST', '/api/theme', {
+        blockId: BID,
+        sessionId: SID,
+        conversationId: 'conv-agy',
+        host: 'antigravity',
+        theme: themeSample,
+      })).body);
+      assert.equal(appliedTheme.saved, true);
+      assert.equal(appliedTheme.applied, true);
+      const setCall = themeRpcCalls.find(c => c.method === 'set_theme');
+      assert.ok(setCall);
+      assert.equal(setCall.args.background, '#f9f5d7');
+      assert.equal(setCall.args.palette.length, 16);
+      const cachedTheme = JSON.parse(await readFile(testThemePath, 'utf8'));
+      assert.equal(cachedTheme.hosts.antigravity.background, '#f9f5d7');
+      assert.equal(cachedTheme.conversations['conv-agy'].palette[2], '2=#1a7f37');
+
+      const invalidTheme = await themeBackend.handle('POST', '/api/theme', { theme: { palette: ['bad'] } });
+      assert.equal(invalidTheme.status, 400);
+    } finally {
+      await rm(testThemeDir, { recursive: true, force: true });
+    }
     const failing = await createBackend({ rexBin: '/mock/rex', execute: async () => { throw new Error('upstream failed'); } });
     const failure = await failing.handle('POST', '/api/action', { action: 'approve', blockId: BID });
     assert.equal(failure.status, 502);

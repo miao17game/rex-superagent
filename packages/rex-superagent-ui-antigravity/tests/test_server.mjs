@@ -265,7 +265,7 @@ async function runTests() {
       const board = await jsonRequest(base, '/api/board?scope=all');
       assert.equal(board.response.status, 200);
       assert.deepEqual(board.data.agents, []);
-      assert.deepEqual(board.data.counts, { conv: 0, managed: 0, all: 0 });
+      assert.deepEqual(board.data.counts, { conv: 0, managed: 0, all: 0, activeConv: 0, activeManaged: 0 });
       assert.match(board.data.etag, /^[a-f\d]{24}$/);
       const unchanged = await jsonRequest(base, `/api/board?scope=all&etag=${board.data.etag}`);
       assert.deepEqual(unchanged.data, { unchanged: true, etag: board.data.etag });
@@ -294,7 +294,7 @@ async function runTests() {
       const requests = await Promise.all(Array.from({ length: 5 }, () => jsonRequest(base, '/api/board?scope=all')));
       const board = requests[0].data;
       assert.equal(board.agents.length, 8);
-      assert.deepEqual(board.counts, { conv: 2, managed: 8, all: 8 });
+      assert.deepEqual(board.counts, { conv: 2, managed: 8, all: 8, activeConv: 1, activeManaged: 6 });
       assert.equal(mock.metrics.inspectCalls, 9);
       assert.ok(mock.metrics.maximum <= 4, `Concurrency was ${mock.metrics.maximum}`);
       assert.ok(mock.metrics.maximum > 1);

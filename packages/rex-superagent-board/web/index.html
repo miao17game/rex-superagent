@@ -147,29 +147,29 @@
         </div>
 
         <div id="detail-body" class="detail-body hidden">
-          <header class="detail-head">
+          <header id="detail-head" class="detail-head">
             <div class="detail-title-row">
-              <span id="detail-badge" class="badge"></span>
-              <h2 id="detail-label" class="detail-label"></h2>
-              <span id="detail-agent" class="agent-chip"></span>
-            </div>
-            <div class="meta-compact">
-              <code id="meta-cwd" class="meta-cwd mono"></code>
-              <span id="meta-done" class="done-cell"></span>
-            </div>
-          </header>
-
-          <div class="terminal-panel">
-            <div class="terminal-toolbar">
-              <label class="switch" title="Follow latest output" data-i18n-title="autoscrollTitle">
+              <div class="detail-title-main">
+                <span id="detail-badge" class="badge"></span>
+                <h2 id="detail-label" class="detail-label"></h2>
+                <span id="detail-agent" class="agent-chip"></span>
+              </div>
+              <label class="switch detail-autoscroll" title="Follow latest output" data-i18n-title="autoscrollTitle">
                 <input type="checkbox" id="autoscroll" checked>
                 <span class="switch-track" aria-hidden="true"></span>
                 <span>Auto-scroll</span>
               </label>
-              <span id="term-hint" class="term-hint">Click terminal to type / arrow keys / paste / Ctrl+C</span>
-              <span class="spacer"></span>
-              <span id="capture-status" class="capture-status"></span>
             </div>
+            <div class="meta-compact">
+              <code id="meta-cwd" class="meta-cwd mono"></code>
+              <div class="detail-meta-right">
+                <span id="term-hint" class="term-hint hidden"></span>
+                <span id="capture-status" class="capture-status"></span>
+              </div>
+            </div>
+          </header>
+
+          <div class="terminal-panel">
             <div id="terminal-host" class="terminal-host" aria-label="Interactive terminal" data-i18n-aria="termHostAria"></div>
             <div id="terminal-empty" class="terminal-empty">Waiting for terminal output…</div>
             <button id="to-bottom" type="button" class="to-bottom hidden">

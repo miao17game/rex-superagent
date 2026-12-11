@@ -28,7 +28,7 @@ packages/rex-superagent-ui-antigravity/
 ```
 
 - `plugin.json` 注册了插件名 `rex-superagent-ui`、显示名 `Rex Subagents`、图标 `assets/logo.svg` 以及 3 条快捷提示词（`suggestedPrompts`）。
-- `rules/AGENTS.md` 约定：启用本插件时，主代理调用 `subagent_ctl.py spawn` 默认传 `--detached` 作为后台块运行（不在 Rex 桌面窗口开 Tab/分屏，除非用户明确要求），启动或恢复受管子代理后在当前对话中输出一次直达链接 `[Rex Subagents](sidecar://rex-superagent-ui/rex_board/)`，同时保持以 `subagent_ctl.py`（`--auto-done` + 后台 `watch`）作为完成判定依据。
+- `rules/AGENTS.md` 约定：启用本插件时，主代理调用 `subagent_ctl.py spawn` 默认传 `--detached` 作为后台块运行（不在 Rex 桌面窗口开 Tab/分屏，除非用户明确要求），启动或恢复受控子代理后在当前对话中输出一次直达链接 `[Rex Subagents](sidecar://rex-superagent-ui/rex_board/)`，同时保持以 `subagent_ctl.py`（`--auto-done` + 后台 `watch`）作为完成判定依据。
 
 ## Sidecar 双视图与双运行模式
 
@@ -39,7 +39,7 @@ packages/rex-superagent-ui-antigravity/
 - 辅助小窗（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）：路径 `/`
 - 侧边栏（`SIDECAR_UI_ENTRYPOINT_SIDEBAR`）：路径 `/full`
 
-界面支持按「当前对话（`conv`）」、「受管（`managed`）」、「全部（`all`）」切换范围，默认隐藏已退出任务并提供切换开关；点击任务卡片即可在右侧 `ghostty-web` Canvas 终端中直接输入、粘贴、滚屏和发送控制键；顶部设置面板支持基于宿主 CSS 变量做 `fontSize` 与 `lineHeight` 相对偏移微调，并自动响应宿主语言（中文环境展示简体中文，其余环境默认展示英语）。
+界面支持按「当前对话（`conv`）」、「受控（`managed`）」、「全部（`all`）」切换范围，默认隐藏已退出任务并提供切换开关；点击任务卡片即可在右侧 `ghostty-web` Canvas 终端中直接输入、粘贴、滚屏和发送控制键；顶部设置面板支持基于宿主 CSS 变量做 `fontSize` 与 `lineHeight` 相对偏移微调，并自动响应宿主语言（中文环境展示简体中文，其余环境默认展示英语）。
 
 ### 双运行模式（`sidecars/rex_board/main.mjs`）
 

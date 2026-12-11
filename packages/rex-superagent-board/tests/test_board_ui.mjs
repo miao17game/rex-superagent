@@ -18,9 +18,11 @@ function makeNode(className = '') {
     dataset: {},
     style: { getPropertyValue: () => '' },
     getContext: () => null,
-    setAttribute() {},
+    setAttribute(name, value) { this[name] = value; },
+    closest() { return node; },
     appendChild(child) { this.children.push(child); },
     replaceChildren(fragment) { this.children = fragment?.children || []; },
+    remove() {},
   });
   const apply = (update) => {
     const classes = new Set(node.className.split(/\s+/).filter(Boolean));
@@ -88,9 +90,28 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     setScope(scope) { scopes.find(button => button.dataset.scope === scope).dispatchEvent(new Event('click')); },
     resumePolling() { document.dispatchEvent(new Event('visibilitychange')); },
     pushContext(payload) { window.__rexApplyHostContext(payload); },
-    async reply(index, { agents = [], unchanged = false, hostLocale = undefined } = {}) {
+    async reply(index, { agents = [], unchanged = false, hostLocale = undefined, homeDir = undefined } = {}) {
       assert.ok(requests[index], `缺少第 ${index + 1} 次看板请求`);
-      requests[index].resolve({ ok: true, json: async () => ({ agents, unchanged, etag: `etag-${index}`, ...(hostLocale !== undefined ? { hostLocale } : {}) }) });
+      const convAgents = agents.filter(agent => !agent.conversationId || agent.conversationId === 'conv-a');
+      const activeConv = convAgents.filter(agent => agent.alive !== false && agent.status !== 'exited').length;
+      const activeManaged = agents.filter(agent => agent.managed !== false && agent.alive !== false && agent.status !== 'exited').length;
+      requests[index].resolve({
+        ok: true,
+        json: async () => ({
+          agents,
+          unchanged,
+          etag: `etag-${index}`,
+          counts: {
+            conv: convAgents.length,
+            managed: agents.filter(agent => agent.managed !== false).length,
+            all: agents.filter(agent => agent.alive !== false).length,
+            activeConv,
+            activeManaged,
+          },
+          ...(hostLocale !== undefined ? { hostLocale } : {}),
+          ...(homeDir !== undefined ? { homeDir } : {}),
+        }),
+      });
       await setImmediate();
     },
   };
@@ -172,4 +193,141 @@ test('宿主语言优先于浏览器 navigator.language，避免英文宿主在�
   assert.equal(explicitEn.document.documentElement.lang, 'en');
   await explicitEn.reply(0, { agents: [], hostLocale: 'zh-CN' });
   assert.equal(explicitEn.document.documentElement.lang, 'en');
+});
+
+test('顶栏角标随已退出开关变化，全部视图或无已退出任务时隐藏开关', async () => {
+  const board = makeBoard();
+  const mixed = [active, exited, { blockId: 'block:exited-2', label: 'Exited 2', status: 'exited', alive: false }];
+  await board.reply(0, { agents: mixed });
+  assert.equal(board.node('count-conv').textContent, '1');
+  assert.equal(board.node('count-managed').textContent, '1');
+  assert.equal(board.node('count-all').textContent, '1');
+  assert.equal(board.hidden('show-exited'), false);
+
+  board.setShowExited(true);
+  assert.equal(board.node('count-conv').textContent, '3');
+  assert.equal(board.node('count-managed').textContent, '3');
+  assert.equal(board.node('count-all').textContent, '1');
+
+  board.setScope('all');
+  await board.reply(1, { agents: [active] });
+  assert.equal(board.hidden('show-exited'), true);
+
+  board.setScope('conv');
+  await board.reply(2, { agents: [active] });
+  assert.equal(board.hidden('show-exited'), true);
+});
+
+test('宿主主题未到达前不向后端同步默认白主题，收到宿主主题后携带 16 色 palette 同步', async () => {
+  const requests = [];
+  const timers = [];
+  const nodes = new Map([...html.matchAll(/<[a-z][^>]*\bid="([\w-]+)"[^>]*>/g)]
+    .map(([tag, id]) => [id, makeNode(tag.match(/\bclass="([^"]+)"/)?.[1])]));
+  const scopes = [...html.matchAll(/\bdata-scope="(\w+)"/g)].map(([, scope]) =>
+    Object.assign(makeNode(), { dataset: { scope } }));
+  const rootStyleProps = new Map();
+  const rootEl = Object.assign(makeNode(), {
+    style: {
+      setProperty: (k, v) => rootStyleProps.set(k, v),
+      getPropertyValue: (k) => rootStyleProps.get(k) || '',
+    },
+  });
+  const document = Object.assign(new EventTarget(), {
+    documentElement: rootEl,
+    getElementById: id => nodes.get(id),
+    querySelector: () => makeNode(),
+    querySelectorAll: selector => selector === '.scope-btn' ? scopes : [],
+    createElement: () => makeNode(),
+    createDocumentFragment: () => makeNode(),
+  });
+  const window = Object.assign(new EventTarget(), {
+    sidecar: { conversationId: 'conv-a' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  class Observer { observe() {} }
+  runInNewContext(script, {
+    window, document, URLSearchParams,
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    location: { pathname: '/full', search: '?conversationId=conv-a' },
+    fetch: (url, opts) => new Promise((resolve, reject) => {
+      requests.push({ url, opts, resolve, reject });
+    }),
+    MutationObserver: Observer, ResizeObserver: Observer,
+    matchMedia: () => new EventTarget(),
+    getComputedStyle: element => element.style,
+    requestAnimationFrame: fn => fn(),
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval() {},
+  }, { filename: 'web/app.js' });
+
+  for (const fn of timers.splice(0)) fn();
+  assert.equal(requests.some(r => r.url === '/api/theme'), false);
+
+  rootStyleProps.set('--background', '#f9f5d7');
+  rootStyleProps.set('--foreground', '#4f3829');
+  rootStyleProps.set('--primary', '#c35e0a');
+  window.dispatchEvent(Object.assign(new Event('message'), { data: { type: 'theme-change', payload: { scheme: 'light' } } }));
+  for (const fn of timers.splice(0)) fn();
+  await setImmediate();
+
+  const themeReq = requests.find(r => r.url === '/api/theme');
+  assert.ok(themeReq, '收到宿主主题后应上报 /api/theme');
+  themeReq.resolve({ ok: true, json: async () => ({ ok: true, saved: true, applied: false }) });
+  await setImmediate();
+  const body = JSON.parse(themeReq.opts.body);
+  assert.equal(body.host, 'antigravity');
+  assert.equal(body.theme.scheme, 'light');
+  assert.equal(body.theme.palette.length, 16);
+});
+
+test('终端工具栏并入详情头部，常态隐藏冗余提示与 done 文案且不显示列数', async () => {
+  assert.equal(html.includes('class="terminal-toolbar"'), false);
+  assert.equal(html.includes('id="meta-done"'), false);
+  const headPos = html.indexOf('id="detail-head"');
+  const metaPos = html.indexOf('class="meta-compact"');
+  const panelPos = html.indexOf('class="terminal-panel"');
+  assert.ok(headPos > 0 && metaPos > headPos && panelPos > metaPos);
+  const autoscrollPos = html.indexOf('id="autoscroll"');
+  assert.ok(autoscrollPos > headPos && autoscrollPos < metaPos, 'autoscroll 应位于第一行 detail-title-row');
+  for (const id of ['term-hint', 'capture-status']) {
+    const pos = html.indexOf(`id="${id}"`);
+    assert.ok(pos > metaPos && pos < panelPos, `${id} 应位于第二行 meta-compact`);
+  }
+
+  const board = makeBoard();
+  await board.reply(0, { agents: [{ ...active, doneFile: '/tmp/done.json', doneDetected: true }] });
+  assert.equal(board.node('term-hint').classList.contains('hidden'), true);
+  assert.equal(board.node('term-hint').textContent, '');
+  assert.equal(board.node('capture-status').textContent.includes('c'), false);
+
+  board.resumePolling();
+  await board.reply(1, { agents: [{ ...active, status: 'waiting_approval' }] });
+  assert.equal(board.node('detail-head').classList.contains('is-waiting'), true);
+  assert.equal(board.node('term-hint').classList.contains('hidden'), false);
+  assert.equal(board.node('term-hint').classList.contains('warn'), true);
+});
+
+test('工作目录命中宿主 homeDir 时缩写为 ~', async () => {
+  const board = makeBoard();
+  await board.reply(0, {
+    homeDir: '/Users/bytedance',
+    agents: [{ ...active, cwd: '/Users/bytedance/Documents/project' }],
+  });
+  assert.equal(board.node('meta-cwd').textContent, '~/Documents/project');
+  assert.equal(board.node('meta-cwd').title, '/Users/bytedance/Documents/project');
+
+  board.resumePolling();
+  await board.reply(1, {
+    homeDir: '/Users/bytedance',
+    agents: [{ ...active, cwd: '/Users/bytedance' }],
+  });
+  assert.equal(board.node('meta-cwd').textContent, '~');
+
+  board.resumePolling();
+  await board.reply(2, {
+    homeDir: '/Users/bytedance',
+    agents: [{ ...active, cwd: '/Users/bytedance2/other' }],
+  });
+  assert.equal(board.node('meta-cwd').textContent, '/Users/bytedance2/other');
 });

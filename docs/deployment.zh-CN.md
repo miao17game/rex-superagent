@@ -195,7 +195,7 @@ ln -s ~/.agents/skills/rex-superagent ~/.config/opencode/skills/rex-superagent
 | `REX_RUNTIME_DIR` | `rex_rpc.mjs` | 未设置 | 自定义运行时目录；优先探测 `$REX_RUNTIME_DIR/server.sock` |
 | `REX_SUBAGENT_CTL` | `backend.mjs` | `~/.agents/skills/rex-superagent/scripts/subagent_ctl.py` | 看板执行 `inspect` 与 `/api/action`（`approve` / `send` / `interrupt` / `close`）时调用的控制器路径 |
 | `REX_SUPERAGENT_CONFIG` | `subagent_ctl.py`、`install.mjs` | `~/.rex-superagent/agents.json` | 用户自定义 Agent 集群配置路径（支持 `~/`；在 `install.mjs` 中低于 `--config-path`） |
-| `REX_SUPERAGENT_REGISTRY` | `subagent_ctl.py`、`backend.mjs` | `~/.local/state/rex-superagent/registry.json` | 技能与 UI 共享的受管任务状态注册表路径（记录 `conversation_id`、`done_file`、`task_summary` 等） |
+| `REX_SUPERAGENT_REGISTRY` | `subagent_ctl.py`、`backend.mjs` | `~/.local/state/rex-superagent/registry.json` | 技能与 UI 共享的受控任务状态注册表路径（记录 `conversation_id`、`done_file`、`task_summary` 等） |
 | `REX_SUPERAGENT_CONVERSATION_ID` | `subagent_ctl.py`、`backend.mjs`、`ui-opencode` | 未设置 | 通用会话 ID（环境变量最高优先级）。OpenCode 插件的 shell hook（`create.before`）会自动从 `OPENCODE_SESSION_ID` 注入该变量 |
 | `ANTIGRAVITY_CONVERSATION_ID` | `subagent_ctl.py`、`backend.mjs` | 未设置 | Antigravity 当前对话 ID（未设 `REX_SUPERAGENT_CONVERSATION_ID` 时使用） |
 | `OPENCODE_SESSION_ID` | `subagent_ctl.py`、`backend.mjs`、`ui-opencode` | 未设置 | OpenCode 当前会话 ID 回退值 |

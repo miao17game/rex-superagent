@@ -32,7 +32,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` 共 11 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受管标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件，以及 `conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）。
+`tests/test_subagent_ctl.py` 共 11 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件，以及 `conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）。
 
 ## Agent 分工与参数外置配置
 
@@ -67,7 +67,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
 }
 ```
 
-## 会话定位与受管边界
+## 会话定位与受控边界
 
 ### Rex CLI 探测顺序
 
@@ -90,9 +90,9 @@ python3 -m py_compile scripts/subagent_ctl.py \
 
 单块操作（`inspect`、`send`、`wait`、`watch`、`approve`、`stop <block_id>`）默认通过 `rex block inspect` 自动反查所属会话，无需每次手传 `--session`。
 
-### 受管命名规则
+### 受控命名规则
 
-受管子代理的标签必须符合 `<前缀> - <主题>`，前缀以当前生效配置（`agents --json`）为准。默认前缀如下：
+受控子代理的标签必须符合 `<前缀> - <主题>`，前缀以当前生效配置（`agents --json`）为准。默认前缀如下：
 
 - `claude-code` -> `CC`
 - `codex` -> `Cdx`
@@ -111,15 +111,15 @@ python3 -m py_compile scripts/subagent_ctl.py \
 | :--- | :--- | :--- |
 | `agents` | 查询当前生效的 Agent 路由与启动参数配置（主代理派发前调用） | `--json`（输出 `version`、`config_path`、`config_exists` 与合并后的 `agents`） |
 | `init-config` | 初始化用户 Agent 配置文件，默认不覆盖已有文件 | `--path <path>`（默认 `$REX_SUPERAGENT_CONFIG` 或 `~/.rex-superagent/agents.json`）、`--force`（显式重置为默认模板）、`--json`（返回 `created` 或 `skipped`） |
-| `list` | 列出受管子代理及状态（`idle` / `busy` / `waiting_approval` / `error` / `exited`） | `--session`、`--cwd`、`--agent`、`--lines`（默认 12）；默认排除非代理、自身 `$REX_BLOCK`、`antigravity` 和非受管 Tab，可用 `--include-unmanaged` / `--include-antigravity` / `--include-self` 放开 |
+| `list` | 列出受控子代理及状态（`idle` / `busy` / `waiting_approval` / `error` / `exited`） | `--session`、`--cwd`、`--agent`、`--lines`（默认 12）；默认排除非代理、自身 `$REX_BLOCK`、`antigravity` 和非受控 Tab，可用 `--include-unmanaged` / `--include-antigravity` / `--include-self` 放开 |
 | `inspect <block_id>` | 查看指定块的进程、子进程 PID、工作目录与尾部输出 | `--session`、`--lines`（默认 40） |
-| `spawn` | 创建受管子代理并可选下发首个任务 | 必填 `--agent`；常用 `--cwd`、`--topic` / `--label`、`--model`（优先级：`--model` > 配置 `default_model` > 默认）、`--yolo`（仅支持配置了 `yolo_cli` 的 Agent，默认仅 `codex`）、`--allow-disabled`（放行任意禁用 Agent，兼容 `--allow-dsh` / `--allow-antigravity`）、`--conv-id`、`--wait-ready`（`--ready-timeout` 默认 30s）、`--task` / `--task-file`、`--auto-done` / `--done-file`、`--wait`（`--timeout` 默认 180s）。布局默认在当前 Rex 桌面打开可见 Tab（等价于 `--window`）；仅当明确希望后台隐藏运行不改动桌面布局时显式传 `--detached`（`--cols` 120，`--rows` 36，不可与 `--window`/`--split` 混用）；也可用 `--split right\|left\|above\|below --target-block <id>` 分屏 |
-| `send <block_id>` | 向已有的 `idle` 受管子代理追加任务 | `--task` / `--task-file`、`--auto-done` / `--done-file`、`--conv-id`、`--force`（跳过忙碌状态检查）、`--wait`（`--timeout` 默认 180s）、`--allow-unmanaged` |
+| `spawn` | 创建受控子代理并可选下发首个任务 | 必填 `--agent`；常用 `--cwd`、`--topic` / `--label`、`--model`（优先级：`--model` > 配置 `default_model` > 默认）、`--yolo`（仅支持配置了 `yolo_cli` 的 Agent，默认仅 `codex`）、`--allow-disabled`（放行任意禁用 Agent，兼容 `--allow-dsh` / `--allow-antigravity`）、`--conv-id`、`--wait-ready`（`--ready-timeout` 默认 30s）、`--task` / `--task-file`、`--auto-done` / `--done-file`、`--wait`（`--timeout` 默认 180s）。布局默认在当前 Rex 桌面打开可见 Tab（等价于 `--window`）；仅当明确希望后台隐藏运行不改动桌面布局时显式传 `--detached`（`--cols` 120，`--rows` 36，不可与 `--window`/`--split` 混用）；也可用 `--split right\|left\|above\|below --target-block <id>` 分屏 |
+| `send <block_id>` | 向已有的 `idle` 受控子代理追加任务 | `--task` / `--task-file`、`--auto-done` / `--done-file`、`--conv-id`、`--force`（跳过忙碌状态检查）、`--wait`（`--timeout` 默认 180s）、`--allow-unmanaged` |
 | `wait <block_id>` | 同步轮询短任务直到 `idle` 或 `exited`（不检查完成标记文件） | `--timeout`（默认 180s）、`--interval`（默认 2s）、`--lines`（默认 40） |
 | `watch <block_id>` | 监听子代理真实完成，供主代理放后台实现异步唤醒 | `--done-file`（推荐）、`--timeout`（默认 600s）、`--interval`（默认 2s）、`--debounce`（默认 6s，无 `--done-file` 时的空闲稳定窗口）、`--ignore-children`、`--lines`（默认 40）。完成返回退出码 `0`，超时/异常/等待审批返回 `2` |
 | `approve <block_id>` | 放行 `waiting_approval` 权限或信任目录弹窗 | `--text`（按键前先输入的文本，如 `y`）、`--key`（默认 `enter`）、`--allow-unmanaged` |
 | `temp-dir` | 解析并创建工作区被 `.gitignore` 忽略的临时目录 | `--cwd`；按 `.tmp` > `.temp` > `logs` > `tmp` > `temp` 优先级检查。Git 仓库中 5 个均未被忽略时直接报错 |
-| `stop [block_ids...]` | 中断（发送 `Ctrl+C`）或关闭一个或多个受管块 | `--close`（关闭块而非发 Ctrl+C）、`--all`、`--agent`、`--idle-only`、`--session`、`--cwd`、`--allow-unmanaged` |
+| `stop [block_ids...]` | 中断（发送 `Ctrl+C`）或关闭一个或多个受控块 | `--close`（关闭块而非发 Ctrl+C）、`--all`、`--agent`、`--idle-only`、`--session`、`--cwd`、`--allow-unmanaged` |
 
 长 Prompt 保护：当 `--task` / `--task-file` 文本包含换行或长度 `>= 200` 字符时，控制器会自动把正文写入 `<temp_dir>/rex-task-<ts>-<pid>.md`，再向终端发送一行读取指令，避免 TUI 多行粘贴丢字或提前回车（无法获取临时目录时回退到括号粘贴 `\x1b[200~...\x1b[201~`）。
 

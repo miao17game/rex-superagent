@@ -57,7 +57,7 @@ async function main() {
       app.api(pathname, () => adapter('GET', pathname, {}), 'GET');
     }
     for (const pathname of ['/api/health', '/api/board', '/api/capture', '/api/stream']) app.api(pathname, data => adapter('GET', pathname, data), 'GET');
-    for (const pathname of ['/api/action', '/api/input', '/api/resize']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
+    for (const pathname of ['/api/action', '/api/input', '/api/resize', '/api/theme']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
     server = await app.run();
     close = async () => { backend.close?.(); await app.close(); };
   } else {

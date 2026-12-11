@@ -50,7 +50,7 @@
 | **人在回路自由接管** | 自动识别 `waiting_approval` 权限/信任弹窗，支持在面板内直接交互或 `approve` 放行，无需杀掉重试即可无缝接管 |
 | **完成契约（`done_file`）** | 通过 `--auto-done` 附加 `[Completion Contract]` 并配合后台 `watch` 异步唤醒，确保多 Agent 协作链条在构建、测试与后台任务彻底结束后再推进 |
 | **高自由度工作流定制** | 在 IDE 插件环境中自动以 `--detached` 静默托管，纯 CLI 调度时默认开可见 Tab/分屏；支持随时增删自定义 Agent 与切换宿主 |
-| **受管会话安全隔离** | 严格限定 `<前缀> - <主题>` 受管命名边界，默认永不触碰、复用或关闭用户自己的个人终端 Tab |
+| **受控会话安全隔离** | 严格限定 `<前缀> - <主题>` 受控命名边界，默认永不触碰、复用或关闭用户自己的个人终端 Tab |
 
 ---
 
@@ -124,7 +124,7 @@
 
 - **异步防假完成**：`spawn` 或 `send` 传入 `--auto-done` 时，控制器会在 Prompt 末尾附加 `[Completion Contract]` 并分配独立 `done_file`。后台执行 `watch <block_id> --done-file <path> --json` 直到子代理彻底跑完测试和后台进程并落盘标记文件才唤醒主代理，同时若检测到 `waiting_approval` 会立即提前返回。
 - **Git 工作区零污染**：完成标记文件和长 Prompt（包含换行或长度 `>= 200` 字符）交接文件统一写入被 `.gitignore` 忽略的目录（按 `.tmp > .temp > logs > tmp > temp` 顺序探测）。若目标 Git 仓库中上述目录均未被忽略，脚本会主动报错提醒，绝不静默制造未跟踪文件。
-- **状态同步与看板交互**：`subagent_ctl.py` 与 UI 面板共同维护 `~/.local/state/rex-superagent/registry.json`（通过 `fcntl.flock` + `os.replace` 原子写入），支持在「当前对话 / 受管 / 全部」三种视图间切换、开关「已退出」任务显示，并支持相对宿主样式变量的 `fontSize` / `lineHeight` 独立偏移调节。
+- **状态同步与看板交互**：`subagent_ctl.py` 与 UI 面板共同维护 `~/.local/state/rex-superagent/registry.json`（通过 `fcntl.flock` + `os.replace` 原子写入），支持在「当前对话 / 受控 / 全部」三种视图间切换、开关「已退出」任务显示，并支持相对宿主样式变量的 `fontSize` / `lineHeight` 独立偏移调节。
 
 ---
 
@@ -204,11 +204,11 @@ pnpm dev:ui
 ```sh
 CTL=~/.agents/skills/rex-superagent/scripts/subagent_ctl.py
 
-# 查询当前生效的 Agent 路由配置与受管子代理列表
+# 查询当前生效的 Agent 路由配置与受控子代理列表
 python3 "$CTL" agents --json
 python3 "$CTL" list --json
 
-# 启动后台受管子代理并附加完成契约（IDE 宿主插件模式下推荐 --detached）
+# 启动后台受控子代理并附加完成契约（IDE 宿主插件模式下推荐 --detached）
 python3 "$CTL" spawn --agent codex --cwd /path/to/repo --topic DeepAudit \
   --detached --wait-ready --auto-done --task "排查并发竞态并补齐单测" --json
 

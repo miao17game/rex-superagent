@@ -335,5 +335,36 @@ class AgentConfigTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
+    def test_spawn_preseeds_host_theme_from_cache(self):
+        theme_path = self.root / "state" / "host-theme.json"
+        theme_path.parent.mkdir(parents=True, exist_ok=True)
+        theme_payload = {
+            "scheme": "light",
+            "foreground": "#4f3829",
+            "background": "#f9f5d7",
+            "cursor": "#c35e0a",
+            "palette": [f"{i}=#112233" for i in range(16)],
+        }
+        theme_path.write_text(json.dumps({
+            "version": 1,
+            "default": {**theme_payload, "background": "#ffffff"},
+            "hosts": {"opencode": {**theme_payload, "background": "#fbf1c7"}},
+            "conversations": {"conv-123": theme_payload},
+        }), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"REX_SUPERAGENT_THEME_PATH": str(theme_path)}):
+            args = controller.build_parser().parse_args([
+                "spawn", "--agent", "codex", "--cwd", str(self.root), "--topic", "Theme Preseed", "--conv-id", "conv-123", "--detached", "--json",
+            ])
+            output = io.StringIO()
+            with mock.patch.object(controller, "resolve_or_create_session", return_value={"session_id": "session:test", "source": "explicit"}), \
+                    mock.patch.object(controller, "run_rex_json", return_value={"block_id": "block:test"}) as rex_call, \
+                    mock.patch.object(controller, "record_block_event_safe"), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(controller.cmd_spawn(args), 0)
+            payload = json.loads(rex_call.call_args[0][0][-1])
+            self.assertEqual(payload["options"]["theme"]["background"], "#f9f5d7")
+            self.assertEqual(len(payload["options"]["theme"]["palette"]), 16)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,7 @@ const API = {
   stream: '/api/stream',
   input: '/api/input',
   resize: '/api/resize',
+  theme: '/api/theme',
 };
 
 const $ = (id) => document.getElementById(id);
@@ -196,9 +197,6 @@ const I18N = {
     badgeOffline: (label) => `${label} · Offline`,
     hintApproval: 'Approval prompt detected — interact directly in the terminal below',
     hintExited: 'Process exited (read-only snapshot)',
-    hintInteractive: 'Click terminal to type / arrow keys / paste / Ctrl+C',
-    doneWritten: 'done written',
-    doneWaiting: 'waiting for done',
     exitedNoOutput: 'Process exited (no captured output)',
     exitedWithCode: (code) => `Exited (code ${code})`,
     retryingConnection: (msg) => `Retrying: ${msg}`,
@@ -216,7 +214,7 @@ const I18N = {
   zh: {
     scopeAria: '任务范围',
     scopeConv: '当前对话',
-    scopeManaged: '受管',
+    scopeManaged: '受控',
     scopeAll: '全部',
     refresh: '刷新',
     settings: '设置',
@@ -238,7 +236,7 @@ const I18N = {
     exitedToggleTitle: '切换是否显示已退出的任务',
     emptyConvTitle: '当前对话还没有子任务',
     emptyConvBody: '用 rex-superagent 派发子代理后，这里会直接显示可交互终端。',
-    viewManaged: '查看受管',
+    viewManaged: '查看受控',
     viewAll: '查看全部',
     retry: '重试',
     cardsAria: '子代理任务',
@@ -276,7 +274,7 @@ const I18N = {
     hiddenExitedBody: (n) => `当前有 ${n} 个已退出任务（默认隐藏）。`,
     showExitedBtn: (n) => `显示已退出 (${n})`,
     noMatchingSubagents: '没有匹配的子代理',
-    noMatchingManagedBody: '受管范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。',
+    noMatchingManagedBody: '受控范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。',
     noMatchingAllBody: '当前没有发现任何带 agent 的活跃 block。',
     waitingTerminalOutput: '等待终端输出…',
     terminalLoadFailed: (msg) => `终端引擎加载失败：${msg}`,
@@ -289,9 +287,6 @@ const I18N = {
     badgeOffline: (label) => `${label} · 离线`,
     hintApproval: '检测到审批确认 — 请直接在下方终端中按提示操作',
     hintExited: '该进程已退出（只读快照）',
-    hintInteractive: '点击终端可直接键入 / 方向键 / 粘贴 / Ctrl+C',
-    doneWritten: 'done 已写入',
-    doneWaiting: 'done 等待中',
     exitedNoOutput: '该进程已退出（无历史输出）',
     exitedWithCode: (code) => `已退出 (code ${code})`,
     retryingConnection: (msg) => `连接重试：${msg}`,
@@ -365,7 +360,7 @@ const state = {
   focusFallbackTried: false,
   etag: '',
   agents: [],
-  counts: { conv: 0, managed: 0, all: 0 },
+  counts: { conv: 0, managed: 0, all: 0, activeConv: 0, activeManaged: 0 },
   selectedId: '',
   selected: null,
   selectedStale: false,
@@ -385,6 +380,14 @@ const state = {
   lastResizeKey: '',
   resizeTimer: 0,
   resizeGen: 0,
+  themeTimer: 0,
+  themeGen: 0,
+  lastHostThemeKey: '',
+  lastBlockThemeKey: '',
+  hostScheme: '',
+  hostThemeManaged: false,
+  hostName: '',
+  homeDir: '',
   reenterAt: 0,
   reenterPromise: null,
   hostCollapsed: false,
@@ -496,6 +499,17 @@ function clockTime(v) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function formatCwd(cwd, homeDir = state.homeDir) {
+  const raw = String(cwd || '');
+  if (!raw) return '';
+  const home = String(homeDir || '').trim().replace(/[\\/]+$/, '');
+  if (!home) return raw;
+  if (raw === home) return '~';
+  if (raw.startsWith(`${home}/`)) return `~/${raw.slice(home.length + 1)}`;
+  if (raw.startsWith(`${home}\\`)) return `~\\${raw.slice(home.length + 1)}`;
+  return raw;
+}
+
 function toast(message, kind = '') {
   const el = $('toast');
   el.textContent = message;
@@ -548,16 +562,35 @@ function resolveCssColor(expr, baseHex = '') {
   return { hex: `#${toHex(r)}${toHex(g)}${toHex(b)}`, r, g, b };
 }
 
+const ANSI_PALETTE_KEYS = [
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
+];
+
+function hasResolvedHostTheme() {
+  if (document.documentElement.style.getPropertyValue('--background').trim()) return true;
+  return !window.sidecar && !state.hostThemeManaged;
+}
+
+function getHostName() {
+  if (state.hostName) return state.hostName;
+  if (window.sidecar) return 'antigravity';
+  if (state.hostThemeManaged) return 'opencode';
+  return 'standalone';
+}
+
 function buildTerminalTheme() {
   const bg = resolveCssColor('var(--rx-bg, #fafafa)');
-  const termBg = resolveCssColor('var(--term-bg, var(--rx-card, #ffffff))', bg.hex);
+  const termBg = resolveCssColor('var(--term-bg, var(--rx-bg, #fafafa))', bg.hex);
   const termFg = resolveCssColor('var(--term-fg, var(--rx-fg, #1d1f21))', termBg.hex);
   const mutedFg = resolveCssColor('var(--rx-muted-fg, #5d676f)', termBg.hex);
   const primary = resolveCssColor('var(--rx-primary, #0a66c2)', termBg.hex);
   const primaryFg = resolveCssColor('var(--rx-primary-fg, #ffffff)', primary.hex);
 
-  const lum = (0.2126 * termBg.r + 0.7152 * termBg.g + 0.0722 * termBg.b) / 255;
-  const isDark = lum < 0.45;
+  const scheme = (state.hostScheme === 'light' || state.hostScheme === 'dark')
+    ? state.hostScheme
+    : ((0.2126 * termBg.r + 0.7152 * termBg.g + 0.0722 * termBg.b) / 255 < 0.45 ? 'dark' : 'light');
+  const isDark = scheme === 'dark';
 
   const palette = isDark
     ? {
@@ -587,7 +620,7 @@ function buildTerminalTheme() {
         magenta: '#8250df',
         cyan: '#0e7490',
         white: mutedFg.hex,
-        brightBlack: '#6e7781',
+        brightBlack: mutedFg.hex,
         brightRed: '#a40e26',
         brightGreen: '#116329',
         brightYellow: '#7d4e00',
@@ -606,7 +639,15 @@ function buildTerminalTheme() {
     ...palette,
   };
 
-  return { theme, scheme: isDark ? 'dark' : 'light' };
+  const rexTheme = {
+    scheme,
+    foreground: theme.foreground,
+    background: theme.background,
+    cursor: theme.cursor,
+    palette: ANSI_PALETTE_KEYS.map((key, idx) => `${idx}=${theme[key]}`),
+  };
+
+  return { theme, scheme, rexTheme };
 }
 
 const measureCanvas = document.createElement('canvas');
@@ -739,9 +780,54 @@ function installLineHeightPatch(term) {
   };
 }
 
+function scheduleSyncRexTheme(delayMs = 80) {
+  clearTimeout(state.themeTimer);
+  state.themeTimer = setTimeout(() => {
+    void syncRexTheme();
+  }, Math.max(0, delayMs));
+}
+
+async function syncRexTheme({ force = false } = {}) {
+  if (!hasResolvedHostTheme()) return { skipped: true };
+  const agent = state.selected;
+  const hasLiveTarget = !!(agent && agent.alive && agent.status !== 'exited');
+  if (!hasLiveTarget && getHostName() === 'standalone') return { skipped: true };
+
+  const { rexTheme } = buildTerminalTheme();
+  const host = getHostName();
+  const conversationId = getConversationId();
+  const hostKey = JSON.stringify({ host, conversationId, rexTheme });
+  const blockKey = hasLiveTarget ? `${agent.blockId}:${JSON.stringify(rexTheme)}` : '';
+
+  if (!force && hostKey === state.lastHostThemeKey && (!blockKey || blockKey === state.lastBlockThemeKey)) {
+    return { skipped: true };
+  }
+
+  const targetBlockId = hasLiveTarget ? agent.blockId : '';
+  const themeGen = ++state.themeGen;
+  try {
+    const res = await postJson(API.theme, {
+      conversationId,
+      host,
+      theme: rexTheme,
+      ...(hasLiveTarget ? { blockId: targetBlockId, sessionId: agent.sessionId || '' } : {}),
+    });
+    if (themeGen !== state.themeGen) return res;
+    if (res?.saved) state.lastHostThemeKey = hostKey;
+    if (hasLiveTarget && state.selectedId === targetBlockId) {
+      if (res?.applied) state.lastBlockThemeKey = blockKey;
+      else state.lastBlockThemeKey = '';
+    }
+    return res;
+  } catch {
+    return null;
+  }
+}
+
 function applyTerminalTheme() {
   const typo = readTerminalTypography();
   renderSettingsControls(typo);
+  scheduleSyncRexTheme();
   const term = state.term;
   if (!term) return;
   const { theme } = buildTerminalTheme();
@@ -777,15 +863,17 @@ function applyTerminalTheme() {
 function syncScheme() {
   const root = document.documentElement;
   const hostBg = root.style.getPropertyValue('--background').trim();
-  const explicitTheme = root.dataset.theme;
-  if (!hostBg && explicitTheme !== 'light' && explicitTheme !== 'dark' && matchMedia('(prefers-color-scheme: dark)').matches) {
-    root.dataset.theme = 'dark';
+  const explicitTheme = state.hostScheme === 'light' || state.hostScheme === 'dark' ? state.hostScheme : '';
+  if (explicitTheme) {
+    if (root.dataset.theme !== explicitTheme) root.dataset.theme = explicitTheme;
   } else if (hostBg) {
     const bg = resolveCssColor('var(--background, #fafafa)');
     const lum = (0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b) / 255;
     const scheme = lum < 0.45 ? 'dark' : 'light';
     if (root.dataset.theme !== scheme) root.dataset.theme = scheme;
-  } else if (explicitTheme !== 'light' && explicitTheme !== 'dark') {
+  } else if (matchMedia('(prefers-color-scheme: dark)').matches) {
+    if (root.dataset.theme !== 'dark') root.dataset.theme = 'dark';
+  } else if (root.dataset.theme !== 'light') {
     root.dataset.theme = 'light';
   }
   applyTerminalTheme();
@@ -839,6 +927,10 @@ function applyHostLocale(rawLocale) {
 
 function applyHostContext(payload) {
   if (!payload || typeof payload !== 'object') return;
+  if (typeof payload.host === 'string' && payload.host.trim()) {
+    state.hostName = payload.host.trim();
+  }
+  state.hostThemeManaged = true;
   applyHostLocale(payload.locale);
   const nextConv = typeof payload.conversationId === 'string' ? payload.conversationId : '';
   const nextBlockId = typeof payload.blockId === 'string' ? payload.blockId : '';
@@ -872,8 +964,10 @@ function applyHostContext(payload) {
 }
 
 function applyThemeChange(payload) {
-  const scheme = payload?.scheme;
+  state.hostThemeManaged = true;
+  const scheme = payload?.scheme ?? payload?.themeType;
   if (scheme === 'light' || scheme === 'dark') {
+    state.hostScheme = scheme;
     document.documentElement.dataset.theme = scheme;
   }
   for (const [key, value] of Object.entries(payload?.cssVariables || {})) {
@@ -892,6 +986,10 @@ window.addEventListener('message', (event) => {
     if (!window.sidecar && (event.source === window || event.source === window.parent)) {
       applyThemeChange(event.data.payload);
       return;
+    }
+    const agyScheme = event.data?.payload?.scheme ?? event.data?.payload?.themeType;
+    if (agyScheme === 'light' || agyScheme === 'dark') {
+      state.hostScheme = agyScheme;
     }
     requestAnimationFrame(syncScheme);
   } else if (event.data?.type === 'rex-host-context') {
@@ -1099,14 +1197,18 @@ async function syncTerminalSize({ force = false, claim = true, rehydrateOnChange
   const cell = term.renderer.getMetrics();
   const cellWidthPx = cell.width;
   const cellHeightPx = cell.height;
-  const { theme, scheme } = buildTerminalTheme();
-  const key = `${agent.blockId}:${columns}x${rows}:${cellWidthPx}x${cellHeightPx}:${scheme}:${theme.background}:${theme.foreground}:${theme.cursor}`;
+  const { rexTheme, scheme } = buildTerminalTheme();
+  const hostThemeReady = hasResolvedHostTheme();
+  const themeSig = hostThemeReady ? JSON.stringify(rexTheme) : '';
+  const key = `${agent.blockId}:${columns}x${rows}:${cellWidthPx}x${cellHeightPx}:${scheme}:${themeSig}`;
   const sizeMismatch = !!(state.lastSourceCols && state.lastSourceCols !== columns);
   if (!force && !sizeMismatch && key === state.lastResizeKey) return { skipped: true };
   state.lastResizeKey = key;
 
   const targetBlockId = agent.blockId;
   const resizeGen = ++state.resizeGen;
+  const hostName = getHostName();
+  const conversationId = getConversationId();
   try {
     const res = await postJson(API.resize, {
       blockId: targetBlockId,
@@ -1116,17 +1218,18 @@ async function syncTerminalSize({ force = false, claim = true, rehydrateOnChange
       cellWidthPx,
       cellHeightPx,
       claim,
-      theme: {
-        scheme,
-        foreground: theme.foreground,
-        background: theme.background,
-        cursor: theme.cursor,
-      },
+      ...(hostThemeReady ? { conversationId, host: hostName, theme: rexTheme } : {}),
     });
     if (state.selectedId !== targetBlockId || resizeGen !== state.resizeGen) return res;
     if (!res?.applied) {
       if (state.lastResizeKey === key) state.lastResizeKey = '';
       return res;
+    }
+    if (hostThemeReady && res?.themeApplied) {
+      state.lastBlockThemeKey = `${targetBlockId}:${themeSig}`;
+      if (res?.themeSaved) state.lastHostThemeKey = JSON.stringify({ host: hostName, conversationId, rexTheme });
+    } else if (hostThemeReady && res?.themeApplied === false) {
+      if (state.lastResizeKey === key) state.lastResizeKey = '';
     }
     state.lastOwner = res.owner || '';
     state.lastSourceCols = columns;
@@ -1430,12 +1533,8 @@ function setTerminalViewport(term, offset) {
 function renderStreamStatus(owner, sourceCols, capturedAt) {
   if (capturedAt) state.streamUpdatedAt = capturedAt;
   const bits = [];
-  if (state.term?.cols) {
-    bits.push(
-      owner && sourceCols && sourceCols !== state.term.cols
-        ? t('desktopCols', state.term.cols, sourceCols)
-        : `${state.term.cols}c`,
-    );
+  if (owner && sourceCols && state.term?.cols && sourceCols !== state.term.cols) {
+    bits.push(t('desktopCols', state.term.cols, sourceCols));
   }
   bits.push(t('liveWord'));
   const ts = capturedAt || state.streamUpdatedAt;
@@ -1446,12 +1545,8 @@ function renderStreamStatus(owner, sourceCols, capturedAt) {
 function renderCaptureFallbackStatus() {
   const cols = state.term?.cols || state.lastCols;
   const bits = [];
-  if (cols) {
-    bits.push(
-      state.lastOwner && state.lastSourceCols && state.lastSourceCols !== cols
-        ? t('desktopCols', cols, state.lastSourceCols)
-        : `${cols}c`,
-    );
+  if (state.lastOwner && state.lastSourceCols && cols && state.lastSourceCols !== cols) {
+    bits.push(t('desktopCols', cols, state.lastSourceCols));
   }
   if (state.captureLineCount) bits.push(t('linesCount', state.captureLineCount));
   if (clockTime(state.captureAt)) bits.push(clockTime(state.captureAt));
@@ -1549,10 +1644,15 @@ async function pollBoard(force = false) {
     if (typeof data.hostLocale === 'string' && data.hostLocale.trim()) {
       applyHostLocale(data.hostLocale);
     }
+    if (typeof data.homeDir === 'string') {
+      state.homeDir = data.homeDir;
+    }
     state.counts = {
       conv: Number(data.counts?.conv) || 0,
       managed: Number(data.counts?.managed) || 0,
       all: Number(data.counts?.all) || 0,
+      activeConv: Number(data.counts?.activeConv ?? data.counts?.conv) || 0,
+      activeManaged: Number(data.counts?.activeManaged ?? data.counts?.managed) || 0,
     };
     state.agents = Array.isArray(data.agents) ? data.agents : [];
     if (state.autoManagedFallback && !state.userLockedScope && state.scope === 'managed' && getConversationId() && state.counts.conv > 0) {
@@ -1634,10 +1734,12 @@ function renderTaskList() {
 }
 
 function renderCounts(visible) {
-  $('count-conv').textContent = String(state.counts.conv);
-  $('count-managed').textContent = String(state.counts.managed);
+  const convCount = state.showExited ? state.counts.conv : state.counts.activeConv;
+  const managedCount = state.showExited ? state.counts.managed : state.counts.activeManaged;
+  $('count-conv').textContent = String(convCount);
+  $('count-managed').textContent = String(managedCount);
   $('count-all').textContent = String(state.counts.all);
-  $('empty-count-managed').textContent = String(state.counts.managed);
+  $('empty-count-managed').textContent = String(managedCount);
   $('empty-count-all').textContent = String(state.counts.all);
   for (const btn of document.querySelectorAll('.scope-btn')) {
     btn.setAttribute('aria-pressed', btn.dataset.scope === state.scope ? 'true' : 'false');
@@ -1647,6 +1749,8 @@ function renderCounts(visible) {
   $('list-meta').textContent = visibleCount ? t('listCount', visibleCount) : '';
   $('show-exited').checked = state.showExited;
   $('show-exited-label').textContent = t('exitedLabel', exitedCount);
+  const showExitedToggle = state.scope !== 'all' && exitedCount > 0;
+  $('show-exited').closest('.exited-toggle')?.classList.toggle('hidden', !showExitedToggle);
 }
 
 function doneMark() {
@@ -1704,10 +1808,11 @@ function buildCard(agent) {
   st.textContent = info.label;
   foot.appendChild(st);
   if (agent.cwd) {
+    const displayCwd = formatCwd(agent.cwd);
     const cwd = document.createElement('span');
     cwd.className = 'card-cwd';
-    cwd.textContent = agent.cwd.split('/').filter(Boolean).pop() || agent.cwd;
-    cwd.title = agent.cwd;
+    cwd.textContent = displayCwd === '~' ? '~' : (displayCwd.split(/[\\/]/).filter(Boolean).pop() || displayCwd);
+    cwd.title = displayCwd;
     foot.appendChild(cwd);
   }
   const time = document.createElement('span');
@@ -1729,7 +1834,7 @@ function renderCards(visible) {
         a.agentType,
         agentLabel(a),
         agentTask(a),
-        a.cwd,
+        formatCwd(a.cwd),
         a.doneDetected ? '1' : '0',
       ].join('\u0001'),
     )
@@ -1880,6 +1985,7 @@ async function selectAgent(blockId, { auto = false } = {}) {
   state.lastSourceCols = 0;
   state.lastOwner = '';
   state.lastResizeKey = '';
+  state.lastBlockThemeKey = '';
   state.lastCapture = null;
   state.pendingPaint = null;
   state.captureAt = 0;
@@ -2016,14 +2122,16 @@ function renderDetail() {
   $('detail-label').textContent = agentLabel(agent);
   $('detail-agent').textContent = agent.agentType || '';
   $('detail-agent').classList.toggle('hidden', !agent.agentType);
-  $('meta-cwd').textContent = agent.cwd || '';
+  const displayCwd = formatCwd(agent.cwd);
+  $('meta-cwd').textContent = displayCwd;
   $('meta-cwd').title = agent.cwd || '';
-  renderDone(agent);
 
+  const detailHead = $('detail-head') || document.querySelector('.detail-head');
   const panel = document.querySelector('.terminal-panel');
   const waiting = agent.status === 'waiting_approval';
   const gone = agent.status === 'exited' || !agent.alive;
-  panel.classList.toggle('is-waiting', waiting);
+  detailHead?.classList?.toggle('is-waiting', waiting);
+  panel?.classList?.toggle('is-waiting', waiting);
 
   const hint = $('term-hint');
   hint.className = 'term-hint';
@@ -2034,32 +2142,9 @@ function renderDetail() {
     hint.textContent = t('hintExited');
     hint.classList.add('readonly');
   } else {
-    hint.textContent = t('hintInteractive');
+    hint.textContent = '';
+    hint.classList.add('hidden');
   }
-}
-
-function renderDone(agent) {
-  const cell = $('meta-done');
-  cell.replaceChildren();
-  cell.className = 'done-cell';
-  const path = agent.doneFile || '';
-  if (!path) {
-    cell.classList.add('none');
-    return;
-  }
-  if (agent.doneDetected) {
-    cell.classList.add('ok');
-    cell.appendChild(doneMark());
-    const text = document.createElement('span');
-    text.textContent = t('doneWritten');
-    cell.appendChild(text);
-  } else {
-    cell.classList.add('missing');
-    const text = document.createElement('span');
-    text.textContent = t('doneWaiting');
-    cell.appendChild(text);
-  }
-  cell.title = path;
 }
 
 /* ------------------------------------------------------------------ */

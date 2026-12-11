@@ -66,8 +66,8 @@
   --r-4: 14px;
   --topbar-h: 40px;
   --list-w: 300px;
-  /* Fallback terminal surface; overwritten from the capture's own colors. */
-  --term-bg: var(--rx-card);
+  /* Terminal surface derives from host background (--rx-bg) so light themes keep their host tint instead of card whiteness. */
+  --term-bg: var(--rx-bg);
   --term-fg: var(--rx-fg);
 }
 :root[data-theme="dark"] {
@@ -618,10 +618,34 @@ button { cursor: pointer; }
 .detail-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .detail-head {
   flex: none;
-  padding: 10px 12px 8px;
+  padding: 10px 14px 8px;
   border-bottom: 1px solid var(--rx-line);
 }
-.detail-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.detail-head.is-waiting {
+  border-bottom-color: var(--rx-warning-line);
+  background: var(--rx-warning-fill);
+}
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.detail-title-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.detail-autoscroll {
+  flex: none;
+  margin-left: auto;
+  color: var(--rx-muted-fg);
+}
+.detail-autoscroll:hover { color: var(--rx-fg); }
 .detail-label {
   margin: 0;
   min-width: 0;
@@ -632,7 +656,9 @@ button { cursor: pointer; }
 .meta-compact {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 4px 12px;
+  flex-wrap: wrap;
   margin-top: 4px;
   min-width: 0;
   font-size: var(--rx-xs);
@@ -640,51 +666,38 @@ button { cursor: pointer; }
 }
 .meta-cwd {
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--rx-mono);
   font-size: var(--rx-2xs);
 }
+.detail-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
 .mono { font-family: var(--rx-mono); font-size: var(--rx-2xs); }
-.done-cell { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: var(--rx-2xs); }
-.done-cell.ok { color: var(--rx-success); }
-.done-cell.missing { color: var(--rx-faint); }
-.done-cell.none { display: none; }
 
 /* Terminal */
 .terminal-panel {
   position: relative;
   flex: 1 1 auto;
-  min-height: 160px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  margin: 12px 16px 16px;
-  border: 1px solid var(--rx-card-line);
-  border-radius: var(--r-4);
+  margin: 0;
+  border: 0;
+  border-radius: 0;
   background: var(--term-bg);
   color: var(--term-fg);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  box-shadow: none;
   overflow: hidden;
-}
-:root[data-theme="dark"] .terminal-panel {
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-}
-.terminal-panel.is-waiting {
-  border-color: var(--rx-warning-line);
-}
-.terminal-panel.is-waiting .terminal-toolbar {
-  border-bottom-color: var(--rx-warning-line);
-  background: var(--rx-warning-fill);
-}
-.terminal-toolbar {
-  flex: none;
-  display: flex; align-items: center; gap: 8px;
-  height: 32px; padding: 0 12px;
-  border-bottom: 1px solid var(--rx-line);
-  background: var(--rx-field);
-  color: var(--rx-fg-2);
 }
 .term-hint {
   min-width: 0;
@@ -707,7 +720,7 @@ button { cursor: pointer; }
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  padding: 8px 10px 10px;
+  padding: 10px 14px 12px;
   font-family: var(--rx-mono);
   background: var(--term-bg);
   cursor: text;
@@ -719,7 +732,7 @@ button { cursor: pointer; }
   overflow: hidden;
 }
 .terminal-empty {
-  position: absolute; inset: 32px 0 0 0;
+  position: absolute; inset: 0;
   display: flex; align-items: center; justify-content: center;
   color: var(--rx-muted-fg);
   font-family: var(--rx-font);
@@ -888,9 +901,7 @@ button { cursor: pointer; }
 .mode-aux .meta-grid { grid-template-columns: minmax(0, 1fr); }
 .mode-aux .meta-item.wide { grid-column: auto; }
 .mode-aux .meta-item.optional { display: none; }
-.mode-aux .terminal-panel { margin: 10px 12px 12px; border-radius: var(--r-3); }
-.mode-aux .terminal-toolbar { padding: 0 12px; }
-.mode-aux .terminal-host { padding: 6px 8px 8px; }
+.mode-aux .terminal-host { padding: 8px 12px 10px; }
 .mode-aux .empty { padding: 12px 12px 8px; }
 .mode-aux .empty-icon { width: 28px; height: 28px; margin: 0; }
 /* With nothing to show, the list's empty state is the whole pane. */
@@ -903,9 +914,7 @@ button { cursor: pointer; }
 
 /* Base (before app.js sets a mode): sidebar layout, so /full never flashes
    the aux strip. `/` corrects to aux on the first script tick. */
-.detail-head { padding: 12px 16px 8px; }
-.mode-sidebar .terminal-panel { margin: 12px 16px 16px; }
-.mode-sidebar .terminal-toolbar { padding: 0 14px; }
+.detail-head { padding: 10px 14px 8px; }
 
 @media (max-width: 780px) {
   .meta-grid { grid-template-columns: minmax(0, 1fr); }
@@ -931,9 +940,7 @@ button { cursor: pointer; }
   .app:not(.mode-aux) .card { flex: 0 0 240px; width: 240px; max-width: 240px; min-width: 0; }
   .app:not(.mode-aux) .card-task { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .app:not(.mode-aux) .detail-head { padding: 10px 12px 8px; }
-  .app:not(.mode-aux) .terminal-panel { margin: 10px 12px 12px; border-radius: var(--r-3); }
-  .app:not(.mode-aux) .terminal-toolbar { padding: 0 12px; }
-  .app:not(.mode-aux) .terminal-host { padding: 6px 8px 8px; }
+  .app:not(.mode-aux) .terminal-host { padding: 8px 12px 10px; }
   .app:not(.mode-aux).no-tasks .workspace { grid-template-rows: minmax(0, 1fr); }
   .app:not(.mode-aux).no-tasks .sidebar { max-height: none; }
   .app:not(.mode-aux).no-tasks:not(.has-hidden-exited) .sidebar-head { display: none; }

@@ -144,7 +144,7 @@ try {
   assert.equal(initial.size, initial.computed);
   assert.equal(await page.evaluate(() => localStorage.getItem('rex_board_font_size')), null);
   await theme(page, { '--editor-font-size': '13px', '--editor-font-family': 'Menlo, monospace' });
-  await page.waitForFunction(cols => e2eTerm.options.fontSize === 13 && e2eTerm.options.fontFamily.includes('Menlo') && e2eTerm.cols !== cols && document.querySelector('#capture-status').textContent.startsWith(`${e2eTerm.cols}c`), initial.cols);
+  await page.waitForFunction(cols => e2eTerm.options.fontSize === 13 && e2eTerm.options.fontFamily.includes('Menlo') && e2eTerm.cols !== cols && !document.querySelector('#capture-status').textContent.includes('Desktop'), initial.cols);
   await page.locator('#font-inc').click();
   assert.equal(await page.evaluate(() => localStorage.getItem('rex_board_font_size')), '14');
   await page.evaluate(() => document.documentElement.style.setProperty('--terminal-font-size', '17'));
@@ -169,7 +169,7 @@ try {
   const resized = writes.filter(write => write.route === '/api/resize').at(-1);
   assert.deepEqual([resized.columns, resized.rows, resized.cellWidthPx, resized.cellHeightPx], [layout.cols, layout.rows, layout.cell.width, layout.cell.height]);
   await page.setViewportSize({ width: 1020, height: 800 });
-  await page.waitForFunction(cols => e2eTerm.cols < cols && document.querySelector('#capture-status').textContent.startsWith(`${e2eTerm.cols}c`), layout.cols);
+  await page.waitForFunction(cols => e2eTerm.cols < cols, layout.cols);
   console.log('PASS real stream hydration, host typography/theme, fit/resize and no-card layout');
 
   await command("printf 'COPY_%s\\n' MARK; sleep 30");

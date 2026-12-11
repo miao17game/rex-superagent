@@ -57,6 +57,7 @@ function buildInjectScript(slot: WindowSlot): string {
   const hostPayload = {
     type: "rex-host-context",
     payload: {
+      host: "opencode",
       conversationId: slot.conversationId,
       ...(slot.locale ? { locale: slot.locale } : {}),
       ...(slot.focusBlockId ? { blockId: slot.focusBlockId } : {}),

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { access, readFile, readdir, stat } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -70,6 +70,7 @@ const safePathJoin = createInertAwareJoin();
 const safeEnv = () => (typeof process !== 'undefined' && process.env ? process.env : {});
 export const SUBAGENT_CTL = safeEnv().REX_SUBAGENT_CTL || safePathJoin(os.homedir() || '', '.agents/skills/rex-superagent/scripts/subagent_ctl.py');
 export const REGISTRY_PATH = safeEnv().REX_SUPERAGENT_REGISTRY || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/registry.json');
+export const THEME_CACHE_PATH = safeEnv().REX_SUPERAGENT_THEME_PATH || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/host-theme.json');
 const CACHE_TTL = 3000;
 const MAX_BYTES = 256 * 1024;
 const MAX_LINES = 600;
@@ -392,7 +393,84 @@ function injectHostLocaleMeta(html, hostLocale) {
   return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `  ${tag}\n</head>`) : `${tag}\n${html}`;
 }
 
-export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, rexBin, execute = executeFile, loadRegistry = defaultRegistry, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
+export function normalizeThemePayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const hexRe = /^#[0-9a-f]{6}$/i;
+  const payload = {};
+  if (raw.scheme === 'light' || raw.scheme === 'dark') payload.scheme = raw.scheme;
+  for (const key of ['foreground', 'background', 'cursor']) {
+    if (typeof raw[key] === 'string' && hexRe.test(raw[key].trim())) {
+      payload[key] = raw[key].trim().toLowerCase();
+    }
+  }
+  if (Array.isArray(raw.palette) && raw.palette.length > 0) {
+    const slots = new Map();
+    for (const entry of raw.palette) {
+      if (typeof entry !== 'string') return null;
+      const match = entry.trim().match(/^(\d{1,3})=#?([0-9a-f]{6})$/i);
+      if (!match) return null;
+      const idx = Number(match[1]);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 255 || slots.has(idx)) return null;
+      slots.set(idx, `#${match[2].toLowerCase()}`);
+    }
+    if (slots.size) {
+      payload.palette = [...slots.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([idx, hex]) => `${idx}=${hex}`);
+    }
+  }
+  return Object.keys(payload).length ? payload : null;
+}
+
+async function persistHostThemeSnapshot(themePath, { host = '', conversationId = '', theme }) {
+  if (!themePath || !theme) return false;
+  let current = { version: 1, default: null, hosts: {}, conversations: {} };
+  try {
+    const raw = JSON.parse(await readFile(expandHome(themePath), 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      current = {
+        version: 1,
+        default: raw.default || null,
+        hosts: raw.hosts && typeof raw.hosts === 'object' && !Array.isArray(raw.hosts) ? raw.hosts : {},
+        conversations: raw.conversations && typeof raw.conversations === 'object' && !Array.isArray(raw.conversations) ? raw.conversations : {},
+      };
+    }
+  } catch {}
+
+  const entry = { ...theme, updated_at: Date.now() };
+  current.default = entry;
+  const normalizedHost = typeof host === 'string' ? host.trim().toLowerCase() : '';
+  if (normalizedHost === 'opencode' || normalizedHost === 'antigravity') {
+    current.hosts[normalizedHost] = entry;
+  }
+  const convId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (convId) {
+    current.conversations[convId] = entry;
+    const convEntries = Object.entries(current.conversations);
+    if (convEntries.length > 64) {
+      convEntries.sort((a, b) => (Number(b[1]?.updated_at) || 0) - (Number(a[1]?.updated_at) || 0));
+      current.conversations = Object.fromEntries(convEntries.slice(0, 64));
+    }
+  }
+
+  const resolved = expandHome(themePath);
+  const dir = path.dirname(resolved);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.host-theme.${process.pid}.${Date.now()}.tmp`);
+  await writeFile(tmpPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
+  await rename(tmpPath, resolved);
+  return true;
+}
+
+export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
+  const resolvedThemePath = themePath !== undefined ? themePath : (execute === executeFile ? THEME_CACHE_PATH : null);
+  let themeWriteChain = Promise.resolve();
+  const saveHostTheme = (entry) => {
+    if (!resolvedThemePath || !entry?.theme) return Promise.resolve(false);
+    const next = themeWriteChain.then(() => persistHostThemeSnapshot(resolvedThemePath, entry).catch(() => false));
+    themeWriteChain = next.catch(() => false);
+    return next;
+  };
   const binary = rexBin === undefined ? await resolveRexBin() : rexBin;
   const currentHostLocale = async () => {
     if (typeof getHostLocale !== 'function') return '';
@@ -579,12 +657,20 @@ export async function createBackend({ conversationId, getConversationId = () => 
       };
     }))).filter(Boolean).sort((left, right) => (right._sortTs - left._sortTs) || right.blockId.localeCompare(left.blockId)).map(({ _sortTs, ...agent }) => agent);
     const belongs = agent => !!currentConversation && agent.conversationId === currentConversation;
-    const counts = { conv: agents.filter(belongs).length, managed: agents.filter(agent => agent.managed).length, all: agents.filter(agent => agent.alive).length };
+    const isExited = agent => !agent.alive || agent.status === 'exited';
+    const counts = {
+      conv: agents.filter(belongs).length,
+      managed: agents.filter(agent => agent.managed).length,
+      all: agents.filter(agent => agent.alive).length,
+      activeConv: agents.filter(agent => belongs(agent) && !isExited(agent)).length,
+      activeManaged: agents.filter(agent => agent.managed && !isExited(agent)).length,
+    };
     const selected = agents.filter(agent => scope === 'conv' ? belongs(agent) : scope === 'managed' ? agent.managed : agent.alive);
     const hostLocale = await currentHostLocale();
-    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostLocale, counts, agents: selected })).digest('hex').slice(0, 24);
+    const homeDir = os.homedir?.() || '';
+    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostLocale, homeDir, counts, agents: selected })).digest('hex').slice(0, 24);
     if (data.etag === etag) return { unchanged: true, etag };
-    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), counts, updatedAt: Date.now(), agents: selected };
+    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
   }
 
   async function capture(data) {
@@ -723,21 +809,26 @@ export async function createBackend({ conversationId, getConversationId = () => 
       }
     }
 
-    if (!blockedByOther && data.theme && typeof data.theme === 'object' && !Array.isArray(data.theme)) {
-      const hexRe = /^#[0-9a-f]{6}$/i;
-      const themePayload = {};
-      if (data.theme.scheme === 'light' || data.theme.scheme === 'dark') themePayload.scheme = data.theme.scheme;
-      for (const key of ['foreground', 'background', 'cursor']) {
-        if (typeof data.theme[key] === 'string' && hexRe.test(data.theme[key])) {
-          themePayload[key] = data.theme[key];
-        }
-      }
-      if (Object.keys(themePayload).length) {
+    const themePayload = normalizeThemePayload(data.theme);
+    let themeSaved = false;
+    let themeApplied = false;
+    if (themePayload) {
+      themeSaved = await saveHostTheme({
+        host: data.host || '',
+        conversationId: data.conversationId || getConversationId() || '',
+        theme: themePayload,
+      });
+    }
+    if (!blockedByOther && themePayload) {
+      try {
         if (rpc && sessionId) {
-          await rpc.blockCall(sessionId, blockId, 'set_theme', themePayload).catch(() => null);
+          await rpc.blockCall(sessionId, blockId, 'set_theme', themePayload);
         } else {
-          await command(binary, ['block', 'call', ...scope, '-b', blockId, 'set_theme', JSON.stringify(themePayload)], sessionId).catch(() => null);
+          await command(binary, ['block', 'call', ...scope, '-b', blockId, 'set_theme', JSON.stringify(themePayload)], sessionId);
         }
+        themeApplied = true;
+      } catch {
+        themeApplied = false;
       }
     }
     return {
@@ -751,7 +842,43 @@ export async function createBackend({ conversationId, getConversationId = () => 
       claimed,
       sizeChanged: !!sizeChanged,
       applied: !blockedByOther,
+      ...(themePayload ? { themeSaved, themeApplied } : {}),
     };
+  }
+
+  async function theme(data) {
+    const themePayload = normalizeThemePayload(data.theme);
+    if (!themePayload) throw new HttpError(400, 'theme must contain valid theme fields');
+    const saved = await saveHostTheme({
+      host: data.host || '',
+      conversationId: data.conversationId || getConversationId() || '',
+      theme: themePayload,
+    });
+    if (!data.blockId) {
+      return { ok: true, saved, applied: false };
+    }
+    const { blockId, sessionId } = validateTarget(data);
+    const scope = sessionId ? ['-s', sessionId] : [];
+    const rpc = await getRpc();
+    const sizeInfo = rpc && sessionId
+      ? await rpc.blockCall(sessionId, blockId, 'size').catch(() => null)
+      : await rexJson(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
+    const myClientId = rpc?.getClientId?.() || '';
+    const owner = sizeInfo?.owner || null;
+    const canApply = !!sizeInfo && (!owner || (!!rpc && !!myClientId && owner === myClientId));
+    if (!canApply) {
+      return { ok: true, saved, applied: false, owner, reason: sizeInfo ? 'owned_by_other' : 'unavailable' };
+    }
+    try {
+      if (rpc && sessionId) {
+        await rpc.blockCall(sessionId, blockId, 'set_theme', themePayload);
+      } else {
+        await command(binary, ['block', 'call', ...scope, '-b', blockId, 'set_theme', JSON.stringify(themePayload)], sessionId);
+      }
+      return { ok: true, saved, applied: true, owner };
+    } catch (err) {
+      return { ok: true, saved, applied: false, owner, error: err?.message || 'set_theme failed' };
+    }
   }
 
   async function input(data) {
@@ -856,8 +983,8 @@ export async function createBackend({ conversationId, getConversationId = () => 
           }
         }
       } else {
-        const expectedMethod = ['/api/action', '/api/input', '/api/resize'].includes(pathname) ? 'POST' : 'GET';
-        if (!['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/action', '/api/input', '/api/resize'].includes(pathname)) throw new HttpError(404, 'Not Found');
+        const expectedMethod = ['/api/action', '/api/input', '/api/resize', '/api/theme'].includes(pathname) ? 'POST' : 'GET';
+        if (!['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/action', '/api/input', '/api/resize', '/api/theme'].includes(pathname)) throw new HttpError(404, 'Not Found');
         if (method !== expectedMethod) throw new HttpError(405, 'Method Not Allowed');
         let result;
         if (pathname === '/api/health') result = { ok: true, rexAvailable: !!binary, conversationId: getConversationId() || '' };
@@ -867,6 +994,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
         if (pathname === '/api/action') result = await action(data);
         if (pathname === '/api/input') result = await input(data);
         if (pathname === '/api/resize') result = await resize(data);
+        if (pathname === '/api/theme') result = await theme(data);
         const etagHeader = result.etag ? { ETag: `"${result.etag}"` } : {};
         const conditional = headers['if-none-match'];
         const matches = conditional && result.etag && conditional.split(',').some(value => ['*', `"${result.etag}"`, `W/"${result.etag}"`].includes(value.trim()));

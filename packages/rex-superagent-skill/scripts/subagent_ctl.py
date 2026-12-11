@@ -466,7 +466,100 @@ def normalize_path(path: str | None) -> str | None:
 REGISTRY_VERSION = 1
 REGISTRY_ENV_VAR = "REX_SUPERAGENT_REGISTRY"
 DEFAULT_REGISTRY_PATH = "~/.local/state/rex-superagent/registry.json"
+THEME_ENV_VAR = "REX_SUPERAGENT_THEME_PATH"
+DEFAULT_THEME_PATH = "~/.local/state/rex-superagent/host-theme.json"
 TASK_SUMMARY_LIMIT = 240
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_PALETTE_ENTRY_RE = re.compile(r"^(\d{1,3})=#?([0-9a-fA-F]{6})$")
+
+
+def resolve_theme_cache_path() -> str:
+    """Resolve the cached host theme snapshot path."""
+    raw = os.environ.get(THEME_ENV_VAR) or DEFAULT_THEME_PATH
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def _sanitize_theme_entry(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    theme: dict[str, Any] = {}
+    scheme = raw.get("scheme")
+    if scheme in ("light", "dark"):
+        theme["scheme"] = scheme
+    for key in ("foreground", "background", "cursor"):
+        val = raw.get(key)
+        if isinstance(val, str):
+            val = val.strip()
+            if _HEX_COLOR_RE.match(val):
+                theme[key] = val.lower()
+    raw_palette = raw.get("palette")
+    if isinstance(raw_palette, list) and raw_palette:
+        slots: dict[int, str] = {}
+        for item in raw_palette:
+            if not isinstance(item, str):
+                return None
+            match = _PALETTE_ENTRY_RE.match(item.strip())
+            if not match:
+                return None
+            idx = int(match.group(1))
+            if idx < 0 or idx > 255 or idx in slots:
+                return None
+            slots[idx] = f"#{match.group(2).lower()}"
+        if slots:
+            theme["palette"] = [f"{idx}={slots[idx]}" for idx in sorted(slots)]
+    return theme or None
+
+
+def resolve_spawn_theme(conv_id: str | None = None) -> dict[str, Any] | None:
+    """Load the best matching host terminal theme snapshot for newly spawned blocks."""
+    path = resolve_theme_cache_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    resolved_conv = (
+        (conv_id or "").strip()
+        or (os.environ.get("REX_SUPERAGENT_CONVERSATION_ID") or "").strip()
+        or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        or (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
+    )
+    conversations = data.get("conversations")
+    if resolved_conv and isinstance(conversations, dict):
+        theme = _sanitize_theme_entry(conversations.get(resolved_conv))
+        if theme:
+            return theme
+
+    hosts = data.get("hosts")
+    if isinstance(hosts, dict):
+        host_hint = ""
+        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT"):
+            host_hint = "antigravity"
+        elif os.environ.get("OPENCODE_SESSION_ID"):
+            host_hint = "opencode"
+        if host_hint:
+            theme = _sanitize_theme_entry(hosts.get(host_hint))
+            if theme:
+                return theme
+
+    return _sanitize_theme_entry(data.get("default"))
+
+
+def apply_block_theme_safe(block_id: str, theme: dict[str, Any] | None, *, session_id: str | None = None) -> None:
+    """Best-effort apply terminal theme to a newly created placed block before starting the CLI."""
+    if not block_id or not theme:
+        return
+    args = ["block", "call"]
+    if session_id:
+        args.extend(["-s", session_id])
+    args.extend(["-b", block_id, "set_theme", json.dumps(theme, ensure_ascii=False)])
+    try:
+        run_rex_json(args)
+    except RuntimeError:
+        pass
 
 
 def resolve_registry_path() -> str:
@@ -1343,6 +1436,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     if getattr(args, "detached", False) and (args.split or getattr(args, "window", False)):
         raise ValueError("Cannot combine --detached with --window or --split")
 
+    spawn_theme = resolve_spawn_theme(getattr(args, "conv_id", None))
+
     # Open a visible Rex desktop tab by default so users can inspect progress directly;
     # use --detached for background blocks or --split for inline splits.
     if args.split:
@@ -1375,20 +1470,24 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         window_id = created.get("window_id")
         placement = "placed"
         time.sleep(0.4)
+        apply_block_theme_safe(block_id, spawn_theme, session_id=session_id)
         send_prompt_to_block(block_id, launch_line, session_id=session_id)
     elif getattr(args, "detached", False):
         cols = max(20, int(getattr(args, "cols", 120) or 120))
         rows = max(8, int(getattr(args, "rows", 36) or 36))
+        block_options: dict[str, Any] = {
+            "cwd": cwd,
+            "size": {"columns": cols, "rows": rows},
+            "initial_input": f"{launch_line}\n",
+            "exit": {"on_completion": False},
+        }
+        if spawn_theme:
+            block_options["theme"] = spawn_theme
         payload = {
             "session_id": session_id,
             "flavor": "com.superlogical.terminal.shell",
             "label": label,
-            "options": {
-                "cwd": cwd,
-                "size": {"columns": cols, "rows": rows},
-                "initial_input": f"{launch_line}\n",
-                "exit": {"on_completion": False},
-            },
+            "options": block_options,
         }
         created = run_rex_json(["api", "call", "session.new_block", json.dumps(payload, ensure_ascii=False)])
         block_id = created.get("block_id")
@@ -1405,6 +1504,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         window_id = created.get("window_id")
         placement = "placed"
         time.sleep(0.4)
+        apply_block_theme_safe(block_id, spawn_theme, session_id=session_id)
         send_prompt_to_block(block_id, launch_line, session_id=session_id)
 
     result: dict[str, Any] = {
