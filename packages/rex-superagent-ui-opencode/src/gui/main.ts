@@ -75,7 +75,7 @@ function buildInjectScript(slot: WindowSlot): string {
 }
 
 function buildEmbedUrl(baseUrl: string, route: string, locale: string): string {
-  const normalizedRoute = route && route.startsWith("/") ? route : "/full";
+  const normalizedRoute = route && route.startsWith("/") ? route : "/";
   const url = new URL(`${baseUrl}${normalizedRoute}`);
   if (locale.trim()) {
     url.searchParams.set("hostLocale", locale.trim());
@@ -231,7 +231,7 @@ export async function setupMain(ctx: MainContext) {
       if (!win || win.isDestroyed()) {
         throw new Error(`Window ${caller.window} is unavailable`);
       }
-      const route = input.route && input.route.startsWith("/") ? input.route : "/full";
+      const route = input.route && input.route.startsWith("/") ? input.route : "/";
       const initialLocale = typeof input.locale === "string" ? input.locale.trim() : "";
       const hostLocale = initialLocale ? "" : await readWindowLocale(win);
       caller.signal.throwIfAborted();

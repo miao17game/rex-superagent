@@ -224,7 +224,7 @@ export function setupWindow(ctx: SetupContext<any>) {
     if (!boardIpc) return;
     const initialLocale = uiLocale();
     const res = await boardIpc.ensureEmbed(
-      { route: "/full", ...(initialLocale ? { locale: initialLocale } : {}) },
+      { route: "/", ...(initialLocale ? { locale: initialLocale } : {}) },
       { signal: ctx.signal },
     );
     if (ctx.signal.aborted) return;

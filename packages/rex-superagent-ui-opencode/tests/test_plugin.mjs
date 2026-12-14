@@ -386,10 +386,10 @@ async function testMainLifecycleAndInMemoryBoardServer() {
     assert.ok(ipcProviderImpl, 'main should provide RexBoardIpc');
 
     const caller = { window: 42, signal: new AbortController().signal };
-    const embedRes = await ipcProviderImpl.ensureEmbed({ route: '/full', locale: 'en' }, caller);
+    const embedRes = await ipcProviderImpl.ensureEmbed({ route: '', locale: 'en' }, caller);
     assert.equal(embedRes.embedId, 'embed-42');
     assert.ok(embedRes.port > 0);
-    assert.equal(loadedUrl, `http://127.0.0.1:${embedRes.port}/full?hostLocale=en`);
+    assert.equal(loadedUrl, `http://127.0.0.1:${embedRes.port}/?hostLocale=en`);
 
     // Verify all web & vendor routes are served directly from memory
     for (const [route, expectedType] of [
@@ -431,8 +431,8 @@ async function testMainLifecycleAndInMemoryBoardServer() {
     assert.ok(executedScripts.some(s => s.includes('__rexApplyHostContext')));
 
     // Re-calling ensureEmbed on existing slot with updated locale pushes updated context
-    const updatedEmbedRes = await ipcProviderImpl.ensureEmbed({ route: '/full', locale: 'en-US' }, caller);
-    assert.equal(updatedEmbedRes.url, `http://127.0.0.1:${embedRes.port}/full?hostLocale=en-US`);
+    const updatedEmbedRes = await ipcProviderImpl.ensureEmbed({ route: '/', locale: 'en-US' }, caller);
+    assert.equal(updatedEmbedRes.url, `http://127.0.0.1:${embedRes.port}/?hostLocale=en-US`);
     assert.ok(executedScripts.at(-1).includes('en-US'));
 
     // Verify window close cleans up embed and syncContext reports { ok: false } for missing slot
@@ -660,6 +660,7 @@ async function testWindowLocaleFollowsHostApp() {
   Function('require', 'module', 'exports', 'process', code)(req, mod, mod.exports, undefined);
   const plugin = mod.exports.default;
 
+  const embedCalls = [];
   const abortController = new AbortController();
   const fakeCtx = {
     id: 'rex-superagent-ui',
@@ -668,7 +669,10 @@ async function testWindowLocaleFollowsHostApp() {
     locale: { locale: () => currentLocale },
     main: () => ({
       on: () => () => {},
-      ensureEmbed: async () => ({ embedId: 'e1', url: 'http://127.0.0.1:1/full', port: 1, pageReady: true }),
+      ensureEmbed: async input => {
+        embedCalls.push(input);
+        return { embedId: 'e1', url: `http://127.0.0.1:1${input?.route || '/'}`, port: 1, pageReady: true };
+      },
       getBoard: async () => ({
         ok: true,
         rexAvailable: true,
@@ -693,6 +697,8 @@ async function testWindowLocaleFollowsHostApp() {
 
   plugin.setup(fakeCtx);
   await new Promise(r => setTimeout(r, 80));
+
+  assert.equal(embedCalls[0]?.route, '/');
 
   const toggleCmd = contributions.find(c => c.kind === 'command');
   const pill = contributions.find(c => c.kind === 'composer-pill');
