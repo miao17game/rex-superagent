@@ -43,7 +43,9 @@ Zero-dependency Sidecar plugin exposing both an **Auxiliary Pane** (`/`) and a f
 
 A DSH Desktop host plugin: a `Rex Subagents` status pill below the composer, the `/rex-board` command and desktop shortcut (macOS `⌥⌘R` / Windows, Linux `Ctrl+Alt+R`), a system-prompt + `DSH_REX_BOARD_URL` session binding, and the live board in its own right-sidebar tab (also reachable from a card on the right-sidebar guide page).
 
-> No live screenshot yet for this host; the board page shares the same `rex-superagent-board` frontend with OpenCode Desktop and Antigravity.
+<p align="center">
+  <img src="docs/assets/ui-dsh.jpg" alt="Rex Subagents board in the DeepSeek Harness Desktop right sidebar with the status pill" width="100%" />
+</p>
 
 ---
 

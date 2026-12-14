@@ -43,7 +43,9 @@
 
 DSH Desktop 宿主插件：在输入框下方提供 `Rex Subagents` 状态胶囊，注册 `/rex-board` 命令与桌面快捷键（macOS `⌥⌘R` / Windows、Linux `Ctrl+Alt+R`），通过系统提示与 `DSH_REX_BOARD_URL` 环境变量绑定当前会话，并在右侧栏独立标签页中打开实时看板（右侧栏引导页也提供入口卡片）。
 
-> 该宿主暂无实景截图；看板页面与 OpenCode Desktop、Antigravity 共用同一套 `rex-superagent-board` 前端。
+<p align="center">
+  <img src="docs/assets/ui-dsh.jpg" alt="DeepSeek Harness Desktop 中的 Rex Subagents 侧栏看板与状态胶囊" width="100%" />
+</p>
 
 ---
 
