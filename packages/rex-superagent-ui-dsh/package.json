@@ -8,16 +8,14 @@
     "dsh": "^0.3.0-rc.2"
   },
   "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
+    ".": "./dist/index.js",
+    "./client": "./dist/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
-    "index.js",
-    "client.js",
+    "dist",
     "cordis.patch.yml",
-    "src",
     "vendor",
     "locale/*.json",
     "icon.svg",
@@ -40,8 +38,12 @@
       ]
     }
   },
+  "dependencies": {
+    "@bigmogician/rex-superagent-board": "workspace:*"
+  },
   "scripts": {
-    "build": "node ./scripts/sync-vendor.mjs",
-    "test": "node ./scripts/sync-vendor.mjs --quiet && node ./tests/test_plugin.mjs"
+    "build": "node ./scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "test": "node ./scripts/build.mjs --quiet && node ./tests/test_plugin.mjs"
   }
 }

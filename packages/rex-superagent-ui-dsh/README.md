@@ -10,16 +10,18 @@ DeepSeek Harness (DSH) Desktop plugin that adds a status pill, `/rex-board` comm
 packages/rex-superagent-ui-dsh/
 ├── package.json                    # DSH bundle manifest (engines.dsh ^0.3.0-rc.2; dsh.bundle.patch; dsh.client)
 ├── cordis.patch.yml                # Inserts the Host row rex-superagent-ui
-├── index.js                        # Host entry: board server, same-origin routes, shell env, system prompt
-├── client.js                       # Client entry (hand-written DSH module factory, no build step)
+├── dist/                           # Generated Host and Client entries
 ├── src/
-│   ├── board-server.mjs            # Separate loopback board HTTP server with token checks
-│   └── host-integration.mjs        # Host state sanitizers and summary / sync routes
+│   ├── index.ts                    # Host entry: board server, same-origin routes, shell env, system prompt
+│   ├── client.ts                   # Client entry: DSH module factory
+│   ├── board-server.ts             # Separate loopback board HTTP server with token checks
+│   └── host-integration.ts         # Host state sanitizers and summary / sync routes
 ├── locale/
 │   ├── en.json                     # meta.title / meta.description
 │   └── zh.json
 ├── icon.svg                        # Plugin icon
 ├── scripts/
+│   ├── build.mjs                   # Builds dist/ after syncing vendor/
 │   └── sync-vendor.mjs             # Syncs shared board + ghostty-web assets into vendor/
 ├── tests/
 │   └── test_plugin.mjs             # 6 plugin test groups
@@ -33,7 +35,7 @@ packages/rex-superagent-ui-dsh/
 
 ## Features
 
-### Host (`index.js`)
+### Host (`dist/index.js`)
 
 - Starts a separate board server on an ephemeral `127.0.0.1` port, reusing the shared `rex-superagent-board` backend, web UI, and `ghostty-web` assets; the board does not occupy the DSH server port.
 - Registers same-origin routes via `ctx.webServer.register` (`auth: 'anonymous'`, relying on DSH Connection Host/Origin checks):
@@ -44,7 +46,7 @@ packages/rex-superagent-ui-dsh/
 - `webServer`, `shellEnv`, and `systemPrompt` are optionally injected via `ctx.inject`; a missing service does not prevent the board server from starting.
 - Startup, service registration, and cleanup are tied to `ctx.effect`; board startup failures are logged via `ctx.logger.warn` without blocking DSH startup.
 
-### Standalone board server (`src/board-server.mjs`)
+### Standalone board server (`src/board-server.ts`)
 
 - Listens only on `127.0.0.1` on an ephemeral port; the Host header must be loopback (`127.0.0.1`, `localhost`, or `[::1]`, optionally with a port) to guard against DNS rebinding.
 - Pages: `GET /` or `/full?token=<hex48>&conversationId=<sessionId>&hostLocale=<lang>`. A missing or wrong token returns a `403` static notice; a valid token injects `window.__REX_BOARD_TOKEN__` into the backend HTML.
@@ -52,7 +54,7 @@ packages/rex-superagent-ui-dsh/
 - `GET /api/health`, `/api/board`, `/api/capture`, `/api/stream`, and `POST /api/action`, `/api/input`, `/api/resize`, `/api/theme` are forwarded to the shared backend after the token check; request bodies are capped at 256 KB.
 - A fresh random token (24 bytes hex) is generated on every plugin activation.
 
-### Client (`client.js`)
+### Client (`dist/client.js`)
 
 - Registers module `@bigmogician/rex-superagent-ui-dsh` via `window.__ModuleLoader__.load`, requiring only `react`; exports `inject: ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs']`.
 - Registers locale namespace `rex-superagent` with matching `en` / `zh` keys.
@@ -73,7 +75,7 @@ Prerequisites:
 
 - **DSH Desktop** installed and running (`engines.dsh` requires `^0.3.0-rc.2`; verified on 0.3.0-rc.2).
 - A working local Rex and the `rex-superagent` skill installed (for example via `pnpm install:local` at the repo root).
-- `pnpm install && pnpm build` executed in the repo so `packages/rex-superagent-ui-dsh/vendor/` exists (that directory is gitignored and not committed).
+- `pnpm install && pnpm build` executed in the repo so the plugin's `dist/` and `vendor/` directories exist.
 
 Install:
 
@@ -82,13 +84,13 @@ Install:
 
 Do not hand-edit `~/.dsh/profiles/<profile>/package.json` or run pnpm in the profile directory; profile dependencies and bundle selection belong to the official DSH installer. The repo-root `scripts/install.mjs` does not install this plugin (DSH profiles are managed by DSH itself); after installing the skill, install this plugin separately as above.
 
-During local development, re-sync the vendor assets after changing the shared board or web frontend:
+During local development, run `pnpm --filter @bigmogician/rex-superagent-board build` first if the shared board's TypeScript source changed or its build output is missing. Then rebuild the plugin:
 
 ```sh
-node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs
+pnpm --filter @bigmogician/rex-superagent-ui-dsh build
 ```
 
-After changing `index.js`, `client.js`, or vendor assets, recompose the plugin in DSH (toggle its row in Plugins, or have an agent call `set_plugin` with `enabled: true` on row `rex-superagent-ui`; restart DSH if needed). The repo's `vendor/` is a copy of synced artifacts, not the shared sources themselves.
+After rebuilding, recompose the plugin in DSH (toggle its row in Plugins, or have an agent call `set_plugin` with `enabled: true` on row `rex-superagent-ui`; restart DSH if needed). The repo's `vendor/` is a copy of synced artifacts, not the shared sources themselves.
 
 ## Usage
 
@@ -103,8 +105,8 @@ Board capabilities (scope switching, terminal interaction, theme settings) come 
 ## Tests
 
 ```sh
-node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs --quiet
-node packages/rex-superagent-ui-dsh/tests/test_plugin.mjs
+pnpm --filter @bigmogician/rex-superagent-ui-dsh typecheck
+pnpm --filter @bigmogician/rex-superagent-ui-dsh test
 ```
 
 Six test groups cover manifest / icon / locale / client bundle identity; Host sanitizers and board URL; summary / sync routes; the token-protected board server (403 / 401 / 200, Host validation, HTML injection); real Host `apply` (routes, shellEnv, system prompt, board startup and port closure after cleanup); and Client module registration (dictionaries, sidebar tab type and guide entry, tab body slot, pill, command, shortcut, and opening the sidebar board tab).

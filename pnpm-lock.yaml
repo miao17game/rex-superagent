@@ -6,7 +6,17 @@ settings:
 
 importers:
 
-  .: {}
+  .:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.20.7
+        version: 22.20.7
+      esbuild:
+        specifier: ^0.25.12
+        version: 0.25.12
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
 
   packages/rex-superagent-board:
     dependencies:
@@ -22,7 +32,11 @@ importers:
         specifier: workspace:*
         version: link:../rex-superagent-board
 
-  packages/rex-superagent-ui-dsh: {}
+  packages/rex-superagent-ui-dsh:
+    dependencies:
+      '@bigmogician/rex-superagent-board':
+        specifier: workspace:*
+        version: link:../rex-superagent-board
 
   packages/rex-superagent-ui-opencode:
     dependencies:

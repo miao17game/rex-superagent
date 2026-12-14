@@ -1,3 +1,143 @@
+import type { Ghostty as GhosttyEngine, ITerminalOptions, Terminal as GhosttyTerminal } from 'ghostty-web';
+import type { Agent, BoardCounts, BoardPayload, BoardScope, CapturePayload, HostThemePayload } from '../board_types.js';
+
+type Locale = 'en' | 'zh';
+
+interface HostContext {
+  host?: string;
+  locale?: string;
+  conversationId?: string;
+  blockId?: string;
+  scope?: string;
+}
+
+interface FontMetrics {
+  width: number;
+  height: number;
+  baseline: number;
+}
+
+type BoardTerminal = Omit<GhosttyTerminal, 'element' | 'renderer' | 'wasmTerm'> & {
+  element: HTMLElement;
+  renderer: Pick<NonNullable<GhosttyTerminal['renderer']>, 'getCanvas' | 'getMetrics' | 'remeasureFont'> & { measureFont: () => FontMetrics };
+  wasmTerm: NonNullable<GhosttyTerminal['wasmTerm']>;
+  handleFontChange(): void;
+  smoothScrollTo(offset: number): void;
+};
+
+interface BoardSidecar {
+  conversationId?: string;
+  locale?: string;
+  language?: string;
+  fetch?: (path: string, options?: RequestInit) => Promise<Response>;
+}
+
+declare global {
+  interface Window {
+    GhosttyWeb?: {
+      Ghostty?: typeof GhosttyEngine;
+      Terminal?: new (options: Omit<ITerminalOptions, 'ghostty'> & { ghostty: GhosttyEngine | null }) => BoardTerminal;
+    };
+    sidecar?: BoardSidecar;
+    __REX_BOARD_TOKEN__?: string;
+    __rexApplyHostContext?: (hostPayload?: HostContext | null, themePayload?: HostThemePayload | null) => void;
+  }
+}
+
+type HostMessage = { type: 'theme-change'; payload?: HostThemePayload } | { type: 'rex-host-context'; payload?: HostContext };
+
+type StreamResult = { supported: false } | {
+  supported: true;
+  seq: number;
+  owner: string;
+  cols: number;
+  reset: boolean;
+  chunk?: string | null;
+  closed: boolean;
+  exitCode: number | null;
+};
+
+interface ResizeResult {
+  applied?: boolean;
+  themeApplied?: boolean;
+  themeSaved?: boolean;
+  owner?: string | null;
+  claimed?: boolean;
+  sizeChanged?: boolean;
+}
+
+interface BoardState {
+  locale: Locale;
+  hostLocale: string;
+  scope: BoardScope;
+  userLockedScope: boolean;
+  autoManagedFallback: boolean;
+  pendingFocusBlockId: string;
+  focusFallbackTried: boolean;
+  etag: string;
+  agents: Agent[];
+  counts: BoardCounts;
+  selectedId: string;
+  selected: Agent | null;
+  selectedStale: boolean;
+  follow: boolean;
+  boardVersion: number;
+  boardInFlight: boolean;
+  pendingForce: boolean;
+  captureInFlight: boolean;
+  streamMode: boolean;
+  streamSeq: number;
+  streamGen: number;
+  streamAbort: AbortController | null;
+  lastVt: string;
+  lastCols: number;
+  lastSourceCols: number;
+  lastOwner: string;
+  lastResizeKey: string;
+  resizeTimer: number;
+  resizeGen: number;
+  themeTimer: number;
+  themeGen: number;
+  lastHostThemeKey: string;
+  lastBlockThemeKey: string;
+  hostScheme: '' | 'light' | 'dark';
+  hostThemeManaged: boolean;
+  hostName: string;
+  homeDir: string;
+  reenterAt: number;
+  reenterPromise: Promise<void> | null;
+  hostCollapsed: boolean;
+  lastCapture: CapturePayload | null;
+  captureLineCount: number;
+  captureTruncated: boolean;
+  captureAt: number;
+  lastOk: number;
+  lastError: string;
+  loaded: boolean;
+  cardNodes: Map<string, HTMLDivElement>;
+  cardSig: string | null;
+  closingIds: Set<string>;
+  restoringIds: Set<string>;
+  toastTimer: number;
+  term: BoardTerminal | null;
+  fontSizeDelta: number;
+  lineHeightDelta: number;
+  showExited: boolean;
+  settingsOpen: boolean;
+  termWriting: boolean;
+  termThemeSig: string;
+  termMetricsSig: string;
+  streamUpdatedAt: number;
+  pendingPaint: CapturePayload | null;
+  pendingInput: string;
+  inputInFlight: boolean;
+  hoverTimer: number;
+  pendingHover: string;
+  lastHoverSent: string;
+  wheelAcc: number;
+  burstTimers: number[];
+}
+
 (() => {
 'use strict';
 
@@ -71,15 +211,15 @@ const AGENT_ICON_SVGS = {
     + '</svg>',
 };
 
-function resolveAgentIcon(agentType) {
+function resolveAgentIcon(agentType: unknown) {
   const raw = String(agentType || '').trim();
   if (!raw) return null;
-  const key = AGENT_ICON_ALIASES[raw.toLowerCase()];
+  const key = AGENT_ICON_ALIASES[raw.toLowerCase() as keyof typeof AGENT_ICON_ALIASES] as keyof typeof AGENT_ICON_SVGS | undefined;
   if (!key || !AGENT_ICON_SVGS[key]) return null;
   return { key, label: raw, svg: AGENT_ICON_SVGS[key] };
 }
 
-function buildAgentIcon(agentType, variant = 'card') {
+function buildAgentIcon(agentType: string, variant = 'card') {
   const meta = resolveAgentIcon(agentType);
   if (!meta) return null;
   const el = document.createElement('span');
@@ -94,8 +234,8 @@ function buildAgentIcon(agentType, variant = 'card') {
   }
   return el;
 }
-let ghostty = null;
-let ghosttyPromise = null;
+let ghostty: GhosttyEngine | null = null;
+let ghosttyPromise: Promise<GhosttyEngine> | null = null;
 
 async function ensureGhostty() {
   if (ghostty) return ghostty;
@@ -110,11 +250,11 @@ async function ensureGhostty() {
           const bytes = await res.arrayBuffer();
           if (bytes.byteLength > 0) {
             const mod = await WebAssembly.compile(bytes);
-            let instance;
+            let instance: WebAssembly.Instance;
             instance = await WebAssembly.instantiate(mod, {
               env: {
-                log: (ptr, len) => {
-                  const buf = new Uint8Array(instance.exports.memory.buffer, ptr, len);
+                log: (ptr: number, len: number) => {
+                  const buf = new Uint8Array((instance.exports.memory as WebAssembly.Memory).buffer, ptr, len);
                   console.log('[ghostty-vt]', new TextDecoder().decode(buf));
                 },
               },
@@ -134,7 +274,7 @@ async function ensureGhostty() {
   return ghosttyPromise;
 }
 
-function loadDelta(key, precision = 0) {
+function loadDelta(key: string, precision = 0) {
   try {
     const raw = window.localStorage?.getItem(key);
     if (raw === null || raw === '') return 0;
@@ -147,14 +287,14 @@ function loadDelta(key, precision = 0) {
   }
 }
 
-function saveDelta(key, delta) {
+function saveDelta(key: string, delta: number) {
   try {
     if (!delta) window.localStorage?.removeItem(key);
     else window.localStorage?.setItem(key, String(delta));
   } catch {}
 }
 
-function loadBool(key, fallback = false) {
+function loadBool(key: string, fallback = false) {
   try {
     const raw = window.localStorage?.getItem(key);
     if (raw === '1' || raw === 'true') return true;
@@ -165,7 +305,7 @@ function loadBool(key, fallback = false) {
   }
 }
 
-function saveBool(key, value) {
+function saveBool(key: string, value: boolean) {
   try {
     if (!value) window.localStorage?.removeItem(key);
     else window.localStorage?.setItem(key, '1');
@@ -180,7 +320,7 @@ const API = {
   input: '/api/input',
   resize: '/api/resize',
   theme: '/api/theme',
-};
+} as const;
 
 const BOARD_TOKEN = (() => {
   try {
@@ -191,7 +331,10 @@ const BOARD_TOKEN = (() => {
   }
 })();
 
-const $ = (id) => document.getElementById(id);
+type InputId = 'autoscroll' | 'show-exited';
+type ButtonId = 'restore-btn' | 'settings-reset-all' | 'font-dec' | 'font-inc' | 'font-reset' | 'line-dec' | 'line-inc' | 'line-reset';
+type BoardElement<Id> = Id extends InputId ? HTMLInputElement : Id extends ButtonId ? HTMLButtonElement : HTMLElement;
+const $ = <Id extends string>(id: Id) => document.getElementById(id) as BoardElement<Id>;
 const params = new URLSearchParams(location.search);
 let dynamicConversationId = '';
 let backendConversationId = '';
@@ -235,64 +378,64 @@ const I18N = {
     ghosttyNotLoaded: 'ghostty-web failed to load',
     requestTimeout: 'Request timed out',
     justNow: 'just now',
-    minutesAgo: (n) => `${n}m ago`,
-    hoursAgo: (n) => `${n}h ago`,
-    daysAgo: (n) => `${n}d ago`,
+    minutesAgo: (n: number) => `${n}m ago`,
+    hoursAgo: (n: number) => `${n}h ago`,
+    daysAgo: (n: number) => `${n}d ago`,
     clipboardFailed: 'Failed to copy to clipboard',
     defaultVal: 'Default',
-    appCurrentMeta: (base, cur) => `App ${base} · Current ${cur}`,
-    appCurrentLineMeta: (base, cur, px) => `App ${base} · Current ${cur} (${px}px)`,
-    inputFailed: (msg) => `Failed to send input: ${msg}`,
+    appCurrentMeta: (base: string, cur: string) => `App ${base} · Current ${cur}`,
+    appCurrentLineMeta: (base: string, cur: string, px: number) => `App ${base} · Current ${cur} (${px}px)`,
+    inputFailed: (msg: string) => `Failed to send input: ${msg}`,
     terminalExited: 'This terminal has exited',
-    desktopCols: (cols, src) => `${cols}c (Desktop ${src}c)`,
+    desktopCols: (cols: number, src: number) => `${cols}c (Desktop ${src}c)`,
     liveWord: 'Live',
-    linesCount: (n) => `${n} lines`,
+    linesCount: (n: number) => `${n} lines`,
     noOutputYet: 'No terminal output yet',
     livePaused: 'Paused',
     liveReconnecting: 'Reconnecting',
     liveHiddenTitle: 'Page hidden; polling slowed',
-    liveErrorTitle: (err) => (err ? `Connection issue: ${err}` : 'Connection issue'),
+    liveErrorTitle: (err: string) => (err ? `Connection issue: ${err}` : 'Connection issue'),
     liveAutoTitle: 'Auto-refreshing',
-    listCount: (n) => `${n}`,
-    exitedLabel: (n) => (n > 0 ? `Exited (${n})` : 'Exited'),
+    listCount: (n: number) => `${n}`,
+    exitedLabel: (n: number) => (n > 0 ? `Exited (${n})` : 'Exited'),
     doneWrittenTitle: 'done file written',
     closeSubagentTitle: 'Close subagent',
-    closeSubagentAria: (label) => `Close subagent ${label}`,
-    closedSubagentToast: (label) => `Closed ${label}`,
-    closeSubagentFailed: (msg) => `Failed to close subagent: ${msg}`,
+    closeSubagentAria: (label: string) => `Close subagent ${label}`,
+    closedSubagentToast: (label: string) => `Closed ${label}`,
+    closeSubagentFailed: (msg: string) => `Failed to close subagent: ${msg}`,
     restoreSubagent: 'Restore',
     restoringSubagent: 'Restoring…',
     restoreSubagentTitle: 'Restore subagent from saved snapshot',
-    restoreSubagentAria: (label) => `Restore subagent ${label}`,
-    restoredSubagentToast: (label) => `Restored ${label}`,
-    restoreSubagentFailed: (msg) => `Failed to restore subagent: ${msg}`,
+    restoreSubagentAria: (label: string) => `Restore subagent ${label}`,
+    restoredSubagentToast: (label: string) => `Restored ${label}`,
+    restoreSubagentFailed: (msg: string) => `Failed to restore subagent: ${msg}`,
     exitedSnapshotReady: 'This subagent has exited. Restore it to resume the session.',
     hintRestoring: 'Restoring session…',
     hintClosing: 'Closing subagent…',
     snapshotWord: 'Snapshot',
-    requestFailed: (err) => `Request failed: ${err}`,
+    requestFailed: (err: string) => `Request failed: ${err}`,
     confirmSidecarRunning: 'Please verify the sidecar is running.',
     noActiveTasks: 'No active tasks',
-    hiddenExitedBody: (n) => `${n} exited ${n === 1 ? 'task is' : 'tasks are'} hidden by default.`,
-    showExitedBtn: (n) => `Show exited (${n})`,
+    hiddenExitedBody: (n: number) => `${n} exited ${n === 1 ? 'task is' : 'tasks are'} hidden by default.`,
+    showExitedBtn: (n: number) => `Show exited (${n})`,
     noMatchingSubagents: 'No matching subagents',
     noMatchingManagedBody: 'Managed scope only includes registered blocks or labels matching "<Prefix> - <Topic>".',
     noMatchingAllBody: 'No active blocks running an agent were found.',
     waitingTerminalOutput: 'Waiting for terminal output…',
-    terminalLoadFailed: (msg) => `Terminal engine failed to load: ${msg}`,
+    terminalLoadFailed: (msg: string) => `Terminal engine failed to load: ${msg}`,
     sidecarOfflineTitle: 'Unable to connect to sidecar',
-    detailHiddenExitedBody: (n) => `${n} exited ${n === 1 ? 'task is' : 'tasks are'} hidden. Toggle "Exited" to inspect them.`,
+    detailHiddenExitedBody: (n: number) => `${n} exited ${n === 1 ? 'task is' : 'tasks are'} hidden. Toggle "Exited" to inspect them.`,
     noAvailableTasks: 'No available tasks',
     noAvailableTasksBody: 'Switch scopes above or dispatch a subagent with rex-superagent to interact here.',
     selectTaskTitle: 'Select a task',
     selectTaskBody: 'Select a card to inspect and interact with its Rex terminal.',
-    badgeOffline: (label) => `${label} · Offline`,
+    badgeOffline: (label: string) => `${label} · Offline`,
     hintApproval: 'Approval prompt detected — interact directly in the terminal below',
     hintExited: 'Process exited',
     exitedNoOutput: 'Process exited (no captured output)',
-    exitedWithCode: (code) => `Exited (code ${code})`,
-    retryingConnection: (msg) => `Retrying: ${msg}`,
-    captureFailed: (msg) => `Capture failed: ${msg}`,
+    exitedWithCode: (code: number) => `Exited (code ${code})`,
+    retryingConnection: (msg: string) => `Retrying: ${msg}`,
+    captureFailed: (msg: string) => `Capture failed: ${msg}`,
     status: {
       busy: 'Running',
       restoring: 'Restoring',
@@ -342,64 +485,64 @@ const I18N = {
     ghosttyNotLoaded: 'ghostty-web 未加载',
     requestTimeout: '请求超时',
     justNow: '刚刚',
-    minutesAgo: (n) => `${n} 分钟前`,
-    hoursAgo: (n) => `${n} 小时前`,
-    daysAgo: (n) => `${n} 天前`,
+    minutesAgo: (n: number) => `${n} 分钟前`,
+    hoursAgo: (n: number) => `${n} 小时前`,
+    daysAgo: (n: number) => `${n} 天前`,
     clipboardFailed: '无法写入剪贴板',
     defaultVal: '默认',
-    appCurrentMeta: (base, cur) => `App ${base} · 当前 ${cur}`,
-    appCurrentLineMeta: (base, cur, px) => `App ${base} · 当前 ${cur} (${px}px)`,
-    inputFailed: (msg) => `输入发送失败：${msg}`,
+    appCurrentMeta: (base: string, cur: string) => `App ${base} · 当前 ${cur}`,
+    appCurrentLineMeta: (base: string, cur: string, px: number) => `App ${base} · 当前 ${cur} (${px}px)`,
+    inputFailed: (msg: string) => `输入发送失败：${msg}`,
     terminalExited: '该终端已退出',
-    desktopCols: (cols, src) => `${cols}c (桌面 ${src}c)`,
+    desktopCols: (cols: number, src: number) => `${cols}c (桌面 ${src}c)`,
     liveWord: '实时',
-    linesCount: (n) => `${n} 行`,
+    linesCount: (n: number) => `${n} 行`,
     noOutputYet: '终端暂无输出',
     livePaused: '暂停',
     liveReconnecting: '重连中',
     liveHiddenTitle: '页面不可见，刷新已降频',
-    liveErrorTitle: (err) => (err ? `连接异常：${err}` : '连接异常'),
+    liveErrorTitle: (err: string) => (err ? `连接异常：${err}` : '连接异常'),
     liveAutoTitle: '自动刷新中',
-    listCount: (n) => `${n} 个`,
-    exitedLabel: (n) => (n > 0 ? `已退出 (${n})` : '已退出'),
+    listCount: (n: number) => `${n} 个`,
+    exitedLabel: (n: number) => (n > 0 ? `已退出 (${n})` : '已退出'),
     doneWrittenTitle: 'done 文件已写入',
     closeSubagentTitle: '关闭子代理',
-    closeSubagentAria: (label) => `关闭子代理 ${label}`,
-    closedSubagentToast: (label) => `已关闭 ${label}`,
-    closeSubagentFailed: (msg) => `关闭子代理失败：${msg}`,
+    closeSubagentAria: (label: string) => `关闭子代理 ${label}`,
+    closedSubagentToast: (label: string) => `已关闭 ${label}`,
+    closeSubagentFailed: (msg: string) => `关闭子代理失败：${msg}`,
     restoreSubagent: '恢复任务',
     restoringSubagent: '恢复中…',
     restoreSubagentTitle: '从已保存的快照恢复该子代理',
-    restoreSubagentAria: (label) => `恢复子代理 ${label}`,
-    restoredSubagentToast: (label) => `已恢复 ${label}`,
-    restoreSubagentFailed: (msg) => `恢复子代理失败：${msg}`,
+    restoreSubagentAria: (label: string) => `恢复子代理 ${label}`,
+    restoredSubagentToast: (label: string) => `已恢复 ${label}`,
+    restoreSubagentFailed: (msg: string) => `恢复子代理失败：${msg}`,
     exitedSnapshotReady: '该子代理已退出，可从已保存的快照恢复会话。',
     hintRestoring: '正在恢复会话…',
     hintClosing: '正在关闭子代理…',
     snapshotWord: '快照',
-    requestFailed: (err) => `请求失败：${err}`,
+    requestFailed: (err: string) => `请求失败：${err}`,
     confirmSidecarRunning: '请确认 sidecar 正在运行。',
     noActiveTasks: '暂无活跃任务',
-    hiddenExitedBody: (n) => `当前有 ${n} 个已退出任务（默认隐藏）。`,
-    showExitedBtn: (n) => `显示已退出 (${n})`,
+    hiddenExitedBody: (n: number) => `当前有 ${n} 个已退出任务（默认隐藏）。`,
+    showExitedBtn: (n: number) => `显示已退出 (${n})`,
     noMatchingSubagents: '没有匹配的子代理',
     noMatchingManagedBody: '受控范围只包含注册过或符合「CC/Cdx/OC/Pi/DSH/Agy - 主题」的 block。',
     noMatchingAllBody: '当前没有发现任何带 agent 的活跃 block。',
     waitingTerminalOutput: '等待终端输出…',
-    terminalLoadFailed: (msg) => `终端引擎加载失败：${msg}`,
+    terminalLoadFailed: (msg: string) => `终端引擎加载失败：${msg}`,
     sidecarOfflineTitle: '无法连接 sidecar',
-    detailHiddenExitedBody: (n) => `已隐藏 ${n} 个已退出任务，可开启「已退出」开关查看。`,
+    detailHiddenExitedBody: (n: number) => `已隐藏 ${n} 个已退出任务，可开启「已退出」开关查看。`,
     noAvailableTasks: '暂无可用任务',
     noAvailableTasksBody: '切换顶部范围或用 rex-superagent 派发任务后，在这里直接交互终端。',
     selectTaskTitle: '选择一个任务',
     selectTaskBody: '选中后可直接在这里查看并操作 Rex 终端。',
-    badgeOffline: (label) => `${label} · 离线`,
+    badgeOffline: (label: string) => `${label} · 离线`,
     hintApproval: '检测到审批确认 — 请直接在下方终端中按提示操作',
     hintExited: '该进程已退出',
     exitedNoOutput: '该进程已退出（无历史输出）',
-    exitedWithCode: (code) => `已退出 (code ${code})`,
-    retryingConnection: (msg) => `连接重试：${msg}`,
-    captureFailed: (msg) => `读取失败：${msg}`,
+    exitedWithCode: (code: number) => `已退出 (code ${code})`,
+    retryingConnection: (msg: string) => `连接重试：${msg}`,
+    captureFailed: (msg: string) => `读取失败：${msg}`,
     status: {
       busy: '运行中',
       restoring: '恢复中',
@@ -414,19 +557,19 @@ const I18N = {
   },
 };
 
-function normalizeLocale(raw) {
+function normalizeLocale(raw: unknown): Locale {
   const value = String(raw || '').trim();
   return /^zh(?:$|[-_])/i.test(value) ? 'zh' : 'en';
 }
 
 function readMetaHostLocale() {
   if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return '';
-  const meta = document.querySelector('meta[name="rex-host-locale"]');
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="rex-host-locale"]');
   const raw = typeof meta?.getAttribute === 'function' ? meta.getAttribute('content') : meta?.content;
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
-function resolveInitialLocale() {
+function resolveInitialLocale(): Locale {
   const explicit = params.get('lang') || params.get('locale');
   if (explicit) return normalizeLocale(explicit);
   const hostLocale = params.get('hostLocale') || readMetaHostLocale();
@@ -438,10 +581,14 @@ function resolveInitialLocale() {
   return 'en';
 }
 
-function t(key, ...args) {
+type LocaleStrings = Omit<typeof I18N.en, 'status'>;
+type LocaleTextKey = { [Key in keyof LocaleStrings]: LocaleStrings[Key] extends string ? Key : never }[keyof LocaleStrings];
+type LocaleArgs<Entry> = Entry extends (...args: infer Args) => string ? Args : [];
+
+function t<Key extends keyof LocaleStrings>(key: Key, ...args: LocaleArgs<LocaleStrings[Key]>): string {
   const dict = I18N[state.locale] || I18N.en;
   const entry = dict[key] !== undefined ? dict[key] : I18N.en[key];
-  return typeof entry === 'function' ? entry(...args) : entry;
+  return typeof entry === 'function' ? (entry as (...values: typeof args) => string)(...args) : entry as string;
 }
 
 const STATUS_CLS = {
@@ -455,15 +602,15 @@ const STATUS_CLS = {
   unknown: 'unknown',
   'non-agent': 'exited',
 };
-const statusInfo = (st) => {
+const statusInfo = (st: string) => {
   const dict = (I18N[state.locale] || I18N.en).status;
   return {
-    label: dict[st] || st || dict.unknown,
-    cls: STATUS_CLS[st] || 'unknown',
+    label: dict[st as keyof typeof dict] || st || dict.unknown,
+    cls: STATUS_CLS[st as keyof typeof STATUS_CLS] || 'unknown',
   };
 };
 
-const state = {
+const state: BoardState = {
   locale: resolveInitialLocale(),
   hostLocale: params.get('hostLocale') || readMetaHostLocale() || '',
   scope: 'conv',
@@ -538,7 +685,7 @@ const state = {
 /* ------------------------------------------------------------------ */
 /* Utilities                                                           */
 /* ------------------------------------------------------------------ */
-const apiFetch = (path, options) => {
+const apiFetch = (path: string, options?: RequestInit & { headers?: Record<string, string> }) => {
   let requestOptions = options;
   if (BOARD_TOKEN) {
     const headers = { ...(options?.headers || {}) };
@@ -550,7 +697,11 @@ const apiFetch = (path, options) => {
   return (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch)(path, requestOptions);
 };
 
-async function getJson(path, { timeoutMs = 12000, signal: externalSignal } = {}) {
+type GetOptions = { timeoutMs?: number; signal?: AbortSignal };
+async function getJson(path: `${typeof API.board}?${string}`, options?: GetOptions): Promise<BoardPayload | { unchanged: true } | null>;
+async function getJson(path: `${typeof API.stream}?${string}`, options?: GetOptions): Promise<StreamResult>;
+async function getJson(path: `${typeof API.capture}?${string}`, options?: GetOptions): Promise<CapturePayload | null>;
+async function getJson(path: string, { timeoutMs = 12000, signal: externalSignal }: GetOptions = {}): Promise<unknown> {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timedOut = false;
   const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : 0;
@@ -580,20 +731,24 @@ async function getJson(path, { timeoutMs = 12000, signal: externalSignal } = {})
   }
 }
 
-async function postJson(path, payload) {
+async function postJson(path: typeof API.theme, payload: object): Promise<{ saved?: boolean; applied?: boolean }>;
+async function postJson(path: typeof API.resize, payload: object): Promise<ResizeResult>;
+async function postJson(path: typeof API.action, payload: object): Promise<{ result?: { block_id?: string; blockId?: string } }>;
+async function postJson(path: typeof API.input, payload: object): Promise<unknown>;
+async function postJson(path: string, payload: object): Promise<unknown> {
   const res = await apiFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: { ok?: boolean; error?: string } = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
   return data;
 }
 
-const toMs = (v) => {
+const toMs = (v: unknown) => {
   if (typeof v === 'string' && !/^\d+$/.test(v)) {
     const parsed = Date.parse(v);
     return Number.isFinite(parsed) ? parsed : 0;
@@ -603,7 +758,7 @@ const toMs = (v) => {
   return n < 1e12 ? n * 1000 : n;
 };
 
-function timeAgo(v) {
+function timeAgo(v: unknown) {
   const ms = toMs(v);
   if (!ms) return '';
   const diff = Date.now() - ms;
@@ -615,15 +770,15 @@ function timeAgo(v) {
   return t('daysAgo', Math.round(diff / 86_400_000));
 }
 
-function clockTime(v) {
+function clockTime(v: unknown) {
   const ms = toMs(v);
   if (!ms) return '';
   const d = new Date(ms);
-  const pad = (n) => String(n).padStart(2, '0');
+  const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function formatCwd(cwd, homeDir = state.homeDir) {
+function formatCwd(cwd: unknown, homeDir = state.homeDir) {
   const raw = String(cwd || '');
   if (!raw) return '';
   const home = String(homeDir || '').trim().replace(/[\\/]+$/, '');
@@ -634,7 +789,7 @@ function formatCwd(cwd, homeDir = state.homeDir) {
   return raw;
 }
 
-function toast(message, kind = '') {
+function toast(message: string, kind = '') {
   const el = $('toast');
   el.textContent = message;
   el.className = `toast${kind ? ` ${kind}` : ''}`;
@@ -643,14 +798,14 @@ function toast(message, kind = '') {
 }
 
 const GENERIC_LABELS = new Set(['shell', 'bash', 'zsh', 'sh', 'terminal', 'main', 'window']);
-const agentLabel = (a) => {
+const agentLabel = (a: Agent | null) => {
   const label = String(a?.label || '').trim();
   const topic = String(a?.topic || '').trim();
   const title = String(a?.title || '').trim();
   if (label && !GENERIC_LABELS.has(label.toLowerCase())) return label;
   return topic || title || label || a?.agentType || a?.blockId || '';
 };
-const agentTask = (a) => {
+const agentTask = (a: Agent | null) => {
   const summary = String(a?.taskSummary || '').trim();
   if (summary) return summary;
   const title = String(a?.title || '').trim();
@@ -665,7 +820,7 @@ colorCanvas.width = 1;
 colorCanvas.height = 1;
 const colorCtx = colorCanvas.getContext('2d', { willReadFrequently: true });
 
-function resolveCssColor(expr, baseHex = '') {
+function resolveCssColor(expr: string, baseHex = '') {
   const probe = document.createElement('span');
   probe.style.cssText = `position:absolute;visibility:hidden;color:${expr}`;
   document.documentElement.appendChild(probe);
@@ -682,14 +837,14 @@ function resolveCssColor(expr, baseHex = '') {
   colorCtx.fillStyle = computed || baseHex || '#1d1f21';
   colorCtx.fillRect(0, 0, 1, 1);
   const [r, g, b] = colorCtx.getImageData(0, 0, 1, 1).data;
-  const toHex = (n) => n.toString(16).padStart(2, '0');
+  const toHex = (n: number) => n.toString(16).padStart(2, '0');
   return { hex: `#${toHex(r)}${toHex(g)}${toHex(b)}`, r, g, b };
 }
 
 const ANSI_PALETTE_KEYS = [
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
   'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
-];
+] as const;
 
 function hasResolvedHostTheme() {
   if (document.documentElement.style.getPropertyValue('--background').trim()) return true;
@@ -777,7 +932,7 @@ function buildTerminalTheme() {
 const measureCanvas = document.createElement('canvas');
 const measureCtx = measureCanvas.getContext('2d');
 
-function measureNativeFont(fontSize, fontFamily) {
+function measureNativeFont(fontSize: number, fontFamily: string): FontMetrics {
   if (!measureCtx) {
     return {
       width: Math.ceil(fontSize * 0.6),
@@ -795,7 +950,7 @@ function measureNativeFont(fontSize, fontFamily) {
   return { width, height, baseline };
 }
 
-function readHostFontSize(rootStyle, host) {
+function readHostFontSize(rootStyle: CSSStyleDeclaration, host: HTMLElement) {
   for (const token of FONT_SIZE_TOKENS) {
     const raw = rootStyle.getPropertyValue(token).trim();
     if (!raw) continue;
@@ -818,7 +973,7 @@ function readHostFontSize(rootStyle, host) {
   return ANTIGRAVITY_TERMINAL_FONT_SIZE;
 }
 
-function readHostLineHeight(rootStyle, baseFontSize) {
+function readHostLineHeight(rootStyle: CSSStyleDeclaration, baseFontSize: number) {
   for (const token of LINE_HEIGHT_TOKENS) {
     const raw = rootStyle.getPropertyValue(token).trim();
     if (!raw || raw === 'normal') continue;
@@ -849,7 +1004,7 @@ function readHostLineHeight(rootStyle, baseFontSize) {
   return { ratio: null, source: 'native' };
 }
 
-function readTerminalTypography(nativeMetrics = null) {
+function readTerminalTypography(nativeMetrics: FontMetrics | null = null) {
   const host = $('terminal-host');
   const hostStyle = getComputedStyle(host);
   const rootStyle = getComputedStyle(document.documentElement);
@@ -889,7 +1044,7 @@ function readTerminalTypography(nativeMetrics = null) {
   };
 }
 
-function installLineHeightPatch(term) {
+function installLineHeightPatch(term: BoardTerminal) {
   const renderer = term?.renderer;
   if (!renderer || typeof renderer.measureFont !== 'function') return;
   const baseMeasureFont = renderer.measureFont.bind(renderer);
@@ -965,7 +1120,7 @@ function applyTerminalTheme() {
     state.term = null;
     state.pendingPaint = null;
     ensureTerminal();
-    if (!terminalFocused) previousFocus?.focus();
+    if (!terminalFocused) (previousFocus as HTMLElement | null)?.focus();
     fitTerminal();
     if (state.lastCapture && !state.streamMode) {
       paintVt(state.lastCapture, true);
@@ -1014,19 +1169,19 @@ function applyStaticLocale() {
   document.documentElement.lang = state.locale === 'zh' ? 'zh-CN' : 'en';
   for (const el of document.querySelectorAll('[data-i18n]')) {
     const key = el.getAttribute('data-i18n');
-    if (key) el.textContent = t(key);
+    if (key) el.textContent = t(key as LocaleTextKey);
   }
   for (const el of document.querySelectorAll('[data-i18n-title]')) {
     const key = el.getAttribute('data-i18n-title');
-    if (key) el.setAttribute('title', t(key));
+    if (key) el.setAttribute('title', t(key as LocaleTextKey));
   }
   for (const el of document.querySelectorAll('[data-i18n-aria]')) {
     const key = el.getAttribute('data-i18n-aria');
-    if (key) el.setAttribute('aria-label', t(key));
+    if (key) el.setAttribute('aria-label', t(key as LocaleTextKey));
   }
 }
 
-function setLocale(rawLocale) {
+function setLocale(rawLocale: unknown) {
   if (params.get('lang') || params.get('locale')) return;
   const next = normalizeLocale(rawLocale);
   if (next === state.locale) return;
@@ -1040,7 +1195,7 @@ function setLocale(rawLocale) {
   refreshCaptureStatus();
 }
 
-function applyHostLocale(rawLocale) {
+function applyHostLocale(rawLocale: unknown) {
   const nextLocale = typeof rawLocale === 'string' ? rawLocale.trim() : '';
   if (!nextLocale) return;
   if (nextLocale !== state.hostLocale || normalizeLocale(nextLocale) !== state.locale) {
@@ -1049,7 +1204,11 @@ function applyHostLocale(rawLocale) {
   }
 }
 
-function applyHostContext(payload) {
+function isBoardScope(value: unknown): value is BoardScope {
+  return ['conv', 'managed', 'all'].includes(value as BoardScope);
+}
+
+function applyHostContext(payload: HostContext | undefined) {
   if (!payload || typeof payload !== 'object') return;
   if (typeof payload.host === 'string' && payload.host.trim()) {
     state.hostName = payload.host.trim();
@@ -1058,7 +1217,7 @@ function applyHostContext(payload) {
   applyHostLocale(payload.locale);
   const nextConv = typeof payload.conversationId === 'string' ? payload.conversationId : '';
   const nextBlockId = typeof payload.blockId === 'string' ? payload.blockId : '';
-  const nextScope = ['conv', 'managed', 'all'].includes(payload.scope) ? payload.scope : '';
+  const nextScope = isBoardScope(payload.scope) ? payload.scope : '';
   const convChanged = nextConv !== dynamicConversationId;
   if (convChanged) {
     dynamicConversationId = nextConv;
@@ -1087,7 +1246,7 @@ function applyHostContext(payload) {
   }
 }
 
-function applyThemeChange(payload) {
+function applyThemeChange(payload: HostThemePayload | undefined) {
   state.hostThemeManaged = true;
   const scheme = payload?.scheme ?? payload?.themeType;
   if (scheme === 'light' || scheme === 'dark') {
@@ -1105,7 +1264,7 @@ window.__rexApplyHostContext = (hostPayload, themePayload) => {
   if (hostPayload) applyHostContext(hostPayload);
 };
 
-window.addEventListener('message', (event) => {
+window.addEventListener('message', (event: MessageEvent<HostMessage | null>) => {
   if (event.data?.type === 'theme-change') {
     if (!window.sidecar && (event.source === window || event.source === window.parent)) {
       applyThemeChange(event.data.payload);
@@ -1136,7 +1295,7 @@ function ensureTerminal() {
   const typo = readTerminalTypography();
   state.termThemeSig = JSON.stringify(theme);
   state.termMetricsSig = `${typo.fontFamily}|${typo.fontSize}|${typo.cellWidth}|${typo.cellHeight}|${typo.baseline}`;
-  const term = new Terminal({
+  const term = new Terminal!({
     ghostty,
     scrollback: 5000,
     cursorBlink: true,
@@ -1200,13 +1359,13 @@ function ensureTerminal() {
   return term;
 }
 
-function attachTerminalMouse(term) {
+function attachTerminalMouse(term: BoardTerminal) {
   const canvas = term.renderer.getCanvas();
   let pressed = -1;
-  const tracking = (event) => !event.shiftKey && term.hasMouseTracking();
+  const tracking = (event: MouseEvent) => !event.shiftKey && term.hasMouseTracking();
   const inLiveView = () => term.getViewportY() === 0;
 
-  function reportMouse(event, button, release = false, clamp = false) {
+  function reportMouse(event: MouseEvent, button: number, release = false, clamp = false) {
     const rect = canvas.getBoundingClientRect();
     const cell = term.renderer.getMetrics();
     const pixelMode = term.getMode(1016);
@@ -1259,7 +1418,7 @@ function attachTerminalMouse(term) {
       event.stopImmediatePropagation();
     }
   }, { capture: true });
-  const onMouseUp = (event) => {
+  const onMouseUp = (event: MouseEvent) => {
     if (event.button !== pressed) return;
     pressed = -1;
     if (tracking(event) && inLiveView() && !term.getMode(9)) reportMouse(event, event.button, true, true);
@@ -1302,7 +1461,7 @@ function handleTerminalResize() {
     return;
   }
   scheduleSyncTerminalSize();
-  if (resized && !state.streamMode && state.lastCapture && !state.term.hasSelection()) {
+  if (resized && !state.streamMode && state.lastCapture && !state.term!.hasSelection()) {
     paintVt(state.lastCapture, true);
   }
 }
@@ -1314,7 +1473,7 @@ function scheduleSyncTerminalSize(delayMs = 120) {
   }, Math.max(0, delayMs));
 }
 
-async function syncTerminalSize({ force = false, claim = true, rehydrateOnChange = true } = {}) {
+async function syncTerminalSize({ force = false, claim = true, rehydrateOnChange = true } = {}): Promise<(ResizeResult & { skipped?: boolean }) | null> {
   const agent = state.selected;
   const term = state.term;
   const host = $('terminal-host');
@@ -1426,23 +1585,23 @@ async function reenterTerminalView({ force = true, restartStream = false } = {})
   return run;
 }
 
-function setSettingsOpen(open) {
+function setSettingsOpen(open: boolean) {
   state.settingsOpen = !!open;
   $('settings-popover').classList.toggle('hidden', !state.settingsOpen);
   $('settings-btn').setAttribute('aria-expanded', String(state.settingsOpen));
   if (state.settingsOpen) renderSettingsControls();
 }
 
-function formatPx(value) {
+function formatPx(value: number) {
   return Number.isInteger(value) ? `${value}px` : `${Number(value.toFixed(1))}px`;
 }
 
-function formatFontDelta(delta) {
+function formatFontDelta(delta: number) {
   if (!delta) return t('defaultVal');
   return `${delta > 0 ? '+' : ''}${Number.isInteger(delta) ? delta : Number(delta.toFixed(1))}px`;
 }
 
-function formatLineHeightDelta(delta) {
+function formatLineHeightDelta(delta: number) {
   if (!delta) return t('defaultVal');
   return `${delta > 0 ? '+' : ''}${delta.toFixed(1)}`;
 }
@@ -1470,7 +1629,7 @@ function renderSettingsControls(typo = readTerminalTypography()) {
   $('line-reset').dataset.modified = String(lineChanged);
 }
 
-function adjustFontSize(step) {
+function adjustFontSize(step: number | null) {
   const typo = readTerminalTypography();
   if (step === null) {
     state.fontSizeDelta = 0;
@@ -1482,7 +1641,7 @@ function adjustFontSize(step) {
   applyTerminalTheme();
 }
 
-function adjustLineHeight(step) {
+function adjustLineHeight(step: number | null) {
   const typo = readTerminalTypography();
   if (step === null) {
     state.lineHeightDelta = 0;
@@ -1518,7 +1677,7 @@ function fitTerminal() {
   return false;
 }
 
-function normalizeVt(vt) {
+function normalizeVt(vt: string) {
   if (!vt) return '';
   const trailRe = /(?:\x1b\[[0-9;?]*[mCKXG]|\s)+$/;
   return String(vt)
@@ -1553,7 +1712,7 @@ function scheduleInputBursts() {
 
 const PURE_MOUSE_HOVER_RE = /^(?:\x1b\[<35;\d+;\d+[Mm])+$/;
 
-function extractLastHover(seq) {
+function extractLastHover(seq: string) {
   const matches = seq.match(/\x1b\[<35;\d+;\d+[Mm]/g);
   return matches ? matches[matches.length - 1] : '';
 }
@@ -1582,7 +1741,7 @@ async function flushPendingInput() {
           scheduleInputBursts();
         }
       } catch (err) {
-        toast(t('inputFailed', String(err.message || err).slice(0, 100)), 'error');
+        toast(t('inputFailed', String((err as Error).message || err).slice(0, 100)), 'error');
       }
     }
   } finally {
@@ -1590,7 +1749,7 @@ async function flushPendingInput() {
   }
 }
 
-function sendTerminalInput(data) {
+function sendTerminalInput(data: string) {
   const agent = state.selected;
   if (!agent || !data) return;
   if (agent.status === 'exited' || !agent.alive) {
@@ -1627,7 +1786,7 @@ function sendTerminalInput(data) {
   void flushPendingInput();
 }
 
-function writeTerminal(term, data, reset = false, preserveView = true) {
+function writeTerminal(term: BoardTerminal, data: string, reset = false, preserveView = true) {
   const wasNormal = term.buffer.active.type === 'normal';
   const savedOffset = wasNormal && preserveView ? term.getViewportY() : 0;
   const oldHistory = wasNormal ? term.getScrollbackLength() : 0;
@@ -1652,14 +1811,14 @@ function writeTerminal(term, data, reset = false, preserveView = true) {
   updateToBottom();
 }
 
-function setTerminalViewport(term, offset) {
+function setTerminalViewport(term: BoardTerminal, offset: number) {
   const smoothDuration = term.options.smoothScrollDuration;
   term.options.smoothScrollDuration = 0;
   term.smoothScrollTo(offset);
   term.options.smoothScrollDuration = smoothDuration;
 }
 
-function renderStreamStatus(owner, sourceCols, capturedAt) {
+function renderStreamStatus(owner: string, sourceCols: number, capturedAt: number) {
   if (capturedAt) state.streamUpdatedAt = capturedAt;
   const bits = [];
   if (owner && sourceCols && state.term?.cols && sourceCols !== state.term.cols) {
@@ -1691,21 +1850,21 @@ function refreshCaptureStatus() {
   }
 }
 
-function effectiveStatus(agent) {
+function effectiveStatus(agent: Agent | null) {
   if (!agent) return 'unknown';
   if (state.closingIds.has(agent.blockId)) return 'closing';
   if (state.restoringIds.has(agent.blockId)) return 'restoring';
   return agent.status;
 }
 
-function setTerminalEmptyState(message, { showSpinner = false } = {}) {
+function setTerminalEmptyState(message: string, { showSpinner = false } = {}) {
   const textEl = $('terminal-empty-text');
   if (textEl) textEl.textContent = message;
   else $('terminal-empty').textContent = message;
   $('terminal-empty-spinner')?.classList?.toggle('hidden', !showSpinner);
 }
 
-function paintVt(data, force = false) {
+function paintVt(data: CapturePayload, force = false) {
   const term = ensureTerminal();
   const raw = typeof data.vt === 'string' ? data.vt : '';
   const hasModesOrCursor = /\x1b\[\?[0-9;]+[hl]|\x1b\[\d+;\d+H/.test(raw);
@@ -1737,9 +1896,12 @@ function paintVt(data, force = false) {
 /* ------------------------------------------------------------------ */
 /* Board polling                                                       */
 /* ------------------------------------------------------------------ */
-function scheduleBoard(delay) {
-  clearTimeout(scheduleBoard.timer);
-  scheduleBoard.timer = setTimeout(pollBoard, delay);
+let boardTimer: number | undefined;
+let boardSpinTimer: number | undefined;
+
+function scheduleBoard(delay: number) {
+  clearTimeout(boardTimer);
+  boardTimer = setTimeout(pollBoard, delay);
 }
 
 async function pollBoard(force = false) {
@@ -1814,15 +1976,15 @@ async function pollBoard(force = false) {
       state.pendingForce = true;
       return;
     }
-    state.lastError = err?.message || String(err);
+    state.lastError = (err as Error | null)?.message || String(err);
     renderLive();
     renderEmptyStates();
     if (!state.selectedId) renderDetail();
   } finally {
     state.boardInFlight = false;
     if (force) {
-      clearTimeout(pollBoard.spinTimer);
-      pollBoard.spinTimer = setTimeout(() => $('refresh-btn').classList.remove('spinning'), 700);
+      clearTimeout(boardSpinTimer);
+      boardSpinTimer = setTimeout(() => $('refresh-btn').classList.remove('spinning'), 700);
     }
     if (state.pendingForce) {
       state.pendingForce = false;
@@ -1848,7 +2010,7 @@ function renderLive() {
       : t('liveAutoTitle');
 }
 
-function isExitedAgent(agent) {
+function isExitedAgent(agent: Agent | null) {
   return !agent || agent.status === 'exited' || agent.alive === false;
 }
 
@@ -1865,7 +2027,7 @@ function getExitedCount() {
   return count;
 }
 
-function setShowExited(show) {
+function setShowExited(show: boolean) {
   saveBool(SHOW_EXITED_KEY, show);
   state.showExited = show;
   renderTaskList();
@@ -1879,7 +2041,7 @@ function renderTaskList() {
   renderEmptyStates(visible);
 }
 
-function renderCounts(visible) {
+function renderCounts(visible: Agent[]) {
   const convCount = state.showExited ? state.counts.conv : state.counts.activeConv;
   const managedCount = state.showExited ? state.counts.managed : state.counts.activeManaged;
   $('count-conv').textContent = String(convCount);
@@ -1887,7 +2049,7 @@ function renderCounts(visible) {
   $('count-all').textContent = String(state.counts.all);
   $('empty-count-managed').textContent = String(managedCount);
   $('empty-count-all').textContent = String(state.counts.all);
-  for (const btn of document.querySelectorAll('.scope-btn')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.scope-btn')) {
     btn.setAttribute('aria-pressed', btn.dataset.scope === state.scope ? 'true' : 'false');
   }
   const visibleCount = visible.length;
@@ -1908,18 +2070,18 @@ function doneMark() {
   return span;
 }
 
-function canCloseAgent(agent) {
+function canCloseAgent(agent: Agent | null) {
   if (!agent || agent.managed === false || isExitedAgent(agent)) return false;
   const st = effectiveStatus(agent);
   if (st === 'closing' || st === 'restoring') return false;
   return !!(agent.doneDetected || st === 'idle' || st === 'error');
 }
 
-function canRestoreExitedAgent(agent) {
+function canRestoreExitedAgent(agent: Agent | null) {
   return !!(agent && agent.managed !== false && isExitedAgent(agent) && agent.snapshotAvailable);
 }
 
-async function closeSubagent(agent) {
+async function closeSubagent(agent: Agent) {
   if (!canCloseAgent(agent)) return;
   const blockId = agent.blockId;
   if (!blockId || state.closingIds.has(blockId)) return;
@@ -1941,7 +2103,7 @@ async function closeSubagent(agent) {
     state.etag = '';
     await pollBoard(true);
   } catch (err) {
-    toast(t('closeSubagentFailed', err?.message || String(err)), 'error');
+    toast(t('closeSubagentFailed', (err as Error | null)?.message || String(err)), 'error');
   } finally {
     state.closingIds.delete(blockId);
     if (!succeeded) {
@@ -1954,7 +2116,7 @@ async function closeSubagent(agent) {
   }
 }
 
-async function restoreSubagent(agent) {
+async function restoreSubagent(agent: Agent) {
   if (!canRestoreExitedAgent(agent)) return;
   const blockId = agent.blockId;
   if (!blockId || state.restoringIds.has(blockId)) return;
@@ -1976,7 +2138,7 @@ async function restoreSubagent(agent) {
     state.etag = '';
     await pollBoard(true);
   } catch (err) {
-    toast(t('restoreSubagentFailed', err?.message || String(err)), 'error');
+    toast(t('restoreSubagentFailed', (err as Error | null)?.message || String(err)), 'error');
   } finally {
     state.restoringIds.delete(blockId);
     renderTaskList();
@@ -1984,7 +2146,7 @@ async function restoreSubagent(agent) {
   }
 }
 
-function doneActionSlot(agent) {
+function doneActionSlot(agent: Agent) {
   const slot = document.createElement('span');
   slot.className = agent.doneDetected ? 'done-slot' : 'done-slot close-only-slot';
   const closing = state.closingIds.has(agent.blockId);
@@ -2010,7 +2172,7 @@ function doneActionSlot(agent) {
   return slot;
 }
 
-function restoreActionSlot(agent) {
+function restoreActionSlot(agent: Agent) {
   const slot = document.createElement('span');
   slot.className = 'done-slot restore-slot';
   const restoring = state.restoringIds.has(agent.blockId);
@@ -2043,7 +2205,7 @@ function restoreActionSlot(agent) {
   return slot;
 }
 
-function buildCard(agent) {
+function buildCard(agent: Agent) {
   const info = statusInfo(effectiveStatus(agent));
   const card = document.createElement('div');
   card.className = 'card';
@@ -2116,7 +2278,7 @@ function buildCard(agent) {
   return card;
 }
 
-function renderCards(visible) {
+function renderCards(visible: Agent[]) {
   const list = $('cards');
   const sig = visible
     .map((a) =>
@@ -2209,15 +2371,15 @@ function renderEmptyStates(visible = getVisibleAgents()) {
 /* ------------------------------------------------------------------ */
 /* Selection + detail                                                  */
 /* ------------------------------------------------------------------ */
-function findAgent(blockId) {
+function findAgent(blockId: string | undefined) {
   return state.agents.find((a) => a.blockId === blockId) || null;
 }
 
-function findVisibleAgent(blockId) {
+function findVisibleAgent(blockId: string) {
   return getVisibleAgents().find((a) => a.blockId === blockId) || null;
 }
 
-function scrollCardIntoView(blockId) {
+function scrollCardIntoView(blockId: string) {
   if (!blockId) return;
   const card = state.cardNodes.get(blockId);
   if (!card) return;
@@ -2228,7 +2390,7 @@ function scrollCardIntoView(blockId) {
   });
 }
 
-function statusPriority(agent) {
+function statusPriority(agent: Agent | null) {
   switch (agent?.status) {
     case 'waiting_approval':
       return 4;
@@ -2241,7 +2403,7 @@ function statusPriority(agent) {
   }
 }
 
-function pickPreferredAgent(agents, convId) {
+function pickPreferredAgent(agents: Agent[], convId: string) {
   if (!Array.isArray(agents) || agents.length === 0) return null;
   let best = agents[0];
   let bestScore = -1;
@@ -2256,16 +2418,18 @@ function pickPreferredAgent(agents, convId) {
   return best;
 }
 
+let captureTimer: number | undefined;
+
 function stopStreamLoop() {
   state.streamGen += 1;
   if (state.streamAbort) {
     try { state.streamAbort.abort(); } catch {}
     state.streamAbort = null;
   }
-  clearTimeout(scheduleCapture.timer);
+  clearTimeout(captureTimer);
 }
 
-async function selectAgent(blockId, { auto = false } = {}) {
+async function selectAgent(blockId: string, { auto = false } = {}) {
   if (state.selectedId === blockId) {
     const cur = state.selected;
     const curStatus = effectiveStatus(cur);
@@ -2323,7 +2487,7 @@ async function selectAgent(blockId, { auto = false } = {}) {
   } catch (err) {
     if (state.selectedId === blockId) {
       $('terminal-empty').classList.remove('hidden');
-      setTerminalEmptyState(t('terminalLoadFailed', String(err?.message || err).slice(0, 80)));
+      setTerminalEmptyState(t('terminalLoadFailed', String((err as Error | null)?.message || err).slice(0, 80)));
     }
     return;
   }
@@ -2533,9 +2697,9 @@ function renderDetail() {
 /* ------------------------------------------------------------------ */
 /* Live streaming + Capture fallback                                   */
 /* ------------------------------------------------------------------ */
-function scheduleCapture(delay) {
-  clearTimeout(scheduleCapture.timer);
-  scheduleCapture.timer = setTimeout(pollCapture, delay);
+function scheduleCapture(delay: number) {
+  clearTimeout(captureTimer);
+  captureTimer = setTimeout(pollCapture, delay);
 }
 
 async function startStreamLoop() {
@@ -2622,7 +2786,7 @@ async function startStreamLoop() {
       }
     } catch (err) {
       if (gen !== state.streamGen || ac?.signal?.aborted) return;
-      $('capture-status').textContent = t('retryingConnection', String(err.message || err).slice(0, 60));
+      $('capture-status').textContent = t('retryingConnection', String((err as Error).message || err).slice(0, 60));
       await new Promise((r) => setTimeout(r, 800));
     }
   }
@@ -2650,7 +2814,7 @@ async function pollCapture() {
     }
   } catch (err) {
     if (state.selectedId === agent.blockId) {
-      $('capture-status').textContent = t('captureFailed', String(err.message || err).slice(0, 80));
+      $('capture-status').textContent = t('captureFailed', String((err as Error).message || err).slice(0, 80));
     }
   } finally {
     state.captureInFlight = false;
@@ -2677,7 +2841,7 @@ function updateToBottom() {
 /* ------------------------------------------------------------------ */
 /* Wiring                                                              */
 /* ------------------------------------------------------------------ */
-function setScope(scope, { userInitiated = true } = {}) {
+function setScope(scope: BoardScope, { userInitiated = true } = {}) {
   if (userInitiated) {
     state.userLockedScope = true;
     state.autoManagedFallback = false;
@@ -2699,16 +2863,16 @@ function reloadBoard() {
 }
 
 function bind() {
-  for (const btn of document.querySelectorAll('.scope-btn')) {
-    btn.addEventListener('click', () => setScope(btn.dataset.scope, { userInitiated: true }));
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.scope-btn')) {
+    btn.addEventListener('click', () => setScope(btn.dataset.scope as BoardScope, { userInitiated: true }));
   }
-  for (const btn of document.querySelectorAll('[data-scope-jump]')) {
-    btn.addEventListener('click', () => setScope(btn.dataset.scopeJump, { userInitiated: true }));
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-scope-jump]')) {
+    btn.addEventListener('click', () => setScope(btn.dataset.scopeJump as BoardScope, { userInitiated: true }));
   }
   $('refresh-btn').addEventListener('click', () => pollBoard(true));
   $('retry-btn').addEventListener('click', () => pollBoard(true));
   $('empty-refresh-btn').addEventListener('click', () => pollBoard(true));
-  $('show-exited').addEventListener('change', (e) => setShowExited(e.target.checked));
+  $('show-exited').addEventListener('change', (e) => setShowExited((e.target as HTMLInputElement).checked));
   $('empty-show-exited-btn').addEventListener('click', () => setShowExited(true));
 
   const followBottom = () => {
@@ -2723,8 +2887,8 @@ function bind() {
     if (state.selected) void restoreSubagent(state.selected);
   });
   $('autoscroll').addEventListener('change', (e) => {
-    if (e.target.disabled) return;
-    state.follow = e.target.checked;
+    if ((e.target as HTMLInputElement).disabled) return;
+    state.follow = (e.target as HTMLInputElement).checked;
     if (state.follow) followBottom();
     else updateToBottom();
   });
@@ -2741,7 +2905,7 @@ function bind() {
     if (!state.settingsOpen) return;
     const popover = $('settings-popover');
     const btn = $('settings-btn');
-    if (popover.contains(event.target) || btn.contains(event.target)) return;
+    if (popover.contains(event.target as Node) || btn.contains(event.target as Node)) return;
     setSettingsOpen(false);
   }, true);
 
@@ -2805,7 +2969,7 @@ function boot() {
     $('root').classList.remove('mode-aux');
     $('root').classList.add(isSidebar ? 'mode-sidebar' : 'mode-aux');
     const urlScope = params.get('scope');
-    if (['conv', 'managed', 'all'].includes(urlScope)) {
+    if (isBoardScope(urlScope)) {
       state.scope = urlScope;
       state.userLockedScope = urlScope !== 'conv';
     } else if (isSidebar && !getConversationId()) {
@@ -2823,7 +2987,7 @@ function boot() {
     });
     void pollBoard();
   } catch (err) {
-    state.lastError = err?.message || String(err);
+    state.lastError = (err as Error | null)?.message || String(err);
     renderEmptyStates();
     renderLive();
   }

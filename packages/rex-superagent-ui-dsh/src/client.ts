@@ -1,7 +1,21 @@
+import type { BoardTabProps, ClientContext, GuideIconProps, PillProps, Translate } from './types/client.js';
+
+interface SummaryAgent {
+  status: string;
+  alive: boolean;
+}
+
+interface SummaryResponse {
+  ok: boolean;
+  error?: string;
+  boardUrl?: string;
+  agents?: SummaryAgent[];
+}
+
 window.__ModuleLoader__.load({
   id: '@bigmogician/rex-superagent-ui-dsh',
-  factory(require) {
-    const React = require('react');
+  factory(loadModule) {
+    const React = loadModule('react');
     const h = React.createElement;
     const { useEffect, useMemo, useRef, useState } = React;
 
@@ -64,7 +78,7 @@ window.__ModuleLoader__.load({
       'shortcut.noSession': '请先打开一个会话',
     };
 
-    const TOKEN_MAP = [
+    const TOKEN_MAP: [string, string[]][] = [
       ['--background', ['--dsw-alias-bg-base']],
       ['--foreground', ['--dsw-alias-label-primary']],
       ['--card', ['--dsw-alias-bg-layer-1']],
@@ -106,18 +120,18 @@ window.__ModuleLoader__.load({
       '.rex-dsh-board-retry:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}',
     ].join('');
 
-    const noticeListeners = new Set();
+    const noticeListeners = new Set<(value: string) => void>();
     let noticeValue = '';
-    let noticeTimer = 0;
+    let noticeTimer: number & { unref?: () => void } = 0;
 
-    function emitNotice(value) {
+    function emitNotice(value: string) {
       noticeValue = value;
       for (const listener of noticeListeners) {
         try { listener(value); } catch {}
       }
     }
 
-    function showNotice(message) {
+    function showNotice(message: string) {
       if (!message) return;
       if (noticeTimer) clearTimeout(noticeTimer);
       emitNotice(message);
@@ -136,12 +150,12 @@ window.__ModuleLoader__.load({
       if (noticeValue) emitNotice('');
     }
 
-    function subscribeNotice(listener) {
+    function subscribeNotice(listener: (value: string) => void) {
       noticeListeners.add(listener);
       return () => noticeListeners.delete(listener);
     }
 
-    function RexGuideIcon({ size = 26, className } = {}) {
+    function RexGuideIcon({ size = 26, className }: GuideIconProps = {}) {
       return h('svg', { width: size, height: size, viewBox: '0 0 36 36', fill: 'none', className, 'aria-hidden': 'true' },
         h('defs', null,
           h('linearGradient', { id: 'rex-dsh-guide-grad', x1: 8, y1: 8, x2: 28, y2: 29, gradientUnits: 'userSpaceOnUse' },
@@ -172,7 +186,7 @@ window.__ModuleLoader__.load({
       const scheme = body && body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light';
       const rootStyle = getComputedStyle(root);
       const bodyStyle = body ? getComputedStyle(body) : null;
-      const cssVariables = {};
+      const cssVariables: Record<string, string> = {};
       for (const [target, sources] of TOKEN_MAP) {
         let value = '';
         const bodyFirst = BODY_FIRST_TOKENS.has(target);
@@ -188,11 +202,11 @@ window.__ModuleLoader__.load({
       return { scheme, cssVariables };
     }
 
-    async function hostFetch(url, options) {
+    async function hostFetch(url: string, options: RequestInit) {
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : 0;
       try {
-        const requestOptions = { credentials: 'same-origin', ...(options || {}) };
+        const requestOptions: RequestInit = { credentials: 'same-origin', ...(options || {}) };
         if (controller) requestOptions.signal = controller.signal;
         return await fetch(url, requestOptions);
       } finally {
@@ -200,7 +214,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function fetchSummary(sessionId, locale) {
+    async function fetchSummary(sessionId: string | undefined, locale: string) {
       const query = new URLSearchParams();
       if (sessionId) query.set('conversationId', sessionId);
       const language = locale || currentLocaleTag();
@@ -209,18 +223,18 @@ window.__ModuleLoader__.load({
         headers: { Accept: 'application/json' },
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data = await response.json();
+      const data: SummaryResponse | null = await response.json();
       if (!data || data.ok !== true) throw new Error((data && data.error) || 'Rex Subagents board unavailable');
       return data;
     }
 
-    function summarizeAgents(agents, t) {
+    function summarizeAgents(agents: SummaryAgent[] | null | undefined, t: Translate) {
       if (!Array.isArray(agents) || agents.length === 0) return null;
       const waiting = agents.filter((agent) => agent.status === 'waiting_approval').length;
       const errored = agents.filter((agent) => agent.status === 'error').length;
       const busy = agents.filter((agent) => agent.status === 'busy' || agent.status === 'restoring' || agent.status === 'closing').length;
       const alive = agents.filter((agent) => agent.alive && agent.status !== 'exited').length;
-      const label = (kind, count) => t(`pill.${kind}${count === 1 ? 'One' : ''}`, { count });
+      const label = (kind: string, count: number) => t(`pill.${kind}${count === 1 ? 'One' : ''}`, { count });
       if (waiting > 0) return { tone: 'waiting', label: label('waiting', waiting) };
       if (errored > 0) return { tone: 'danger', label: label('error', errored) };
       if (busy > 0) return { tone: 'busy', label: label('busy', busy) };
@@ -279,9 +293,9 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function RexPill(props) {
+    function RexPill(props: PillProps) {
       const { sessionId, t, openBoard } = props;
-      const [snapshot, setSnapshot] = useState(null);
+      const [snapshot, setSnapshot] = useState<SummaryResponse | null>(null);
       const [notice, setNotice] = useState(noticeValue);
       const aliveRef = useRef(true);
       useEffect(() => {
@@ -341,7 +355,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function RexBoardTab(props) {
+    function RexBoardTab(props: BoardTabProps) {
       const { sessionId, t, loadBoardUrl } = props;
       const [view, setView] = useState({ url: '', error: '' });
       const [attempt, setAttempt] = useState(0);
@@ -387,10 +401,10 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function apply(ctx) {
+    function apply(ctx: ClientContext) {
       ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'rex-superagent-ui: dictionaries');
       const t = ctx.locale.bind(NS);
-      const loadBoardUrl = async (sessionId) => {
+      const loadBoardUrl = async (sessionId?: string) => {
         const summary = await fetchSummary(sessionId, currentLocaleTag());
         return typeof summary.boardUrl === 'string' ? summary.boardUrl : '';
       };
@@ -416,7 +430,7 @@ window.__ModuleLoader__.load({
       }, RexBoardTab)), 'rex-superagent-ui: board tab body');
 
       let opening = false;
-      const openBoard = async (sessionId) => {
+      const openBoard = async (sessionId?: string) => {
         if (opening) return false;
         opening = true;
         try {

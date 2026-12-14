@@ -76,11 +76,11 @@ Why does the Antigravity Sidecar run without `node_modules` after copy install?
 
 DSH Desktop manages its own profile, and `scripts/install.mjs` never writes `~/.dsh/profiles/<profile>/package.json`. To use the DSH host:
 
-1. Run `pnpm install && pnpm build` in the repository root (or `node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs`) to generate `packages/rex-superagent-ui-dsh/vendor/`.
+1. Run `pnpm install && pnpm build` in the repository root (or `pnpm --filter @bigmogician/rex-superagent-ui-dsh build`) to generate `packages/rex-superagent-ui-dsh/dist/` and `vendor/`.
 2. In DSH Desktop open **Plugins**, click **Add plugin**, and select the `packages/rex-superagent-ui-dsh` directory; or have an agent with `plugin_manager` call `install_bundle` with the absolute package path as `target`. DSH links the local directory into the current profile's bundle list.
 3. Verify in a new session: the `Rex Subagents` status pill appears below the composer (once the session has managed subagents), `/rex-board` works, the shortcut (macOS `⌥⌘R`, Windows/Linux `Ctrl+Alt+R`) opens the board, and the shell exposes `$DSH_REX_BOARD_URL`. The board opens in its own right-sidebar tab (also listed as a Rex Subagents card on the right-sidebar guide page) and is served by a separate loopback server protected by a random token.
 
-After editing plugin code or the shared board, re-run `node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs` and toggle the plugin's row in DSH Plugins (or restart DSH) so it recomposes. The plugin requires DSH `^0.3.0-rc.2` and has only been verified on DSH Desktop 0.3.0-rc.2 with the desktop profile.
+After editing plugin code or the shared board, re-run `pnpm build` (or `pnpm --filter @bigmogician/rex-superagent-ui-dsh build`) and toggle the plugin's row in DSH Plugins (or restart DSH) so it recomposes. The plugin requires DSH `^0.3.0-rc.2` and has only been verified on DSH Desktop 0.3.0-rc.2 with the desktop profile.
 
 ### Symlink Dev Install
 

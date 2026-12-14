@@ -10,10 +10,16 @@
   },
   "scripts": {
     "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
     "dev:ui": "pnpm --filter @bigmogician/rex-superagent-ui-antigravity dev",
     "install:local": "node ./scripts/install.mjs",
     "install:link": "node ./scripts/install.mjs --link",
     "uninstall:local": "node ./scripts/install.mjs --uninstall"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.9.3"
   }
 }

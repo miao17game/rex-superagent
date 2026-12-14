@@ -2,13 +2,153 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import { access, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createRexRpc, ensurePrefix, resolveRexSocketPath } from './rex_rpc.mjs';
+import { createRexRpc, ensurePrefix, resolveRexSocketPath, type RexRpcClient, type RexStreamOptions, type RexTerminalSize } from './rex_rpc.js';
+import type { Agent, BoardPayload, BoardScope, CapturePayload, HostThemePayload, ThemePayload } from './board_types.js';
+
+export type { Agent, BoardPayload, BoardScope, CapturePayload, HostThemePayload, ThemePayload } from './board_types.js';
+
+type RequestData = Record<string, unknown>;
+type StaticAssetBody = string | Buffer;
+type StaticAsset = StaticAssetBody | Uint8Array | { body: StaticAssetBody; contentType?: string };
+type AssetRoute = [directory: string | (() => string), filename: string, contentType: string];
+type ExecuteOptions = { encoding: 'utf8'; timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv };
+type ExecuteResult = string | { stdout: string };
+type Execute = (file: string, args: string[], options: ExecuteOptions) => Promise<ExecuteResult>;
+type BackendRpc = Pick<RexRpcClient, 'call' | 'blockCall' | 'formatVt' | 'pollStream'> & Partial<Pick<RexRpcClient, 'getClientId' | 'invalidateStream' | 'close'>>;
+
+export interface BackendHandleResponse {
+  status: number;
+  contentType: string;
+  body: StaticAssetBody;
+  headers: Record<string, string>;
+}
+
+export interface BoardBackend {
+  handle(method: string, pathname: string, data?: RequestData, headers?: IncomingHttpHeaders): Promise<BackendHandleResponse>;
+  close?: () => void;
+}
+
+export interface BackendOptions {
+  conversationId?: string;
+  getConversationId?: () => string | null | undefined;
+  getHostLocale?: () => unknown;
+  getHostTheme?: () => unknown;
+  rexBin?: string | null;
+  execute?: Execute;
+  loadRegistry?: () => Registry | Promise<Registry>;
+  themePath?: string | null;
+  cacheTtl?: number;
+  staleWhileRevalidate?: boolean;
+  rpc?: BackendRpc | null;
+  webDir?: string;
+  vendorDir?: string;
+  staticAssets?: Map<string, StaticAsset> | Record<string, StaticAsset>;
+}
+
+export interface StandaloneServerOptions extends BackendOptions {
+  port?: number;
+  backend?: BoardBackend;
+}
+
+type Timestamp = number | string;
+type CaseAliases<Fields> = Fields & {
+  [Key in keyof Fields as Key extends string ? SnakeCase<Key> : Key]: Fields[Key];
+};
+type SnakeCase<Key extends string> = Key extends `${infer Head}${infer Tail}`
+  ? `${Head extends Lowercase<Head> ? Head : `_${Lowercase<Head>}`}${SnakeCase<Tail>}`
+  : Key;
+
+interface RexBlock extends CaseAliases<Partial<Pick<Agent, 'blockId' | 'windowId' | 'agentType'>>> {
+  id?: string;
+  label?: string;
+  placement?: string;
+  owner?: string;
+}
+
+interface RexWindow extends CaseAliases<Partial<Pick<Agent, 'windowId'>>> {
+  id?: string;
+  label?: string;
+  blocks?: RexBlock[];
+  layers?: { blocks?: RexBlock[] }[];
+}
+
+interface RexSession extends CaseAliases<Partial<Pick<Agent, 'sessionId'>>> {
+  id?: string;
+  label?: string;
+  windows?: RexWindow[];
+}
+
+interface RexProcess {
+  foreground?: { name?: string; argv0?: string; invoked_path?: string; path?: string; cwd?: string };
+  last_exit?: unknown;
+}
+
+interface BlockInspection extends CaseAliases<Partial<Pick<Agent, 'windowLabel'> & { agentType: string | null; tailPreview: string | string[] }>> {
+  label?: string;
+  block_label?: string;
+  cwd?: string;
+  title?: string;
+  status?: string;
+  managed?: boolean;
+}
+
+type DiscoveredBlock = RexBlock & Pick<Agent, 'blockId' | 'sessionId' | 'sessionLabel' | 'windowId' | 'windowLabel' | 'placement' | 'owner'>;
+type InspectedBlock = DiscoveredBlock & { details: BlockInspection };
+type RankedAgent = Agent & { _sortTs: number };
+
+export interface RegistryRecord extends CaseAliases<Partial<Pick<Agent,
+  'blockId' | 'sessionId' | 'sessionLabel' | 'windowId' | 'windowLabel' | 'agentType' | 'doneFile' | 'snapshotAt' |
+  'resumeMode' | 'restoredFrom' | 'restoredTo' | 'createdAt' | 'updatedAt' | 'taskSummary' | 'conversationId'
+> & { snapshotFile: string; restoredAt: Timestamp; lastAction: string }>> {
+  label?: string;
+  placement?: string;
+  cwd?: string;
+  title?: string;
+  topic?: string;
+  status?: string;
+  status_hint?: string;
+  closed?: boolean;
+}
+
+export interface Registry {
+  blocks?: Record<string, RegistryRecord | null>;
+}
+
+interface BlockSnapshot {
+  session_id?: string;
+  captured_at?: Timestamp;
+  terminal?: { cols?: number; rows?: number; vt?: string; text?: string; truncated?: boolean };
+}
+
+interface HostThemeEntry {
+  host?: unknown;
+  conversationId?: unknown;
+  theme: ThemePayload;
+}
+
+type ThemeSnapshot = ThemePayload & { updated_at: number };
+interface ThemeCache {
+  version: number;
+  default: ThemeSnapshot | null;
+  hosts: Record<string, ThemeSnapshot>;
+  conversations: Record<string, ThemeSnapshot>;
+}
+
+interface CommandError extends Error {
+  stderr?: string;
+  status?: number;
+  code?: string | number;
+  killed?: boolean;
+}
+
+declare const window: unknown;
+declare const document: unknown;
 
 const executeFile = promisify(execFile);
 const MODULE_URL = (() => {
@@ -35,7 +175,7 @@ const VENDOR_DIR = WEB_DIR ? path.join(WEB_DIR, 'vendor') : '';
 const GHOSTTY_FILES = ['ghostty-web.umd.cjs', 'ghostty-vt.wasm'];
 
 export function resolveGhosttyDir() {
-  const complete = directory => GHOSTTY_FILES.every(file => existsSync(path.join(directory, file)));
+  const complete = (directory: string) => GHOSTTY_FILES.every(file => existsSync(path.join(directory, file)));
   if (complete(VENDOR_DIR)) return VENDOR_DIR;
   if (require) {
     try {
@@ -57,8 +197,8 @@ const STATIC_ASSETS = {
   '/app.js': [WEB_DIR, 'app.js', 'application/javascript; charset=utf-8'],
   '/vendor/ghostty-web.umd.cjs': [resolveGhosttyDir, 'ghostty-web.umd.cjs', 'application/javascript; charset=utf-8'],
   '/vendor/ghostty-vt.wasm': [resolveGhosttyDir, 'ghostty-vt.wasm', 'application/wasm'],
-};
-const createInertAwareJoin = () => (...parts) => {
+} satisfies Record<string, AssetRoute>;
+const createInertAwareJoin = () => (...parts: string[]) => {
   try {
     const joined = path.join(...parts);
     return typeof joined === 'string' ? joined : '';
@@ -81,17 +221,19 @@ const STATUSES = new Set(['busy', 'idle', 'waiting_approval', 'exited', 'error',
 const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' };
 
 class HttpError extends Error {
-  constructor(status, message) {
+  declare status: number;
+
+  constructor(status: number, message: string) {
     super(message);
     this.status = status;
   }
 }
 
-function expandHome(value) {
+function expandHome(value: string) {
   return value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value;
 }
 
-async function executable(candidate) {
+async function executable(candidate: string) {
   try {
     return (await stat(candidate)).isFile() && await access(candidate, constants.X_OK).then(() => true);
   } catch {
@@ -123,13 +265,13 @@ export async function resolveRexBin() {
   return null;
 }
 
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+function escapeHtml(value: unknown) {
+  return String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character as '&' | '<' | '>' | '"' | "'"]);
 }
 
-function decodeEntities(value) {
-  return value.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (entity, name) => {
-    const names = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
+function decodeEntities(value: string) {
+  return value.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (entity, name: string) => {
+    const names: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
     const lowered = name.toLowerCase();
     if (lowered in names) return names[lowered];
     const code = lowered.startsWith('#x') ? parseInt(lowered.slice(2), 16) : Number(lowered.slice(1));
@@ -137,7 +279,7 @@ function decodeEntities(value) {
   });
 }
 
-function sanitizeStyle(rawStyle) {
+function sanitizeStyle(rawStyle: string) {
   const safe = [];
   for (const declaration of rawStyle.split(';')) {
     const separator = declaration.indexOf(':');
@@ -166,8 +308,8 @@ function sanitizeStyle(rawStyle) {
   return safe.join('; ');
 }
 
-export function sanitizeTerminalHtml(rawHtml) {
-  const stack = [];
+export function sanitizeTerminalHtml(rawHtml: unknown) {
+  const stack: string[] = [];
   const output = [];
   for (const token of String(rawHtml ?? '').match(/<!--[\s\S]*?(?:-->|$)|<[^>]*>|[^<]+|</g) || []) {
     const tag = token.match(/^<\s*(\/?)\s*(div|span|br)\b([^<>]*?)>$/i);
@@ -198,7 +340,7 @@ export function sanitizeTerminalHtml(rawHtml) {
   return output.join('');
 }
 
-function byteTail(value, limit) {
+function byteTail(value: string, limit: number) {
   const buffer = Buffer.from(value);
   if (buffer.length <= limit) return value;
   let start = buffer.length - limit;
@@ -206,7 +348,7 @@ function byteTail(value, limit) {
   return buffer.subarray(start).toString('utf8');
 }
 
-function trimText(raw) {
+function trimText(raw: unknown) {
   const normalized = String(raw).replace(/\r\n?/g, '\n').replace(/\n$/, '');
   const lines = normalized ? normalized.split('\n') : [];
   const lastLines = lines.slice(-MAX_LINES).join('\n');
@@ -214,12 +356,12 @@ function trimText(raw) {
   return { text, lineCount: text ? text.split('\n').length : 0, truncated: lines.length > MAX_LINES || Buffer.byteLength(lastLines) > MAX_BYTES };
 }
 
-function trimHtml(raw) {
+function trimHtml(raw: unknown) {
   const source = String(raw).replace(/\r\n/g, '\n').replace(/\n$/, '');
   const wrapper = /^<div\s+style\s*=\s*(["'])\s*font-family:\s*monospace\s*;\s*white-space:\s*pre\s*;?\s*\1\s*>([\s\S]*)<\/div\s*>$/i;
   const rows = (source.match(wrapper)?.[2] ?? source).split('\n');
   const limit = MAX_BYTES - Buffer.byteLength(TERMINAL_HTML_OPEN + TERMINAL_HTML_CLOSE);
-  const render = value => value.split('\n').map(row => sanitizeTerminalHtml(row).replace(/[\r\n]/g, ' ')).join('\n');
+  const render = (value: string) => value.split('\n').map(row => sanitizeTerminalHtml(row).replace(/[\r\n]/g, ' ')).join('\n');
   let tail = rows.slice(-MAX_LINES).join('\n');
   let truncated = rows.length > MAX_LINES || Buffer.byteLength(tail) > limit;
   tail = byteTail(tail, limit);
@@ -237,34 +379,34 @@ function trimHtml(raw) {
   };
 }
 
-function validId(value, kind) {
+function validId(value: unknown, kind: string): value is string {
   return typeof value === 'string' && new RegExp(`^(?:${kind}:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`).test(value);
 }
 
-function validateTarget(data) {
+function validateTarget(data: RequestData) {
   if (!validId(data.blockId, 'block')) throw new HttpError(400, 'Invalid blockId');
   if (data.sessionId != null && data.sessionId !== '' && !validId(data.sessionId, 'session')) throw new HttpError(400, 'Invalid sessionId');
   return { blockId: data.blockId, sessionId: data.sessionId || '' };
 }
 
-function queue(concurrency) {
+function queue<Result>(concurrency: number) {
   let active = 0;
-  const waiting = [];
+  const waiting: { job: () => Result | Promise<Result>; resolve: (result: Result) => void; reject: (reason: unknown) => void }[] = [];
   function drain() {
     while (active < concurrency && waiting.length) {
-      const { job, resolve, reject } = waiting.shift();
+      const { job, resolve, reject } = waiting.shift()!;
       active++;
       Promise.resolve().then(job).then(resolve, reject).finally(() => { active--; drain(); });
     }
   }
-  return job => new Promise((resolve, reject) => { waiting.push({ job, resolve, reject }); drain(); });
+  return (job: () => Result | Promise<Result>) => new Promise<Result>((resolve, reject) => { waiting.push({ job, resolve, reject }); drain(); });
 }
 
-function field(record, camel, snake) {
-  return record?.[camel] ?? record?.[snake];
+function field<RecordType, Camel extends keyof RecordType, Snake extends keyof RecordType = never>(record: RecordType | null | undefined, camel: Camel, snake?: Snake) {
+  return record?.[camel] ?? record?.[snake!];
 }
 
-function toEpochMs(value) {
+function toEpochMs(value: unknown) {
   if (value == null || value === '') return 0;
   if (typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value)) {
     const parsed = Date.parse(value);
@@ -275,25 +417,25 @@ function toEpochMs(value) {
   return num < 1e12 ? num * 1000 : num;
 }
 
-function uuidv7Ms(id) {
+function uuidv7Ms(id: unknown) {
   const match = String(id || '').match(/^(?:[a-z]+:)?([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}/i);
   if (!match) return 0;
   const ms = Number.parseInt(match[1] + match[2], 16);
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
-function namedAgent(...labels) {
+function namedAgent(...labels: unknown[]) {
   for (const label of labels) {
     const match = String(label || '').match(/^(CC|Cdx|OC|Pi|DSH|Agy)\s+-\s+(.+)$/);
-    if (match) return { agentType: AGENT_PREFIXES[match[1]], topic: match[2] };
+    if (match) return { agentType: AGENT_PREFIXES[match[1] as keyof typeof AGENT_PREFIXES], topic: match[2] };
   }
   return {};
 }
 
-function processAgent(processInfo) {
+function processAgent(processInfo: RexProcess) {
   const foreground = processInfo?.foreground || {};
   const tokens = [foreground.name, foreground.argv0, foreground.invoked_path, foreground.path].filter(Boolean).map(token => String(token).toLowerCase());
-  const names = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', pi: 'pi', dsh: 'deepseek-harness', agy: 'antigravity', antigravity: 'antigravity' };
+  const names: Record<string, string> = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', pi: 'pi', dsh: 'deepseek-harness', agy: 'antigravity', antigravity: 'antigravity' };
   for (const token of tokens) {
     const basename = path.basename(token).replace(/\.exe$/, '');
     if (names[basename]) return names[basename];
@@ -303,7 +445,7 @@ function processAgent(processInfo) {
   return null;
 }
 
-function fallbackStatus(processInfo, text) {
+function fallbackStatus(processInfo: RexProcess, text: string) {
   if (!processInfo.foreground && processInfo.last_exit != null) return 'exited';
   if (/waiting.{0,30}approval|approval required|allow this|approve this|would you like to|需要.{0,10}(批准|确认)/i.test(text)) return 'waiting_approval';
   if (/\b(?:fatal|error):/i.test(text)) return 'error';
@@ -311,7 +453,7 @@ function fallbackStatus(processInfo, text) {
   return 'idle';
 }
 
-async function defaultRegistry() {
+async function defaultRegistry(): Promise<Registry> {
   try {
     return JSON.parse(await readFile(expandHome(REGISTRY_PATH), 'utf8'));
   } catch {
@@ -319,14 +461,14 @@ async function defaultRegistry() {
   }
 }
 
-function commandFailure(error) {
+function commandFailure(error: CommandError) {
   if (error instanceof HttpError) return error;
   const detail = String(error.stderr || error.message || 'Command failed').trim().slice(0, 1200);
   const status = error.killed || error.code === 'ETIMEDOUT' ? 504 : error.code === 'ENOENT' ? 503 : /not found|does not exist|no such block|unknown block/i.test(detail) ? 404 : 502;
   return new HttpError(status, detail);
 }
 
-function stripJsonComments(raw) {
+function stripJsonComments(raw: string) {
   return String(raw || '').replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_, str) => str || '');
 }
 
@@ -334,7 +476,7 @@ function stripJsonComments(raw) {
  * Resolve the host UI locale for Antigravity sidecar runs without relying on
  * Chromium's OS-inherited `navigator.language`.
  */
-export async function resolveAntigravityHostLocale({ env = process.env, homeDir = os.homedir() } = {}) {
+export async function resolveAntigravityHostLocale({ env = process.env, homeDir = os.homedir() } = {}): Promise<string> {
   const nlsRaw = typeof env.VSCODE_NLS_CONFIG === 'string' ? env.VSCODE_NLS_CONFIG.trim() : '';
   if (nlsRaw) {
     try {
@@ -379,7 +521,7 @@ export async function resolveAntigravityHostLocale({ env = process.env, homeDir 
   return 'en';
 }
 
-function injectHostLocaleMeta(html, hostLocale) {
+function injectHostLocaleMeta(html: string, hostLocale: string) {
   const value = String(hostLocale || '').trim();
   if (!value || typeof html !== 'string' || /<meta\s+name=["']rex-host-locale["']/i.test(html)) {
     return html;
@@ -393,19 +535,20 @@ function injectHostLocaleMeta(html, hostLocale) {
   return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `  ${tag}\n</head>`) : `${tag}\n${html}`;
 }
 
-export function normalizeThemePayload(raw) {
+export function normalizeThemePayload(raw: unknown): ThemePayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const hexRe = /^#[0-9a-f]{6}$/i;
-  const payload = {};
-  if (raw.scheme === 'light' || raw.scheme === 'dark') payload.scheme = raw.scheme;
-  for (const key of ['foreground', 'background', 'cursor']) {
-    if (typeof raw[key] === 'string' && hexRe.test(raw[key].trim())) {
-      payload[key] = raw[key].trim().toLowerCase();
+  const payload: ThemePayload = {};
+  const fields = raw as Record<string, unknown>;
+  if (fields.scheme === 'light' || fields.scheme === 'dark') payload.scheme = fields.scheme;
+  for (const key of ['foreground', 'background', 'cursor'] as const) {
+    if (typeof fields[key] === 'string' && hexRe.test(fields[key].trim())) {
+      payload[key] = fields[key].trim().toLowerCase();
     }
   }
-  if (Array.isArray(raw.palette) && raw.palette.length > 0) {
-    const slots = new Map();
-    for (const entry of raw.palette) {
+  if (Array.isArray(fields.palette) && fields.palette.length > 0) {
+    const slots = new Map<number, string>();
+    for (const entry of fields.palette) {
       if (typeof entry !== 'string') return null;
       const match = entry.trim().match(/^(\d{1,3})=#?([0-9a-f]{6})$/i);
       if (!match) return null;
@@ -422,9 +565,9 @@ export function normalizeThemePayload(raw) {
   return Object.keys(payload).length ? payload : null;
 }
 
-async function persistHostThemeSnapshot(themePath, { host = '', conversationId = '', theme }) {
+async function persistHostThemeSnapshot(themePath: string, { host = '', conversationId = '', theme }: HostThemeEntry) {
   if (!themePath || !theme) return false;
-  let current = { version: 1, default: null, hosts: {}, conversations: {} };
+  let current: ThemeCache = { version: 1, default: null, hosts: {}, conversations: {} };
   try {
     const raw = JSON.parse(await readFile(expandHome(themePath), 'utf8'));
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -462,10 +605,10 @@ async function persistHostThemeSnapshot(themePath, { host = '', conversationId =
   return true;
 }
 
-export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
+export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets }: BackendOptions = {}): Promise<BoardBackend> {
   const resolvedThemePath = themePath !== undefined ? themePath : (execute === executeFile ? THEME_CACHE_PATH : null);
-  let themeWriteChain = Promise.resolve();
-  const saveHostTheme = (entry) => {
+  let themeWriteChain: Promise<void | boolean> = Promise.resolve();
+  const saveHostTheme = (entry: HostThemeEntry) => {
     if (!resolvedThemePath || !entry?.theme) return Promise.resolve(false);
     const next = themeWriteChain.then(() => persistHostThemeSnapshot(resolvedThemePath, entry).catch(() => false));
     themeWriteChain = next.catch(() => false);
@@ -484,18 +627,18 @@ export async function createBackend({ conversationId, getConversationId = () => 
     if (typeof getHostTheme !== 'function') return null;
     try {
       const theme = await getHostTheme();
-      return theme && typeof theme === 'object' && !Array.isArray(theme) ? theme : null;
+      return theme && typeof theme === 'object' && !Array.isArray(theme) ? theme as HostThemePayload : null;
     } catch {
       return null;
     }
   };
-  const enqueue = queue(4);
-  const inspections = new Map();
-  const firstSeen = new Map();
-  const closingBlocks = new Map();
-  let snapshot;
+  const enqueue = queue<ExecuteResult>(4);
+  const inspections = new Map<string, { at: number; pending: boolean; promise: Promise<BlockInspection> }>();
+  const firstSeen = new Map<string, number>();
+  const closingBlocks = new Map<string, number>();
+  let snapshot: InspectedBlock[] | null | undefined;
   let snapshotAt = 0;
-  let discovering;
+  let discovering: Promise<InspectedBlock[]> | null | undefined;
   let discoverGen = 0;
   let rpcInstance = injectedRpc ?? null;
   let rpcResolved = injectedRpc !== undefined;
@@ -510,36 +653,36 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return rpcInstance;
   }
 
-  async function command(file, args, sessionId = '') {
+  async function command(file: string | null, args: string[], sessionId = '') {
     if (!binary) throw new HttpError(503, 'Rex CLI is unavailable; configure REX_BIN.');
     try {
-      const result = await enqueue(() => execute(file, args, {
+      const result = await enqueue(() => execute(file!, args, {
         encoding: 'utf8', timeout: 15000, maxBuffer: 72 * 1024 * 1024,
         env: { ...process.env, REX_BIN: binary, ...(sessionId ? { REX_SESSION: sessionId } : {}) },
       }));
       return typeof result === 'string' ? result : result.stdout;
     } catch (error) {
-      throw commandFailure(error);
+      throw commandFailure(error as CommandError);
     }
   }
 
-  async function rexJson(args) {
+  async function rexJson<Result>(args: string[]): Promise<Result> {
     return JSON.parse(await command(binary, args));
   }
 
-  async function inspect(block) {
+  async function inspect(block: DiscoveredBlock) {
     const key = `${block.sessionId}/${block.blockId}`;
     const cached = inspections.get(key);
     if (cached && (cached.pending || Date.now() - cached.at < cacheTtl)) return cached.promise;
-    const entry = { at: 0, pending: true };
-    entry.promise = (async () => {
+    const entry = { at: 0, pending: true } as { at: number; pending: boolean; promise: Promise<BlockInspection> };
+    entry.promise = (async (): Promise<BlockInspection> => {
       try {
         return JSON.parse(await command('python3', [SUBAGENT_CTL, 'inspect', block.blockId, '--session', block.sessionId, '--json'], block.sessionId));
       } catch {
         try {
           const scope = ['-s', block.sessionId, '-b', block.blockId];
-          const processInfo = await rexJson(['block', 'call', ...scope, 'process']);
-          const titleInfo = await rexJson(['block', 'call', ...scope, 'title']).catch(() => ({}));
+          const processInfo = await rexJson<RexProcess>(['block', 'call', ...scope, 'process']);
+          const titleInfo = await rexJson<{ title?: string }>(['block', 'call', ...scope, 'title']).catch((): { title?: string } => ({}));
           const capture = await command(binary, ['capture', ...scope, '--trim']).catch(() => '');
           return { agentType: processAgent(processInfo), cwd: processInfo.foreground?.cwd || '', title: titleInfo.title || '', status: fallbackStatus(processInfo, capture), tailPreview: trimText(capture).text.split('\n').slice(-40) };
         } catch {
@@ -556,17 +699,17 @@ export async function createBackend({ conversationId, getConversationId = () => 
     if (!discovering) {
       const gen = discoverGen;
       discovering = (async () => {
-        const listed = await rexJson(['ls', '--json']).catch(() => ({ sessions: [] }));
+        const listed = await rexJson<RexSession[] | { sessions?: RexSession[] }>(['ls', '--json']).catch(() => ({ sessions: [] }));
         const sessions = Array.isArray(listed) ? listed : listed.sessions || [];
-        const found = [];
+        const found: DiscoveredBlock[] = [];
         await Promise.all(sessions.map(async session => {
           const sessionId = field(session, 'sessionId', 'session_id') || session.id;
           if (!validId(sessionId, 'session')) return;
           const [details, listedBlocks] = await Promise.all([
-            rexJson(['session', 'inspect', sessionId, '--json']).catch(() => null),
-            rexJson(['block', 'ls', '-s', sessionId, '--json']).catch(() => null),
+            rexJson<RexSession>(['session', 'inspect', sessionId, '--json']).catch(() => null),
+            rexJson<{ blocks?: RexBlock[] }>(['block', 'ls', '-s', sessionId, '--json']).catch(() => null),
           ]);
-          const byId = new Map();
+          const byId = new Map<string, RexBlock>();
           for (const block of listedBlocks?.blocks || []) {
             const blockId = field(block, 'blockId', 'block_id') || block.id;
             if (validId(blockId, 'block')) byId.set(blockId, block);
@@ -620,12 +763,12 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return discovering;
   }
 
-  async function board(data) {
-    const scope = data.scope || 'conv';
+  async function board(data: RequestData): Promise<BoardPayload> {
+    const scope = (data.scope || 'conv') as BoardScope;
     if (!['conv', 'managed', 'all'].includes(scope)) throw new HttpError(400, 'Invalid scope');
     const currentConversation = typeof data.conversationId === 'string' && data.conversationId ? data.conversationId : getConversationId() || '';
-    const [registry, activeBlocks] = await Promise.all([Promise.resolve().then(loadRegistry).catch(() => ({ blocks: {} })), discover()]);
-    const records = new Map();
+    const [registry, activeBlocks] = await Promise.all([Promise.resolve().then(loadRegistry).catch((): Registry => ({ blocks: {} })), discover()]);
+    const records = new Map<string, RegistryRecord>();
     for (const [key, record] of Object.entries(registry?.blocks || {})) {
       if (!record || typeof record !== 'object') continue;
       const blockId = field(record, 'blockId', 'block_id') || key;
@@ -645,7 +788,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
       }
     }
     const discoveredAt = Date.now();
-    const agents = (await Promise.all([...ids].map(async blockId => {
+    const agents = (await Promise.all([...ids].map(async (blockId): Promise<RankedAgent | null> => {
       const block = live.get(blockId);
       if (supersededBlocks.has(blockId) && !block) return null;
       const registered = records.has(blockId);
@@ -668,7 +811,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
       const tail = field(details, 'tailPreview', 'tail_preview') || [];
       const rawStatusHint = field(record, 'status', 'status_hint') || '';
       const rawLastAction = field(record, 'lastAction', 'last_action') || '';
-      const isClosingNow = closingBlocks.has(blockId) && (discoveredAt - closingBlocks.get(blockId) < 20_000);
+      const isClosingNow = closingBlocks.has(blockId) && (discoveredAt - closingBlocks.get(blockId)! < 20_000);
       if (!isClosingNow && closingBlocks.has(blockId)) closingBlocks.delete(blockId);
       const isClosedInRegistry = record.closed === true && rawLastAction === 'close';
       const effectiveAlive = !!block && !isClosedInRegistry;
@@ -690,7 +833,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
       const rawCreatedAt = field(record, 'createdAt', 'created_at');
       const rawUpdatedAt = field(record, 'updatedAt', 'updated_at');
       const restoredFromTs = restoredFrom ? (toEpochMs(rawCreatedAt) || uuidv7Ms(restoredFrom)) : 0;
-      const sortTs = restoredFromTs || uuidTs || toEpochMs(rawCreatedAt) || toEpochMs(rawUpdatedAt) || firstSeen.get(blockId);
+      const sortTs = restoredFromTs || uuidTs || toEpochMs(rawCreatedAt) || toEpochMs(rawUpdatedAt) || firstSeen.get(blockId)!;
       return {
         _sortTs: sortTs,
         blockId, sessionId: block?.sessionId || field(record, 'sessionId', 'session_id') || '',
@@ -708,13 +851,15 @@ export async function createBackend({ conversationId, getConversationId = () => 
         ...(restoredFrom ? { restoredFrom } : {}),
         ...(restoredTo ? { restoredTo } : {}),
         conversationId: field(record, 'conversationId', 'conversation_id') || '',
-        createdAt: rawCreatedAt || uuidTs || firstSeen.get(blockId),
-        updatedAt: rawUpdatedAt || uuidTs || firstSeen.get(blockId), alive: effectiveAlive,
+        createdAt: rawCreatedAt || uuidTs || firstSeen.get(blockId)!,
+        updatedAt: rawUpdatedAt || uuidTs || firstSeen.get(blockId)!, alive: effectiveAlive,
         tailPreview: trimText(Array.isArray(tail) ? tail.join('\n') : String(tail)).text.split('\n').filter(Boolean).slice(-40),
       };
-    }))).filter(Boolean).sort((left, right) => (right._sortTs - left._sortTs) || right.blockId.localeCompare(left.blockId)).map(({ _sortTs, ...agent }) => agent);
-    const belongs = agent => !!currentConversation && agent.conversationId === currentConversation;
-    const isExited = agent => !agent.alive || agent.status === 'exited';
+    }))).filter(agent => agent !== null)
+      .sort((left, right) => (right._sortTs - left._sortTs) || right.blockId.localeCompare(left.blockId))
+      .map(({ _sortTs, ...agent }) => agent);
+    const belongs = (agent: Agent) => !!currentConversation && agent.conversationId === currentConversation;
+    const isExited = (agent: Agent) => !agent.alive || agent.status === 'exited';
     const counts = {
       conv: agents.filter(belongs).length,
       managed: agents.filter(agent => agent.managed).length,
@@ -731,8 +876,8 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), ...(hostTheme ? { hostTheme } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
   }
 
-  async function readBlockSnapshot(blockId) {
-    const registry = await Promise.resolve().then(loadRegistry).catch(() => ({ blocks: {} }));
+  async function readBlockSnapshot(blockId: string): Promise<BlockSnapshot | null> {
+    const registry = await Promise.resolve().then(loadRegistry).catch((): Registry => ({ blocks: {} }));
     const record = registry?.blocks?.[blockId];
     if (!record || typeof record !== 'object') return null;
     const snapPath = field(record, 'snapshotFile', 'snapshot_file');
@@ -745,14 +890,14 @@ export async function createBackend({ conversationId, getConversationId = () => 
     }
   }
 
-  async function capture(data) {
+  async function capture(data: RequestData): Promise<CapturePayload> {
     const { blockId, sessionId } = validateTarget(data);
     if (data.source === 'snapshot') {
       const snapshot = await readBlockSnapshot(blockId);
       if (!snapshot) throw new HttpError(404, 'Snapshot not found');
       const term = snapshot.terminal && typeof snapshot.terminal === 'object' ? snapshot.terminal : {};
-      const cols = Number.isInteger(term.cols) && term.cols > 0 ? term.cols : 120;
-      const rows = Number.isInteger(term.rows) && term.rows > 0 ? term.rows : 36;
+      const cols = Number.isInteger(term.cols) && term.cols! > 0 ? term.cols! : 120;
+      const rows = Number.isInteger(term.rows) && term.rows! > 0 ? term.rows! : 36;
       const rawVt = typeof term.vt === 'string' ? term.vt : (typeof term.text === 'string' ? term.text : '');
       const normalized = String(rawVt).replace(/\r?\n$/, '');
       const lines = normalized ? normalized.split(/\r?\n/) : [];
@@ -776,16 +921,16 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const rpc = await getRpc();
     const sizeInfo = rpc && sessionId
       ? await rpc.blockCall(sessionId, blockId, 'size').catch(() => null)
-      : await rexJson(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
-    const cols = Number.isInteger(sizeInfo?.columns) && sizeInfo.columns > 0 ? sizeInfo.columns : 120;
-    const rows = Number.isInteger(sizeInfo?.rows) && sizeInfo.rows > 0 ? sizeInfo.rows : 36;
+      : await rexJson<RexTerminalSize>(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
+    const cols = Number.isInteger(sizeInfo?.columns) && sizeInfo!.columns > 0 ? sizeInfo!.columns : 120;
+    const rows = Number.isInteger(sizeInfo?.rows) && sizeInfo!.rows > 0 ? sizeInfo!.rows : 36;
     if (data.mode === 'vt') {
       let rawVt = '';
       if (rpc && sessionId) {
         rawVt = await rpc.formatVt(sessionId, blockId).catch(() => '');
       }
       if (!rawVt && execute === executeFile) {
-        const formatted = await rexJson([
+        const formatted = await rexJson<{ content?: string }>([
           'block', 'call', ...scope, '-b', blockId, 'format',
           JSON.stringify({
             format: 'vt',
@@ -825,17 +970,17 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return { blockId, sessionId, html: rendered.html, text, cols, rows, owner: sizeInfo?.owner || '', lineCount: rendered.lineCount, truncated: rendered.truncated || !!plain?.truncated, capturedAt: Date.now() };
   }
 
-  async function stream(data) {
+  async function stream(data: RequestData) {
     const { blockId, sessionId } = validateTarget(data);
     const rpc = await getRpc();
     if (!rpc || !sessionId) {
       return { ok: true, supported: false, blockId, sessionId };
     }
-    const res = await rpc.pollStream(sessionId, blockId, { seq: data.seq, waitMs: data.waitMs });
+    const res = await rpc.pollStream(sessionId, blockId, { seq: data.seq, waitMs: data.waitMs } as RexStreamOptions);
     return { ...res, supported: true };
   }
 
-  async function resize(data) {
+  async function resize(data: RequestData) {
     const { blockId, sessionId } = validateTarget(data);
     const columns = Number(data.columns);
     const rows = Number(data.rows);
@@ -846,7 +991,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
       throw new HttpError(400, 'rows must be an integer between 4 and 200');
     }
     const scope = sessionId ? ['-s', sessionId] : [];
-    const resizeArgs = { columns, rows };
+    const resizeArgs: { columns: number; rows: number; cell_width_px?: number; cell_height_px?: number } = { columns, rows };
     const cellWidthPx = Number(data.cellWidthPx);
     const cellHeightPx = Number(data.cellHeightPx);
     if (Number.isInteger(cellWidthPx) && cellWidthPx >= 2 && cellWidthPx <= 64) {
@@ -858,7 +1003,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const rpc = await getRpc();
     const sizeInfo = rpc && sessionId
       ? await rpc.blockCall(sessionId, blockId, 'size').catch(() => null)
-      : await rexJson(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
+      : await rexJson<RexTerminalSize>(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
     const myClientId = rpc?.getClientId?.() || '';
     const previousOwner = sizeInfo?.owner || null;
     let effectiveOwner = previousOwner;
@@ -943,7 +1088,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
     };
   }
 
-  async function theme(data) {
+  async function theme(data: RequestData) {
     const themePayload = normalizeThemePayload(data.theme);
     if (!themePayload) throw new HttpError(400, 'theme must contain valid theme fields');
     const saved = await saveHostTheme({
@@ -959,7 +1104,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const rpc = await getRpc();
     const sizeInfo = rpc && sessionId
       ? await rpc.blockCall(sessionId, blockId, 'size').catch(() => null)
-      : await rexJson(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
+      : await rexJson<RexTerminalSize>(['block', 'call', ...scope, '-b', blockId, 'size']).catch(() => null);
     const myClientId = rpc?.getClientId?.() || '';
     const owner = sizeInfo?.owner || null;
     const canApply = !!sizeInfo && (!owner || (!!rpc && !!myClientId && owner === myClientId));
@@ -974,16 +1119,16 @@ export async function createBackend({ conversationId, getConversationId = () => 
       }
       return { ok: true, saved, applied: true, owner };
     } catch (err) {
-      return { ok: true, saved, applied: false, owner, error: err?.message || 'set_theme failed' };
+      return { ok: true, saved, applied: false, owner, error: (err as Error | null)?.message || 'set_theme failed' };
     }
   }
 
-  async function input(data) {
+  async function input(data: RequestData) {
     const { blockId, sessionId } = validateTarget(data);
     if (typeof data.data !== 'string' || !data.data.length) throw new HttpError(400, 'data must be a non-empty string');
     if (Buffer.byteLength(data.data) > 64 * 1024) throw new HttpError(413, 'input data is too large');
     const rpc = await getRpc();
-    let result;
+    let result: unknown;
     if (rpc && sessionId) {
       result = await rpc.blockCall(sessionId, blockId, 'write', { data: data.data });
     } else {
@@ -996,13 +1141,13 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return { ok: true, result };
   }
 
-  async function action(data) {
+  async function action(data: RequestData) {
     const { blockId, sessionId } = validateTarget(data);
     const commands = { approve: 'approve', send: 'send', interrupt: 'stop', close: 'stop', restore: 'restore' };
-    if (!Object.hasOwn(commands, data.action)) throw new HttpError(400, 'Unsupported action');
+    if (!Object.hasOwn(commands, data.action as PropertyKey)) throw new HttpError(400, 'Unsupported action');
     if (data.action === 'send' && (typeof data.task !== 'string' || !data.task.trim())) throw new HttpError(400, 'task must be a non-empty string');
-    if (data.action === 'send' && Buffer.byteLength(data.task) > MAX_BYTES / 2) throw new HttpError(413, 'task is too large');
-    const args = [SUBAGENT_CTL, commands[data.action], blockId];
+    if (data.action === 'send' && Buffer.byteLength(data.task as string) > MAX_BYTES / 2) throw new HttpError(413, 'task is too large');
+    const args = [SUBAGENT_CTL, commands[data.action as keyof typeof commands], blockId];
     if (sessionId) args.push('--session', sessionId);
     if (data.action === 'send') args.push(`--task=${data.task}`);
     if (data.action === 'close') args.push('--close');
@@ -1017,11 +1162,12 @@ export async function createBackend({ conversationId, getConversationId = () => 
       if (data.action === 'close') closingBlocks.delete(blockId);
       throw err;
     }
-    let result;
+    let result: { ok?: boolean; errors?: unknown[]; error?: string } | string | null;
     try { result = JSON.parse(output); } catch { result = output.trim(); }
-    if (result?.ok === false || (Array.isArray(result?.errors) && result.errors.length)) {
+    const actionResult = result as Exclude<typeof result, string>;
+    if (actionResult?.ok === false || (Array.isArray(actionResult?.errors) && actionResult.errors.length)) {
       if (data.action === 'close') closingBlocks.delete(blockId);
-      throw new HttpError(502, result.error || JSON.stringify(result.errors));
+      throw new HttpError(502, actionResult.error || JSON.stringify(actionResult.errors));
     }
     discoverGen += 1;
     discovering = null;
@@ -1046,7 +1192,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return resolveGhosttyDir();
   };
 
-  const routes = {
+  const routes: Record<string, AssetRoute> = {
     '/': [webDir, 'index.html', 'text/html; charset=utf-8'],
     '/full': [webDir, 'index.html', 'text/html; charset=utf-8'],
     '/styles.css': [webDir, 'styles.css', 'text/css; charset=utf-8'],
@@ -1055,9 +1201,9 @@ export async function createBackend({ conversationId, getConversationId = () => 
     '/vendor/ghostty-vt.wasm': [resolveAssetDir, 'ghostty-vt.wasm', 'application/wasm'],
   };
 
-  function readInMemoryAsset(pathname, filename) {
+  function readInMemoryAsset(pathname: string, filename: string) {
     if (!staticAssets) return undefined;
-    const lookup = key => (staticAssets instanceof Map ? staticAssets.get(key) : Object.hasOwn(staticAssets, key) ? staticAssets[key] : undefined);
+    const lookup = (key: string) => (staticAssets instanceof Map ? staticAssets.get(key) : Object.hasOwn(staticAssets, key) ? staticAssets[key] : undefined);
     const asset = lookup(pathname) ?? lookup(`/${filename}`) ?? lookup(filename);
     if (asset === undefined || asset === null) return undefined;
     if (typeof asset === 'string' || Buffer.isBuffer(asset) || asset instanceof Uint8Array) {
@@ -1069,8 +1215,8 @@ export async function createBackend({ conversationId, getConversationId = () => 
     return undefined;
   }
 
-  async function handle(method, pathname, data = {}, headers = {}) {
-    let response;
+  async function handle(method: string, pathname: string, data: RequestData = {}, headers: IncomingHttpHeaders = {}): Promise<BackendHandleResponse> {
+    let response: Omit<BackendHandleResponse, 'headers'> & { headers?: Record<string, string> };
     try {
       if (method === 'GET' && pathname === '/preload.js') {
         response = { status: 200, contentType: 'application/javascript; charset=utf-8', body: '' };
@@ -1088,7 +1234,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
             const directory = typeof baseDir === 'function' ? baseDir() : baseDir;
             response = { status: 200, contentType, body: await readFile(path.join(directory, filename), encoding) };
           } catch (error) {
-            if (error.code !== 'ENOENT') throw error;
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
             response = filename === 'index.html'
               ? { status: 200, contentType, body: '<!doctype html><html><head><meta charset="utf-8"><title>Rex Subagents</title></head><body><h1>Rex Subagents</h1><p>The board UI is not installed yet. The backend is ready at /api/health.</p></body></html>' }
               : { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Static resource is not installed yet.' };
@@ -1113,13 +1259,14 @@ export async function createBackend({ conversationId, getConversationId = () => 
         if (pathname === '/api/input') result = await input(data);
         if (pathname === '/api/resize') result = await resize(data);
         if (pathname === '/api/theme') result = await theme(data);
-        const etagHeader = result.etag ? { ETag: `"${result.etag}"` } : {};
+        const etag = (result as { etag?: string }).etag;
+        const etagHeader: Record<string, string> = etag ? { ETag: `"${etag}"` } : {};
         const conditional = headers['if-none-match'];
-        const matches = conditional && result.etag && conditional.split(',').some(value => ['*', `"${result.etag}"`, `W/"${result.etag}"`].includes(value.trim()));
+        const matches = conditional && etag && conditional.split(',').some(value => ['*', `"${etag}"`, `W/"${etag}"`].includes(value.trim()));
         response = { status: matches ? 304 : 200, contentType: 'application/json; charset=utf-8', body: matches ? '' : JSON.stringify(result), headers: etagHeader };
       }
     } catch (error) {
-      response = { status: error.status || 500, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ ok: false, error: error.message || 'Internal server error' }) };
+      response = { status: (error as CommandError).status || 500, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ ok: false, error: (error as Error).message || 'Internal server error' }) };
     }
     return { ...response, headers: { ...SECURITY_HEADERS, ...response.headers } };
   }
@@ -1132,9 +1279,9 @@ export async function createBackend({ conversationId, getConversationId = () => 
   };
 }
 
-async function readJsonBody(request) {
+async function readJsonBody(request: IncomingMessage): Promise<RequestData> {
   let size = 0;
-  const chunks = [];
+  const chunks: Buffer[] = [];
   for await (const chunk of request) {
     size += chunk.length;
     if (size > MAX_BYTES) throw new HttpError(413, 'Request body is too large');
@@ -1147,24 +1294,24 @@ async function readJsonBody(request) {
   return body;
 }
 
-export async function startStandaloneServer({ port = 0, backend, ...options } = {}) {
+export async function startStandaloneServer({ port = 0, backend, ...options }: StandaloneServerOptions = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new HttpError(400, 'Invalid standalone port');
   const service = backend || await createBackend(options);
   const server = createServer(async (request, response) => {
-    let result;
+    let result: BackendHandleResponse;
     try {
-      const url = new URL(request.url, 'http://127.0.0.1');
+      const url = new URL(request.url!, 'http://127.0.0.1');
       const data = { ...Object.fromEntries(url.searchParams), ...(request.method === 'POST' ? await readJsonBody(request) : {}) };
-      result = await service.handle(request.method, url.pathname, data, request.headers);
+      result = await service.handle(request.method!, url.pathname, data, request.headers);
     } catch (error) {
-      result = { status: error.status || 500, contentType: 'application/json; charset=utf-8', headers: SECURITY_HEADERS, body: JSON.stringify({ ok: false, error: error.message }) };
+      result = { status: (error as CommandError).status || 500, contentType: 'application/json; charset=utf-8', headers: SECURITY_HEADERS, body: JSON.stringify({ ok: false, error: (error as Error).message }) };
     }
     response.writeHead(result.status, { 'Content-Type': result.contentType, ...result.headers });
     response.end(result.body);
   });
   server.requestTimeout = 30000;
   if (!backend) server.once('close', () => service.close?.());
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   return server;
 }
 
@@ -1172,14 +1319,15 @@ export { STATIC_ASSETS };
 
 async function main() {
   const standalone = process.argv.slice(2).find(argument => argument.startsWith('--standalone-port='));
-  let server;
-  let close;
+  let server: { closeIdleConnections?: () => void };
+  let close: () => Promise<unknown>;
   if (standalone) {
     const value = standalone.slice('--standalone-port='.length);
     if (!/^\d+$/.test(value)) throw new HttpError(400, 'Invalid standalone port');
-    server = await startStandaloneServer({ port: Number(value) });
-    close = () => new Promise(resolve => server.close(resolve));
-    console.log(`[rex-board] listening on http://127.0.0.1:${server.address().port}`);
+    const standaloneServer = await startStandaloneServer({ port: Number(value) });
+    server = standaloneServer;
+    close = () => new Promise(resolve => standaloneServer.close(resolve));
+    console.log(`[rex-board] listening on http://127.0.0.1:${(standaloneServer.address() as import('node:net').AddressInfo).port}`);
   } else if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const { SidecarApp, Response } = await import('sidecar_sdk');
     const app = new SidecarApp();
@@ -1187,7 +1335,7 @@ async function main() {
       getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
       getHostLocale: resolveAntigravityHostLocale,
     });
-    const adapter = async (method, pathname, data) => {
+    const adapter = async (method: string, pathname: string, data: RequestData) => {
       const result = await backend.handle(method, pathname, data);
       return new Response(result.body, { contentType: result.contentType, status: result.status, headers: result.headers });
     };

@@ -11,15 +11,20 @@ Antigravity Sidecar UI plugin providing a live task board and interactive Rex te
 ```text
 packages/rex-superagent-ui-antigravity/
 ├── package.json                    # Depends on @bigmogician/rex-superagent-board + build/dev/test
+├── tsconfig.json                   # tsc --noEmit config (extends ../../tsconfig.base.json)
 ├── plugin.json                     # Antigravity plugin manifest (name: rex-superagent-ui)
 ├── assets/logo.svg                 # Plugin icon
 ├── rules/AGENTS.md                 # Default --detached spawn & one-click pill rules
+├── src/
+│   ├── main.ts                     # Wrapper entrypoint source (Sidecar SDK mode + standalone HTTP mode)
+│   └── types/sidecar.d.ts          # Ambient types for `sidecar_sdk` and the vendored board backend
 ├── scripts/
+│   ├── build.mjs                   # runBuild(): sync-vendor + esbuild src/main.ts -> sidecars/rex_board/main.mjs
 │   └── sync-vendor.mjs             # Syncs shared board + ghostty-web vendor assets into sidecars/rex_board/
 ├── sidecars/rex_board/
 │   ├── sidecar.json                # Sidecar entrypoint & dual-view config
 │   ├── package.json                # Sidecar ESM marker (type: module)
-│   └── main.mjs                    # Wrapper entrypoint (Sidecar SDK mode + standalone HTTP mode)
+│   └── main.mjs                    # Generated from src/main.ts by scripts/build.mjs (never edit by hand)
 ├── tests/
 │   ├── test_server.mjs             # Backend unit & SDK integration tests (11 test groups)
 │   └── test_ghostty_e2e.mjs        # Live Rex + Playwright browser E2E suite
@@ -69,15 +74,16 @@ All `/api/*` responses include `X-Content-Type-Options: nosniff` and `Cache-Cont
 | `POST /api/resize` | `{ blockId, sessionId?, columns (10-500), rows (4-200), cellWidthPx?, cellHeightPx?, theme? }` | Resizes PTY; syncs `set_theme` when block has no external `owner` |
 | `POST /api/action` | `{ action: "approve"\|"send"\|"interrupt"\|"close", blockId, sessionId?, task? }` | Validates payload and invokes `subagent_ctl.py` (`send` task max 128 KB) |
 
-## Self-Contained Vendor Sync (`sync-vendor`)
+## Self-Contained Vendor Sync (`sync-vendor`) & Sidecar Build
 
 ```sh
-pnpm --filter @bigmogician/rex-superagent-ui-antigravity build
-# equivalent to
+pnpm --filter @bigmogician/rex-superagent-ui-antigravity build   # sync-vendor + compile src/main.ts
+node packages/rex-superagent-ui-antigravity/scripts/build.mjs --quiet
+# vendor sync only
 node packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs
 ```
 
-`sync-vendor.mjs` copies the shared board backend, RPC module, web assets, and `ghostty-web` artifacts (`ghostty-web.umd.cjs` and `ghostty-vt.wasm`) into `sidecars/rex_board/` (gitignored), so the installed plugin runs with zero `node_modules` dependencies.
+`sync-vendor.mjs` copies the shared board backend (`dist/backend.mjs`, falling back to `src/backend.mjs`), RPC module, web assets, and `ghostty-web` artifacts (`ghostty-web.umd.cjs` and `ghostty-vt.wasm`) into `sidecars/rex_board/` (gitignored), so the installed plugin runs with zero `node_modules` dependencies. `scripts/build.mjs` then compiles `src/main.ts` into `sidecars/rex_board/main.mjs` (ESM, `bundle: false`, so the dynamic `import('./backend.mjs')` / `import('sidecar_sdk')` and top-level await survive verbatim).
 
 ## Running Tests
 

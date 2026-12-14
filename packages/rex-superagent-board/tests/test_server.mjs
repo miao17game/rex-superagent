@@ -7,12 +7,12 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBackend, resolveAntigravityHostLocale, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../src/backend.mjs';
-import { getDefaultRexSocketCandidates, resolveRexSocketPath } from '../src/rex_rpc.mjs';
+import { createBackend, resolveAntigravityHostLocale, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../dist/backend.mjs';
+import { getDefaultRexSocketCandidates, resolveRexSocketPath } from '../dist/rex_rpc.mjs';
 
 const require = createRequire(import.meta.url);
 const TEST_PATH = fileURLToPath(import.meta.url);
-const MAIN_PATH = fileURLToPath(new URL('../src/backend.mjs', import.meta.url));
+const MAIN_PATH = fileURLToPath(new URL('../dist/backend.mjs', import.meta.url));
 
 function resolveGhosttyDist() {
   try {

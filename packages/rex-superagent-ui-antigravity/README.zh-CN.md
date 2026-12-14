@@ -11,15 +11,20 @@ Antigravity 专用插件包，为 `rex-superagent` 编排的 CLI Subagent 提供
 ```text
 packages/rex-superagent-ui-antigravity/
 ├── package.json                    # 依赖 @bigmogician/rex-superagent-board 及 build / dev / test 脚本
+├── tsconfig.json                   # tsc --noEmit 配置（继承 ../../tsconfig.base.json）
 ├── plugin.json                     # Antigravity 插件元信息（name: rex-superagent-ui）与推荐提示词
 ├── assets/logo.svg                 # 插件图标
 ├── rules/AGENTS.md                 # 默认后台启动与直达胶囊引导规则
+├── src/
+│   ├── main.ts                     # 入口源码（Sidecar SDK 模式 + 独立 HTTP 模式）
+│   └── types/sidecar.d.ts          # `sidecar_sdk` 与随包板后端的类型声明
 ├── scripts/
+│   ├── build.mjs                   # runBuild()：同步产物 + esbuild 编译 src/main.ts -> sidecars/rex_board/main.mjs
 │   └── sync-vendor.mjs             # 同步共享看板与 ghostty-web 产物到 sidecars/rex_board/
 ├── sidecars/rex_board/
 │   ├── sidecar.json                # Sidecar 启动方式与双视图入口配置
 │   ├── package.json                # sidecar ESM 标记（type: module）
-│   └── main.mjs                    # 入口封装（Sidecar SDK 模式 + 独立 HTTP 模式）
+│   └── main.mjs                    # 由 scripts/build.mjs 从 src/main.ts 生成，不要手改
 ├── tests/
 │   ├── test_server.mjs             # 后端单测与 SDK 集成测试（11 组测试）
 │   └── test_ghostty_e2e.mjs        # 真实 Rex + Playwright 浏览器 E2E 测试
@@ -69,16 +74,17 @@ packages/rex-superagent-ui-antigravity/
 | `POST /api/resize` | JSON: `{ blockId, sessionId?, columns (10-500), rows (4-200), cellWidthPx?, cellHeightPx?, theme? }` | 调整终端尺寸；若块当前无外部 `owner`（如 detached 块）且传入合法 `theme`（`scheme` + 6 位十六进制颜色），同步调用 `set_theme` |
 | `POST /api/action` | JSON: `{ action: "approve"\|"send"\|"interrupt"\|"close", blockId, sessionId?, task? }` | 参数校验后调用 `subagent_ctl.py` 执行对应控制操作（`send` 时 `task` 非空且上限 128 KB），执行后清空发现缓存 |
 
-## `sync-vendor` 机制
+## `sync-vendor` 机制与 sidecar 构建
 
 ```sh
-# 单独同步产物
+# 同步产物并编译 sidecar
 pnpm --filter @bigmogician/rex-superagent-ui-antigravity build
-# 等价于
+node packages/rex-superagent-ui-antigravity/scripts/build.mjs --quiet
+# 只同步产物
 node packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs
 ```
 
-`sync-vendor.mjs` 会把共享看板的后端、RPC 模块、Web 前端以及 `ghostty-web` 运行产物（`ghostty-web.umd.cjs` 和 `ghostty-vt.wasm`）同步到 `sidecars/rex_board/`（`.gitignore` 排除），部署后脱离 `node_modules` 即可独立运行。
+`sync-vendor.mjs` 会把共享看板的后端（优先 `dist/backend.mjs`，回退 `src/backend.mjs`）、RPC 模块、Web 前端以及 `ghostty-web` 运行产物（`ghostty-web.umd.cjs` 和 `ghostty-vt.wasm`）同步到 `sidecars/rex_board/`（`.gitignore` 排除），部署后脱离 `node_modules` 即可独立运行。随后 `scripts/build.mjs` 把 `src/main.ts` 编译成 `sidecars/rex_board/main.mjs`（ESM，`bundle: false`，保证 `import('./backend.mjs')`、`import('sidecar_sdk')` 与顶层 await 原样保留）。
 
 ## 测试运行方式
 

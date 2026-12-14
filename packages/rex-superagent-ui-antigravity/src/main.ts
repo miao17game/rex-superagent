@@ -1,10 +1,15 @@
 import { existsSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SIDECAR_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(SIDECAR_DIR, 'web');
 const VENDOR_DIR = path.join(WEB_DIR, 'vendor');
+
+interface ShutdownableServer {
+  closeIdleConnections?: () => void;
+}
 
 const backendModule = await (async () => {
   const localBackend = path.join(SIDECAR_DIR, 'backend.mjs');
@@ -32,14 +37,15 @@ async function main() {
     webDir: existsSync(path.join(WEB_DIR, 'index.html')) ? WEB_DIR : undefined,
     vendorDir: existsSync(path.join(VENDOR_DIR, 'ghostty-vt.wasm')) ? VENDOR_DIR : undefined,
   };
-  let server;
-  let close;
+  let server: ShutdownableServer | undefined;
+  let close: () => Promise<unknown>;
   if (standalone) {
     const value = standalone.slice('--standalone-port='.length);
     if (!/^\d+$/.test(value)) throw new Error('Invalid standalone port');
-    server = await startStandaloneServer({ port: Number(value), ...backendOpts });
-    close = () => new Promise(resolve => server.close(resolve));
-    console.log(`[rex-board] listening on http://127.0.0.1:${server.address().port}`);
+    const standaloneServer = await startStandaloneServer({ port: Number(value), ...backendOpts });
+    server = standaloneServer;
+    close = () => new Promise<void>(resolve => { standaloneServer.close(() => resolve()); });
+    console.log(`[rex-board] listening on http://127.0.0.1:${(standaloneServer.address() as AddressInfo).port}`);
   } else if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     const { SidecarApp, Response } = await import('sidecar_sdk');
     const app = new SidecarApp();
@@ -48,7 +54,7 @@ async function main() {
       getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
       getHostLocale: resolveAntigravityHostLocale,
     });
-    const adapter = async (method, pathname, data) => {
+    const adapter = async (method: string, pathname: string, data: Record<string, unknown>) => {
       const result = await backend.handle(method, pathname, data);
       return new Response(result.body, { contentType: result.contentType, status: result.status, headers: result.headers });
     };
@@ -75,5 +81,5 @@ async function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await main().catch(error => { console.error(`[rex-board] ${error.message}`); process.exitCode = 1; });
+  await main().catch(error => { console.error(`[rex-board] ${(error as Error).message}`); process.exitCode = 1; });
 }

@@ -1,22 +1,59 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBackend } from './vendor/backend.mjs';
-import { generateBoardToken, startBoardServer } from './src/board-server.mjs';
+import { createBackend, type Backend } from '../vendor/backend.mjs';
+import { generateBoardToken, startBoardServer } from './board-server.js';
 import {
   buildBoardUrl,
   createHostRequestHandler,
   createHostState,
   sanitizeConversationId,
-} from './src/host-integration.mjs';
+  type HostRequestHandler,
+} from './host-integration.js';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const WEB_DIR = path.join(HERE, 'vendor', 'web');
+const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const WEB_DIR = path.join(PACKAGE_ROOT, 'vendor', 'web');
 const VENDOR_DIR = path.join(WEB_DIR, 'vendor');
 const HOST_ROUTE = '/rex-superagent';
 const SHELL_ENV_CONTRIBUTOR = 'rex-superagent-ui';
 const SHELL_ENV_KEY = 'DSH_REX_BOARD_URL';
 const PROMPT_SECTION = 'integration:rex-superagent';
 const PROMPT_ORDER = 9000;
+
+type Cleanup = () => void;
+
+interface EffectScope {
+  effect(setup: () => Cleanup, label: string): void;
+}
+
+interface ShellExecution {
+  agent?: { session?: { header?: { id?: string } } };
+}
+
+interface HostServices {
+  webServer: {
+    register(route: { kind: 'prefix'; path: string; auth: 'anonymous'; handler: HostRequestHandler }): Cleanup;
+  };
+  shellEnv: {
+    register(contributor: {
+      name: string;
+      variables: Record<string, { description: string }>;
+      resolve(execution?: ShellExecution): Partial<Record<string, string>>;
+    }): Cleanup;
+  };
+  systemPrompt: {
+    section(section: { name: string; order: number; interpolate: boolean; text: string }): Cleanup;
+  };
+}
+
+interface HostContext extends EffectScope {
+  logger?: { warn?(message: string): void };
+  inject<Service extends keyof HostServices>(
+    services: [Service],
+    setup: (scope: EffectScope & Pick<HostServices, Service>) => void,
+  ): void;
+}
+
+type BoardService = Awaited<ReturnType<typeof startBoardServer>> & { backend: Backend };
 
 export const name = 'rex-superagent-ui';
 
@@ -28,11 +65,11 @@ CLI subagents orchestrated with the \`rex-superagent\` skill (\`subagent_ctl.py\
 - Keep \`subagent_ctl.py\` (\`--auto-done\` plus background \`watch\`) as the authoritative completion wakeup mechanism.
 </rex-superagent-ui-integration>`;
 
-export function apply(ctx) {
+export function apply(ctx: HostContext) {
   const logger = ctx.logger;
   const state = createHostState();
   const token = generateBoardToken();
-  let service = null;
+  let service: BoardService | null = null;
   let disposed = false;
 
   const ready = (async () => {
@@ -57,7 +94,7 @@ export function apply(ctx) {
     return service;
   })();
 
-  ready.catch((error) => {
+  ready.catch((error: Error | null | undefined) => {
     if (!disposed) {
       try { logger?.warn?.(`[rex-superagent-ui] Rex Subagents board server unavailable: ${error?.message || error}`); } catch {}
     }
@@ -72,7 +109,7 @@ export function apply(ctx) {
     void current.close().catch(() => {});
   }, 'rex-superagent-ui: board server');
 
-  const boardUrlFor = (conversationId) => buildBoardUrl({
+  const boardUrlFor = (conversationId: string) => buildBoardUrl({
     origin: service?.origin || '',
     token,
     conversationId: conversationId || state.conversationId,

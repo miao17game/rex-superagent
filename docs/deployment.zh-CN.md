@@ -76,11 +76,11 @@ pnpm install:local
 
 DSH Desktop 的 profile 由 DSH 自己维护，`scripts/install.mjs` 不会写入 `~/.dsh/profiles/<profile>/package.json`。使用 DSH 宿主时：
 
-1. 在仓库根目录运行 `pnpm install && pnpm build`（或 `node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs`），生成 `packages/rex-superagent-ui-dsh/vendor/`。
+1. 在仓库根目录运行 `pnpm install && pnpm build`（或 `pnpm --filter @bigmogician/rex-superagent-ui-dsh build`），生成 `packages/rex-superagent-ui-dsh/dist/` 与 `vendor/`。
 2. 在 DSH Desktop 打开 **Plugins** 页面，点击 **Add plugin**，选择 `packages/rex-superagent-ui-dsh` 目录；或由启用 `plugin_manager` 的 agent 调用 `install_bundle`，`target` 传入该包绝对路径。DSH 会以本地目录链接方式把它写入当前 profile 的 bundle 列表。
 3. 在新会话中验证：输入框下方出现 `Rex Subagents` 状态胶囊（需要当前会话有受控子代理）、`/rex-board` 命令可用、快捷键（macOS `⌥⌘R`，Windows/Linux `Ctrl+Alt+R`）可打开看板、shell 中能读取 `$DSH_REX_BOARD_URL`。看板在右侧栏独立的 Rex Subagents 标签页中打开（右侧栏引导页也提供入口卡片），页面由独立 loopback 端口与随机 token 保护的看板服务承载。
 
-修改插件代码或共享看板后，重新运行 `node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs`，并在 DSH Plugins 页面切换该行开关（或重启 DSH）让插件重新编排。插件要求 DSH `^0.3.0-rc.2`，目前仅在 DSH Desktop 0.3.0-rc.2 的 desktop profile 上验证。
+修改插件代码或共享看板后，重新运行 `pnpm build`（或 `pnpm --filter @bigmogician/rex-superagent-ui-dsh build`），并在 DSH Plugins 页面切换该行开关（或重启 DSH）让插件重新编排。插件要求 DSH `^0.3.0-rc.2`，目前仅在 DSH Desktop 0.3.0-rc.2 的 desktop profile 上验证。
 
 ### 开发软链部署（适合本地改代码）
 

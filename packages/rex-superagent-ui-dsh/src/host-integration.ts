@@ -1,3 +1,5 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
 const MAX_CONVERSATION_ID = 256;
 const MAX_LOCALE = 64;
 const MAX_THEME_KEYS = 64;
@@ -6,7 +8,56 @@ const MAX_BODY_BYTES = 256 * 1024;
 const SUMMARY_PATH = '/rex-superagent/summary';
 const SYNC_PATH = '/rex-superagent/sync';
 
-export function sanitizeConversationId(value) {
+export interface HostTheme {
+  scheme?: 'light' | 'dark';
+  cssVariables?: Record<string, string>;
+}
+
+interface HostState {
+  conversationId: string;
+  locale: string;
+  theme: HostTheme | null;
+}
+
+interface BoardUrlOptions {
+  origin: string;
+  token: string;
+  conversationId?: unknown;
+  locale?: unknown;
+}
+
+interface BoardAgentPayload {
+  blockId?: unknown;
+  sessionId?: unknown;
+  agentType?: unknown;
+  status?: unknown;
+  label?: unknown;
+  topic?: unknown;
+  taskSummary?: unknown;
+  cwd?: unknown;
+  title?: unknown;
+  alive?: unknown;
+  managed?: unknown;
+  conversationId?: unknown;
+}
+
+interface BoardPayload {
+  agents?: (BoardAgentPayload | null)[];
+  conversationId?: unknown;
+  counts?: { conv?: unknown; managed?: unknown; all?: unknown };
+}
+
+interface HostRequestOptions {
+  state: HostState;
+  handleBoard(conversationId: string): Promise<BoardPayload | null | undefined>;
+  buildUrl(context: Pick<HostState, 'conversationId' | 'locale'>): string;
+}
+
+export type HostRequestHandler = (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+
+type HttpError = Error & { status?: number };
+
+export function sanitizeConversationId(value: unknown) {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_CONVERSATION_ID) return '';
@@ -14,19 +65,20 @@ export function sanitizeConversationId(value) {
   return trimmed;
 }
 
-export function sanitizeLocale(value) {
+export function sanitizeLocale(value: unknown) {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_LOCALE) return '';
   return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(trimmed) ? trimmed : '';
 }
 
-export function sanitizeHostTheme(raw) {
+export function sanitizeHostTheme(raw: unknown): HostTheme | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const theme = {};
-  if (raw.scheme === 'light' || raw.scheme === 'dark') theme.scheme = raw.scheme;
-  const variables = {};
-  const source = raw.cssVariables;
+  const input = raw as Record<string, unknown>;
+  const theme: HostTheme = {};
+  if (input.scheme === 'light' || input.scheme === 'dark') theme.scheme = input.scheme;
+  const variables: Record<string, string> = {};
+  const source = input.cssVariables;
   if (source && typeof source === 'object' && !Array.isArray(source)) {
     for (const [key, value] of Object.entries(source).slice(0, MAX_THEME_KEYS)) {
       if (!/^--[A-Za-z0-9-]{1,80}$/.test(key) || typeof value !== 'string') continue;
@@ -39,11 +91,11 @@ export function sanitizeHostTheme(raw) {
   return Object.keys(theme).length ? theme : null;
 }
 
-export function createHostState() {
+export function createHostState(): HostState {
   return { conversationId: '', locale: '', theme: null };
 }
 
-export function buildBoardUrl({ origin, token, conversationId = '', locale = '' }) {
+export function buildBoardUrl({ origin, token, conversationId = '', locale = '' }: BoardUrlOptions) {
   if (!origin || !token) return '';
   let url;
   try {
@@ -59,19 +111,20 @@ export function buildBoardUrl({ origin, token, conversationId = '', locale = '' 
   return url.toString();
 }
 
-export function parseSyncPayload(raw) {
+export function parseSyncPayload(raw: unknown): Partial<HostState> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const payload = {};
-  const conversationId = sanitizeConversationId(raw.conversationId);
+  const input = raw as Record<string, unknown>;
+  const payload: Partial<HostState> = {};
+  const conversationId = sanitizeConversationId(input.conversationId);
   if (conversationId) payload.conversationId = conversationId;
-  const locale = sanitizeLocale(raw.locale);
+  const locale = sanitizeLocale(input.locale);
   if (locale) payload.locale = locale;
-  const theme = sanitizeHostTheme(raw.theme);
+  const theme = sanitizeHostTheme(input.theme);
   if (theme) payload.theme = theme;
   return payload;
 }
 
-export function summarizeBoardPayload(payload, { conversationId = '', boardUrl = '' } = {}) {
+export function summarizeBoardPayload(payload: BoardPayload | null | undefined, { conversationId = '', boardUrl = '' } = {}) {
   const agents = (Array.isArray(payload?.agents) ? payload.agents : []).map((agent) => ({
     blockId: String(agent?.blockId ?? ''),
     sessionId: String(agent?.sessionId ?? ''),
@@ -102,7 +155,7 @@ export function summarizeBoardPayload(payload, { conversationId = '', boardUrl =
   };
 }
 
-function writeJson(response, status, payload) {
+function writeJson(response: ServerResponse, status: number, payload: object) {
   const body = JSON.stringify(payload);
   response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -112,19 +165,19 @@ function writeJson(response, status, payload) {
   response.end(body);
 }
 
-async function readJsonBody(request) {
+async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
   const declared = Number(request.headers?.['content-length']);
   if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    const error = new Error('Request body is too large');
+    const error = new Error('Request body is too large') as HttpError;
     error.status = 413;
     throw error;
   }
-  const chunks = [];
+  const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
     if (size > MAX_BODY_BYTES) {
-      const error = new Error('Request body is too large');
+      const error = new Error('Request body is too large') as HttpError;
       error.status = 413;
       throw error;
     }
@@ -135,19 +188,19 @@ async function readJsonBody(request) {
   try {
     parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
-    const error = new Error('Invalid JSON body');
+    const error = new Error('Invalid JSON body') as HttpError;
     error.status = 400;
     throw error;
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    const error = new Error('JSON body must be an object');
+    const error = new Error('JSON body must be an object') as HttpError;
     error.status = 400;
     throw error;
   }
   return parsed;
 }
 
-export function createHostRequestHandler({ state, handleBoard, buildUrl }) {
+export function createHostRequestHandler({ state, handleBoard, buildUrl }: HostRequestOptions): HostRequestHandler {
   return async function handleHostRequest(request, response) {
     const method = String(request.method || 'GET').toUpperCase();
     let url;
@@ -173,7 +226,8 @@ export function createHostRequestHandler({ state, handleBoard, buildUrl }) {
         const summary = summarizeBoardPayload(payload, { conversationId, boardUrl });
         if (summary.conversationId) state.conversationId = summary.conversationId;
         writeJson(response, 200, summary);
-      } catch (error) {
+      } catch (cause) {
+        const error = cause as Error | null | undefined;
         writeJson(response, 200, {
           ok: false,
           conversationId,
@@ -193,7 +247,8 @@ export function createHostRequestHandler({ state, handleBoard, buildUrl }) {
       let body;
       try {
         body = await readJsonBody(request);
-      } catch (error) {
+      } catch (cause) {
+        const error = cause as HttpError;
         writeJson(response, error.status || 400, { ok: false, error: error.message || 'Invalid request body' });
         return;
       }

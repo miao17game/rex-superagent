@@ -7,7 +7,136 @@ import path from 'node:path';
 const MAX_CHUNKS_BYTES = 512 * 1024;
 const STREAM_IDLE_MS = 25_000;
 
-export function ensurePrefix(value, kind) {
+export interface RexSocketOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homedir?: string;
+  uid?: number | null;
+}
+
+export interface ResolveRexSocketOptions extends RexSocketOptions {
+  statFn?: (candidate: string) => Promise<{ isSocket(): boolean }>;
+}
+
+export interface RexRpcError extends Error {
+  status?: number;
+  code?: string;
+}
+
+interface WebSocketMessage {
+  opcode: number;
+  data: Buffer;
+}
+
+interface WebSocketClose {
+  code: number;
+  reason: string;
+}
+
+interface UnixWebSocket {
+  onMessage(listener: (message: WebSocketMessage) => void): () => boolean;
+  onClose(listener: (event: WebSocketClose) => void): () => boolean;
+  sendText(text: string): void;
+  sendBin(data: Buffer): void;
+  close(code?: number): void;
+  readonly closed: boolean;
+}
+
+type ControlFrame =
+  | { type: 'welcome'; client?: { id?: string } }
+  | { type: 'response'; id?: string | number | null; error?: { message?: string; status?: number | string; code?: string }; payload?: unknown };
+
+type TerminalControlFrame =
+  | { type: 'resize'; cols: number; rows: number; owner?: string }
+  | { type: 'child_exited'; exit_code: number };
+
+export interface RexTerminalSize {
+  columns: number;
+  rows: number;
+  owner?: string;
+  cell_width_px?: number;
+  cell_height_px?: number;
+}
+
+export interface RexControlResponses {
+  'data.connect': { ticket: string };
+  'session.own_block': { blocks?: { block_id: string; owner?: string }[] };
+}
+
+export interface RexBlockResponses {
+  format: { content?: string };
+  size: RexTerminalSize;
+}
+
+type RpcResult<Methods, Method> = Method extends keyof Methods ? Methods[Method] : unknown;
+
+export interface RexRpcOptions {
+  socketPath: string;
+}
+
+export interface RexStreamOptions {
+  seq?: string | number;
+  waitMs?: string | number;
+}
+
+export interface RexStreamPoll {
+  ok: true;
+  blockId: string;
+  sessionId: string;
+  seq: number;
+  reset: boolean;
+  chunk: string | null | undefined;
+  cols: number;
+  rows: number;
+  owner: string;
+  exitCode: number | null;
+  closed: boolean;
+}
+
+export interface RexRpcClient {
+  getClientId(): string;
+  call<Method extends string>(method: Method, payload?: object, sessionId?: string): Promise<RpcResult<RexControlResponses, Method>>;
+  blockCall<Method extends string>(sessionId: string, blockId: string, blockMethod: Method, args?: object): Promise<RpcResult<RexBlockResponses, Method>>;
+  formatVt(sessionId: string, blockId: string): Promise<string>;
+  pollStream(sessionId: string, blockId: string, options?: RexStreamOptions): Promise<RexStreamPoll>;
+  invalidateStream(sessionId: string, blockId: string): void;
+  close(): void;
+}
+
+interface PendingCall {
+  resolve(value: unknown): void;
+  reject(reason: unknown): void;
+  timer: NodeJS.Timeout;
+}
+
+interface StreamWaiter {
+  resolve(): void;
+  timer: NodeJS.Timeout;
+}
+
+interface BlockStream {
+  key: string;
+  sid: string;
+  bid: string;
+  seq: number;
+  minSeq: number;
+  chunks: { seq: number; data: string; bytes: number }[];
+  totalBytes: number;
+  cols: number;
+  rows: number;
+  owner: string;
+  exitCode: number | null;
+  closed: boolean;
+  error: unknown;
+  ws: UnixWebSocket | null;
+  lastTouch: number;
+  waiters: Set<StreamWaiter>;
+  idleTimer: NodeJS.Timeout | null;
+  readyPromise: Promise<BlockStream> | null;
+  initialVt?: string | null;
+}
+
+export function ensurePrefix(value: string | null | undefined, kind: string) {
   if (!value) return '';
   return value.startsWith(`${kind}:`) ? value : `${kind}:${value}`;
 }
@@ -32,7 +161,7 @@ export function getDefaultRexSocketCandidates({
   env = process.env,
   homedir = os.homedir(),
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
-} = {}) {
+}: RexSocketOptions = {}) {
   const candidates = [];
   if (env.REX_RUNTIME_DIR) {
     candidates.push(path.join(env.REX_RUNTIME_DIR, 'server.sock'));
@@ -44,7 +173,7 @@ export function getDefaultRexSocketCandidates({
     candidates.push(path.join(env.XDG_RUNTIME_DIR, 'rex', 'server.sock'));
   }
   if (platform === 'linux' || platform === 'freebsd') {
-    if (Number.isInteger(uid) && uid >= 0) {
+    if (Number.isInteger(uid) && uid! >= 0) {
       candidates.push(`/run/user/${uid}/rex/server.sock`);
     }
     candidates.push('/run/rex/server.sock');
@@ -61,7 +190,7 @@ export async function resolveRexSocketPath({
   homedir = os.homedir(),
   uid = typeof process.getuid === 'function' ? process.getuid() : null,
   statFn = stat,
-} = {}) {
+}: ResolveRexSocketOptions = {}) {
   if (env.REX_UNIX_SOCKET === '') return null;
   const candidates = env.REX_UNIX_SOCKET
     ? [env.REX_UNIX_SOCKET]
@@ -75,8 +204,8 @@ export async function resolveRexSocketPath({
   return null;
 }
 
-function connectUnixWs(socketPath, reqPath, subprotocol) {
-  return new Promise((resolve, reject) => {
+function connectUnixWs(socketPath: string, reqPath: string, subprotocol: string) {
+  return new Promise<UnixWebSocket>((resolve, reject) => {
     const key = crypto.randomBytes(16).toString('base64');
     let settled = false;
     const req = http.request({
@@ -93,7 +222,7 @@ function connectUnixWs(socketPath, reqPath, subprotocol) {
       },
     });
 
-    const fail = (err) => {
+    const fail = (err: Error) => {
       if (!settled) {
         settled = true;
         reject(err);
@@ -118,12 +247,12 @@ function connectUnixWs(socketPath, reqPath, subprotocol) {
       }
       settled = true;
 
-      let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+      let buf: Buffer = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
       let fragOpcode = 0;
-      let fragChunks = [];
+      let fragChunks: Buffer[] = [];
       let closed = false;
-      const msgListeners = new Set();
-      const closeListeners = new Set();
+      const msgListeners = new Set<(message: WebSocketMessage) => void>();
+      const closeListeners = new Set<(event: WebSocketClose) => void>();
 
       const emitClose = (code = 1006, reason = '') => {
         if (closed) return;
@@ -133,7 +262,7 @@ function connectUnixWs(socketPath, reqPath, subprotocol) {
         }
       };
 
-      const sendFrame = (opcode, data = Buffer.alloc(0)) => {
+      const sendFrame = (opcode: number, data: Buffer | Uint8Array = Buffer.alloc(0)) => {
         if (closed || socket.destroyed) return;
         const payload = Buffer.isBuffer(data) ? data : Buffer.from(data);
         const mask = crypto.randomBytes(4);
@@ -161,7 +290,7 @@ function connectUnixWs(socketPath, reqPath, subprotocol) {
         socket.write(Buffer.concat([hdr, masked]));
       };
 
-      socket.on('data', (chunk) => {
+      socket.on('data', (chunk: Buffer) => {
         buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
         while (buf.length >= 2) {
           const b0 = buf[0];
@@ -244,21 +373,21 @@ function connectUnixWs(socketPath, reqPath, subprotocol) {
   });
 }
 
-function makeRpcError(errorObj) {
-  const err = new Error(errorObj?.message || 'Rex RPC error');
+function makeRpcError(errorObj: Extract<ControlFrame, { type: 'response' }>['error']) {
+  const err: RexRpcError = new Error(errorObj?.message || 'Rex RPC error');
   err.status = Number(errorObj?.status) || 502;
   err.code = errorObj?.code || 'rpc_error';
   return err;
 }
 
-export function createRexRpc({ socketPath }) {
-  let ctrl = null;
-  let connecting = null;
+export function createRexRpc({ socketPath }: RexRpcOptions): RexRpcClient {
+  let ctrl: UnixWebSocket | null = null;
+  let connecting: Promise<UnixWebSocket> | null = null;
   let clientId = '';
   let nextReqId = 1;
-  const pending = new Map();
-  const attached = new Map();
-  const streams = new Map();
+  const pending = new Map<string, PendingCall>();
+  const attached = new Map<string, Promise<unknown>>();
+  const streams = new Map<string, BlockStream>();
   let disposed = false;
 
   async function ensureControl() {
@@ -268,9 +397,9 @@ export function createRexRpc({ socketPath }) {
 
     connecting = (async () => {
       const ws = await connectUnixWs(socketPath, '/api/control', 'rex.control.v1');
-      let welcomeResolve;
-      let welcomeReject;
-      const welcomePromise = new Promise((resolve, reject) => {
+      let welcomeResolve!: (frame: Extract<ControlFrame, { type: 'welcome' }>) => void;
+      let welcomeReject!: (reason: unknown) => void;
+      const welcomePromise = new Promise<Extract<ControlFrame, { type: 'welcome' }>>((resolve, reject) => {
         welcomeResolve = resolve;
         welcomeReject = reject;
       });
@@ -278,7 +407,7 @@ export function createRexRpc({ socketPath }) {
 
       ws.onMessage(({ opcode, data }) => {
         if (opcode !== 0x1) return;
-        let msg;
+        let msg: ControlFrame;
         try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
         if (!welcomed && msg.type === 'welcome') {
           welcomed = true;
@@ -326,13 +455,13 @@ export function createRexRpc({ socketPath }) {
     return connecting;
   }
 
-  async function rawCall(method, payload = {}, timeoutMs = 15_000) {
+  async function rawCall(method: string, payload: object = {}, timeoutMs = 15_000) {
     const ws = await ensureControl();
     const id = String(nextReqId++);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (pending.delete(id)) {
-          const err = new Error(`Rex RPC ${method} timed out`);
+          const err: RexRpcError = new Error(`Rex RPC ${method} timed out`);
           err.status = 504;
           reject(err);
         }
@@ -342,7 +471,7 @@ export function createRexRpc({ socketPath }) {
     });
   }
 
-  async function ensureAttached(sessionId) {
+  async function ensureAttached(sessionId: string) {
     const sid = ensurePrefix(sessionId, 'session');
     if (!sid) return '';
     await ensureControl();
@@ -358,16 +487,16 @@ export function createRexRpc({ socketPath }) {
     return sid;
   }
 
-  async function call(method, payload = {}, sessionId = '') {
+  async function call<Method extends string>(method: Method, payload: object = {}, sessionId = '') {
     if (sessionId) await ensureAttached(sessionId);
-    return rawCall(method, payload);
+    return rawCall(method, payload) as Promise<RpcResult<RexControlResponses, Method>>;
   }
 
-  async function blockCall(sessionId, blockId, blockMethod, args = {}) {
+  async function blockCall<Method extends string>(sessionId: string, blockId: string, blockMethod: Method, args: object = {}) {
     const sid = ensurePrefix(sessionId, 'session');
     const bid = ensurePrefix(blockId, 'block');
     if (!sid) {
-      const err = new Error('sessionId is required for Rex RPC blockCall');
+      const err: RexRpcError = new Error('sessionId is required for Rex RPC blockCall');
       err.status = 400;
       throw err;
     }
@@ -376,10 +505,10 @@ export function createRexRpc({ socketPath }) {
       session_id: sid,
       block_id: bid,
       args,
-    });
+    }) as Promise<RpcResult<RexBlockResponses, Method>>;
   }
 
-  async function formatVt(sessionId, blockId) {
+  async function formatVt(sessionId: string, blockId: string) {
     const baseArgs = {
       format: 'vt',
       trim: false,
@@ -395,7 +524,7 @@ export function createRexRpc({ socketPath }) {
       const res = await blockCall(sessionId, blockId, 'format', baseArgs);
       return String(res?.content || '');
     } catch (err) {
-      if (err.code === 'too_large') {
+      if ((err as RexRpcError).code === 'too_large') {
         const res = await blockCall(sessionId, blockId, 'format', { ...baseArgs, max_bytes: 524288 });
         return String(res?.content || '');
       }
@@ -403,12 +532,12 @@ export function createRexRpc({ socketPath }) {
     }
   }
 
-  function createBlockStream(sessionId, blockId) {
+  function createBlockStream(sessionId: string, blockId: string) {
     const sid = ensurePrefix(sessionId, 'session');
     const bid = ensurePrefix(blockId, 'block');
     const key = `${sid}/${bid}`;
 
-    const st = {
+    const st: BlockStream = {
       key,
       sid,
       bid,
@@ -431,7 +560,7 @@ export function createRexRpc({ socketPath }) {
 
     const touch = () => {
       st.lastTouch = Date.now();
-      clearTimeout(st.idleTimer);
+      clearTimeout(st.idleTimer!);
       st.idleTimer = setTimeout(() => {
         if (Date.now() - st.lastTouch >= STREAM_IDLE_MS) {
           cleanupStream(key);
@@ -447,22 +576,22 @@ export function createRexRpc({ socketPath }) {
       }
     };
 
-    const appendVtChunk = (text) => {
+    const appendVtChunk = (text: string) => {
       if (!text) return;
       st.seq += 1;
       const bytes = Buffer.byteLength(text);
       st.chunks.push({ seq: st.seq, data: text, bytes });
       st.totalBytes += bytes;
       while (st.chunks.length > 1 && st.totalBytes > MAX_CHUNKS_BYTES) {
-        const dropped = st.chunks.shift();
+        const dropped = st.chunks.shift()!;
         st.totalBytes -= dropped.bytes;
         st.minSeq = st.chunks[0]?.seq ?? st.seq + 1;
       }
       notifyWaiters();
     };
 
-    const handleControlApc = (jsonStr) => {
-      let msg;
+    const handleControlApc = (jsonStr: string) => {
+      let msg: TerminalControlFrame;
       try { msg = JSON.parse(jsonStr); } catch { return; }
       if (msg.type === 'resize') {
         if (Number.isInteger(msg.cols) && msg.cols > 0) st.cols = msg.cols;
@@ -493,16 +622,16 @@ export function createRexRpc({ socketPath }) {
       let nonce = '';
       let markerPrefix = '';
       let phase = 'snapshot'; // 'snapshot' -> 'ready'
-      let rawBuf = Buffer.alloc(0);
+      let rawBuf: Buffer = Buffer.alloc(0);
       let textCarry = '';
-      let snapshotResolve;
-      let snapshotReject;
-      const snapshotDone = new Promise((resolve, reject) => {
+      let snapshotResolve!: (trailing: string) => void;
+      let snapshotReject!: (reason: unknown) => void;
+      const snapshotDone = new Promise<string>((resolve, reject) => {
         snapshotResolve = resolve;
         snapshotReject = reject;
       });
 
-      const stripAndFeedVt = (incoming) => {
+      const stripAndFeedVt = (incoming: string) => {
         let str = textCarry + incoming;
         textCarry = '';
         let out = '';
@@ -547,7 +676,7 @@ export function createRexRpc({ socketPath }) {
             return;
           }
           if (data.length >= 2 && data[0] === 0x82) {
-            const err = new Error(`Rex data handshake rejected (0x${data[1].toString(16)})`);
+            const err: RexRpcError = new Error(`Rex data handshake rejected (0x${data[1].toString(16)})`);
             err.status = 502;
             snapshotReject(err);
             ws.close(1000);
@@ -618,11 +747,11 @@ export function createRexRpc({ socketPath }) {
     return st;
   }
 
-  function cleanupStream(key) {
+  function cleanupStream(key: string) {
     const st = streams.get(key);
     if (!st) return;
     streams.delete(key);
-    clearTimeout(st.idleTimer);
+    clearTimeout(st.idleTimer!);
     try { st.ws?.close(1000); } catch {}
     for (const w of [...st.waiters]) {
       st.waiters.delete(w);
@@ -631,7 +760,7 @@ export function createRexRpc({ socketPath }) {
     }
   }
 
-  async function pollStream(sessionId, blockId, { seq = 0, waitMs = 20_000 } = {}) {
+  async function pollStream(sessionId: string, blockId: string, { seq = 0, waitMs = 20_000 }: RexStreamOptions = {}): Promise<RexStreamPoll> {
     const sid = ensurePrefix(sessionId, 'session');
     const bid = ensurePrefix(blockId, 'block');
     if (!sid) throw new Error('sessionId is required for stream');
@@ -642,7 +771,7 @@ export function createRexRpc({ socketPath }) {
       st = createBlockStream(sid, bid);
     }
     st.lastTouch = Date.now();
-    clearTimeout(st.idleTimer);
+    clearTimeout(st.idleTimer!);
     st.idleTimer = setTimeout(() => {
       if (Date.now() - st.lastTouch >= STREAM_IDLE_MS) cleanupStream(key);
     }, STREAM_IDLE_MS + 100);
@@ -673,8 +802,8 @@ export function createRexRpc({ socketPath }) {
     };
 
     let chunk = collect();
-    if (!chunk && !st.closed && waitMs > 0) {
-      await new Promise((resolve) => {
+    if (!chunk && !st.closed && (waitMs as number) > 0) {
+      await new Promise<void>((resolve) => {
         const entry = {
           resolve,
           timer: setTimeout(() => {
@@ -702,7 +831,7 @@ export function createRexRpc({ socketPath }) {
     };
   }
 
-  function invalidateStream(sessionId, blockId) {
+  function invalidateStream(sessionId: string, blockId: string) {
     const sid = ensurePrefix(sessionId, 'session');
     const bid = ensurePrefix(blockId, 'block');
     if (!sid || !bid) return;

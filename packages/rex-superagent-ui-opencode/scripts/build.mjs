@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { syncVendor } from '@bigmogician/rex-superagent-board/sync-vendor';
+import { buildBoard } from '@bigmogician/rex-superagent-board/build';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -128,7 +128,7 @@ async function buildServerAndRpc(isQuiet = quietArg) {
 
 export async function runBuild(options = {}) {
   const isQuiet = options.quiet ?? quietArg;
-  await syncVendor({ quiet: true });
+  await buildBoard({ quiet: true });
   await generateWebAssets(isQuiet);
   await rm(DIST_DIR, { recursive: true, force: true });
   await mkdir(DIST_DIR, { recursive: true });

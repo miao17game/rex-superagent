@@ -10,16 +10,18 @@ DeepSeek Harness（DSH）Desktop 插件包，为 `rex-superagent` 编排的 CLI 
 packages/rex-superagent-ui-dsh/
 ├── package.json                    # DSH bundle manifest（engines.dsh ^0.3.0-rc.2；dsh.bundle.patch；dsh.client）
 ├── cordis.patch.yml                # 插入 Host 行 rex-superagent-ui
-├── index.js                        # Host 入口：看板服务、同源路由、shell 环境变量、系统提示
-├── client.js                       # Client 入口（手写 DSH 模块工厂，无构建步骤）
+├── dist/                           # 构建生成的 Host 和 Client 入口
 ├── src/
-│   ├── board-server.mjs            # 独立 loopback 看板 HTTP 服务与 token 校验
-│   └── host-integration.mjs        # Host 状态清洗、summary / sync 路由
+│   ├── index.ts                    # Host 入口：看板服务、同源路由、shell 环境变量、系统提示
+│   ├── client.ts                   # Client 入口：DSH 模块工厂
+│   ├── board-server.ts             # 独立 loopback 看板 HTTP 服务与 token 校验
+│   └── host-integration.ts         # Host 状态清洗、summary / sync 路由
 ├── locale/
 │   ├── en.json                     # meta.title / meta.description
 │   └── zh.json
 ├── icon.svg                        # 插件图标
 ├── scripts/
+│   ├── build.mjs                   # 同步 vendor/ 后构建 dist/
 │   └── sync-vendor.mjs             # 同步共享看板与 ghostty-web 产物到 vendor/
 ├── tests/
 │   └── test_plugin.mjs             # 6 组插件测试
@@ -33,7 +35,7 @@ packages/rex-superagent-ui-dsh/
 
 ## 功能
 
-### Host 端（`index.js`）
+### Host 端（`dist/index.js`）
 
 - 激活时在 `127.0.0.1` 的随机端口启动独立看板服务，复用共享 `rex-superagent-board` 后端、Web 前端与 `ghostty-web` 资源；看板不占用 DSH 自身端口。
 - 通过 `ctx.webServer.register` 注册同源路由（`auth: 'anonymous'`，依赖 DSH Connection 的 Host/Origin 来源检查）：
@@ -44,7 +46,7 @@ packages/rex-superagent-ui-dsh/
 - `webServer` / `shellEnv` / `systemPrompt` 通过 `ctx.inject` 可选注入，缺少任一服务不影响看板服务启动。
 - 启动、服务注册与清理都挂在 `ctx.effect` 上；看板服务启动失败通过 `ctx.logger.warn` 记录，不阻塞 DSH 启动。
 
-### 独立看板服务（`src/board-server.mjs`）
+### 独立看板服务（`src/board-server.ts`）
 
 - 仅监听 `127.0.0.1` 的随机端口，Host 头只接受 loopback（`127.0.0.1` / `localhost` / `[::1]`，可带端口），防止 DNS rebinding。
 - 页面：`GET /` 或 `/full?token=<hex48>&conversationId=<sessionId>&hostLocale=<lang>`。缺失或错误的 token 返回 `403` 静态提示页；正确时在后端返回的 HTML 中注入 `window.__REX_BOARD_TOKEN__`。
@@ -52,7 +54,7 @@ packages/rex-superagent-ui-dsh/
 - `GET /api/health`、`/api/board`、`/api/capture`、`/api/stream`，以及 `POST /api/action`、`/api/input`、`/api/resize`、`/api/theme` 均经由带 token 的校验转发给共享后端；请求体上限 256 KB。
 - 每次插件激活生成新的随机 token（24 字节 hex）。
 
-### Client 端（`client.js`）
+### Client 端（`dist/client.js`）
 
 - 以 `window.__ModuleLoader__.load` 注册模块 `@bigmogician/rex-superagent-ui-dsh`，只依赖 `react`；导出 `inject: ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs']`。
 - 注册字典命名空间 `rex-superagent`（`en` / `zh` 键一致）。
@@ -73,7 +75,7 @@ packages/rex-superagent-ui-dsh/
 
 - 已安装并运行 **DSH Desktop**（`engines.dsh` 要求 `^0.3.0-rc.2`，在 0.3.0-rc.2 上验证）。
 - 本机 Rex 可用，且已安装 `rex-superagent` skill（可通过仓库根目录 `pnpm install:local` 安装）。
-- 仓库已执行 `pnpm install && pnpm build`，使 `packages/rex-superagent-ui-dsh/vendor/` 生成（该目录被 `.gitignore` 忽略，不随仓库提交）。
+- 在仓库执行 `pnpm install && pnpm build`，生成本包的 `dist/` 和 `vendor/` 目录。
 
 安装方式：
 
@@ -82,13 +84,13 @@ packages/rex-superagent-ui-dsh/
 
 不要手改 `~/.dsh/profiles/<profile>/package.json` 或在 profile 目录执行 pnpm；profile 的依赖与 bundle 选择由 DSH 官方安装器维护。根目录 `scripts/install.mjs` 不安装本插件（DSH profile 由 DSH 自身管理），请在安装技能后按上述方式单独安装。
 
-本地开发时，修改共享看板或 `web/` 后重新同步 vendor：
+本地开发时，如果改了共享看板的 TypeScript 源码，或看板还没有构建产物，先执行 `pnpm --filter @bigmogician/rex-superagent-board build`，再构建插件：
 
 ```sh
-node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs
+pnpm --filter @bigmogician/rex-superagent-ui-dsh build
 ```
 
-修改 `index.js` / `client.js` / vendor 后，需要让 DSH 重新编排该插件（如在 Plugins 页面切换该行开关，或由 agent 对行 `rex-superagent-ui` 执行 `set_plugin` with `enabled: true`；必要时重启 DSH）。注意仓库内的 `vendor/` 是同步产物的副本，不是共享源码本身。
+构建后，让 DSH 重新编排该插件（在 Plugins 页面切换该行开关，或让 agent 对 `rex-superagent-ui` 行调用 `set_plugin` 并传入 `enabled: true`；必要时重启 DSH）。仓库内的 `vendor/` 是同步产物的副本，不是共享源码本身。
 
 ## 使用方式
 
@@ -103,8 +105,8 @@ node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs
 ## 测试
 
 ```sh
-node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs --quiet
-node packages/rex-superagent-ui-dsh/tests/test_plugin.mjs
+pnpm --filter @bigmogician/rex-superagent-ui-dsh typecheck
+pnpm --filter @bigmogician/rex-superagent-ui-dsh test
 ```
 
 共 6 组测试：manifest / icon / locale / 客户端 bundle 标识；Host 清洗函数与看板 URL；summary / sync 路由；带 token 的看板服务（403 / 401 / 200、Host 校验、HTML 注入）；真实 Host `apply`（注册路由、shellEnv、系统提示，启动看板并在清理后确认端口不可达）；Client 模块注册（字典、侧栏标签类型与引导入口、标签正文 slot、胶囊、命令、快捷键与打开侧栏看板）。

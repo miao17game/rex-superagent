@@ -10,9 +10,9 @@ import {
   parseSyncPayload,
   sanitizeHostTheme,
   summarizeBoardPayload,
-} from '../src/host-integration.mjs';
-import { injectBoardToken, startBoardServer } from '../src/board-server.mjs';
-import { apply as applyHost, CONTEXT_GUIDE } from '../index.js';
+} from '../dist/host-integration.js';
+import { injectBoardToken, startBoardServer } from '../dist/board-server.js';
+import { apply as applyHost, CONTEXT_GUIDE } from '../dist/index.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(HERE, '..');
@@ -58,10 +58,11 @@ await test('manifest, icon, locales and client bundle identity', async () => {
   assert.equal(manifest.name, PACKAGE_NAME);
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   assert.equal(manifest.dsh.client.platform, 'web');
-  assert.equal(manifest.exports['./client'], './client.js');
+  assert.equal(manifest.exports['.'], './dist/index.js');
+  assert.equal(manifest.exports['./client'], './dist/client.js');
   assert.equal(manifest.exports['./icon'], './icon.svg');
   assert.ok(manifest.engines.dsh);
-  for (const file of ['index.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'vendor/backend.mjs', 'vendor/web/index.html', 'vendor/web/app.js', 'vendor/web/vendor/ghostty-web.umd.cjs', 'vendor/web/vendor/ghostty-vt.wasm']) {
+  for (const file of ['dist/index.js', 'dist/client.js', 'dist/board-server.js', 'dist/host-integration.js', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'vendor/backend.mjs', 'vendor/web/index.html', 'vendor/web/app.js', 'vendor/web/vendor/ghostty-web.umd.cjs', 'vendor/web/vendor/ghostty-vt.wasm']) {
     const content = await readFile(path.join(PACKAGE_ROOT, file));
     assert.ok(content.length > 0, `${file} must not be empty`);
   }
@@ -74,8 +75,8 @@ await test('manifest, icon, locales and client bundle identity', async () => {
   const zh = JSON.parse(await readFile(path.join(PACKAGE_ROOT, 'locale/zh.json'), 'utf8'));
   assert.ok(en.meta.title && en.meta.description);
   assert.ok(zh.meta.title && zh.meta.description);
-  const clientSource = await readFile(path.join(PACKAGE_ROOT, 'client.js'), 'utf8');
-  assert.ok(clientSource.includes(`id: '${PACKAGE_NAME}'`));
+  const clientSource = await readFile(path.join(PACKAGE_ROOT, 'dist/client.js'), 'utf8');
+  assert.ok(clientSource.includes(`id: '${PACKAGE_NAME}'`) || clientSource.includes(`id: "${PACKAGE_NAME}"`));
   assert.ok(CONTEXT_GUIDE.includes('DSH_REX_BOARD_URL'));
 });
 
@@ -427,7 +428,7 @@ await test('client module registers the sidebar board tab, pill, command and sho
     globalThis.MutationObserver = class { observe() {} disconnect() {} };
     globalThis.matchMedia = () => ({ addEventListener() {}, removeEventListener() {} });
     globalThis.fetch = fakeFetch;
-    const clientSource = await readFile(path.join(PACKAGE_ROOT, 'client.js'), 'utf8');
+    const clientSource = await readFile(path.join(PACKAGE_ROOT, 'dist/client.js'), 'utf8');
     // eslint-disable-next-line no-new-func
     new Function(clientSource)();
     assert.ok(loaded, 'client bundle must register a module factory');

@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { syncVendor } from '../packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs';
-import { syncVendor as syncDshVendor } from '../packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs';
+import { buildBoard } from '../packages/rex-superagent-board/scripts/build.mjs';
+import { runBuild as buildAntigravityPlugin } from '../packages/rex-superagent-ui-antigravity/scripts/build.mjs';
+import { runBuild as buildDshPlugin } from '../packages/rex-superagent-ui-dsh/scripts/build.mjs';
 import { runBuild as buildOpenCodePlugin } from '../packages/rex-superagent-ui-opencode/scripts/build.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -180,13 +181,23 @@ function plan(options, message) {
   console.log(options.dryRun ? `[rex-install][dry-run] ${message}` : `[rex-install] ${message}`);
 }
 
-async function ensureVendor(options) {
+async function ensureBoardBuild(options) {
   if (options.dryRun) {
-    plan(options, 'Will run sync-vendor to populate Antigravity web/vendor/');
+    plan(options, 'Will build shared board dist/ artifacts, web/app.js, and web/vendor/');
     return;
   }
-  const copied = await syncVendor({ quiet: true });
-  for (const item of copied) log(`Synced ${path.relative(REPO_ROOT, item.target)} (${item.bytes} bytes)`);
+  await buildBoard({ quiet: true });
+  log('Built shared board dist/ artifacts and web/app.js');
+}
+
+async function ensureAntigravityBuild(options) {
+  if (options.dryRun) {
+    plan(options, 'Will build Antigravity sidecar main.mjs and sync web/vendor/');
+    return;
+  }
+  const { vendor } = await buildAntigravityPlugin({ quiet: true });
+  for (const item of vendor) log(`Synced ${path.relative(REPO_ROOT, item.target)} (${item.bytes} bytes)`);
+  log('Built Antigravity sidecar main.mjs');
 }
 
 async function ensureOpenCodeBuild(options) {
@@ -198,13 +209,13 @@ async function ensureOpenCodeBuild(options) {
   log('Built OpenCode plugin dist/ artifacts');
 }
 
-async function ensureDshVendor(options) {
+async function ensureDshBuild(options) {
   if (options.dryRun) {
-    plan(options, 'Will run sync-vendor to populate DSH plugin vendor/');
+    plan(options, 'Will build DSH plugin dist/ artifacts and sync vendor/');
     return;
   }
-  await syncDshVendor({ quiet: true });
-  log('Synced DSH plugin vendor assets (packages/rex-superagent-ui-dsh/vendor)');
+  await buildDshPlugin({ quiet: true });
+  log('Built DSH plugin dist/ and vendor/ assets (packages/rex-superagent-ui-dsh)');
 }
 
 function logDshInstallHint() {
@@ -375,9 +386,10 @@ async function main() {
   if (doAntigravity) log(`Antigravity plugin target: ${antigravityTarget}`);
   if (doOpenCode) log(`OpenCode plugin target: ${opencodeTarget}`);
   if (doDsh) log(`DSH plugin source (prepared, not installed by this script): ${DSH_UI_SOURCE}`);
-  if (doAntigravity) await ensureVendor(options);
+  if (doAntigravity || doOpenCode || doDsh) await ensureBoardBuild(options);
+  if (doAntigravity) await ensureAntigravityBuild(options);
   if (doOpenCode) await ensureOpenCodeBuild(options);
-  if (doDsh) await ensureDshVendor(options);
+  if (doDsh) await ensureDshBuild(options);
   if (doSkill) {
     await installSkill(options, skillTarget);
     await initializeConfig(options);
