@@ -462,7 +462,7 @@ async function persistHostThemeSnapshot(themePath, { host = '', conversationId =
   return true;
 }
 
-export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
+export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets } = {}) {
   const resolvedThemePath = themePath !== undefined ? themePath : (execute === executeFile ? THEME_CACHE_PATH : null);
   let themeWriteChain = Promise.resolve();
   const saveHostTheme = (entry) => {
@@ -478,6 +478,15 @@ export async function createBackend({ conversationId, getConversationId = () => 
       return String((await getHostLocale()) || '').trim();
     } catch {
       return '';
+    }
+  };
+  const currentHostTheme = async () => {
+    if (typeof getHostTheme !== 'function') return null;
+    try {
+      const theme = await getHostTheme();
+      return theme && typeof theme === 'object' && !Array.isArray(theme) ? theme : null;
+    } catch {
+      return null;
     }
   };
   const enqueue = queue(4);
@@ -715,10 +724,11 @@ export async function createBackend({ conversationId, getConversationId = () => 
     };
     const selected = agents.filter(agent => scope === 'conv' ? belongs(agent) : scope === 'managed' ? agent.managed : agent.alive);
     const hostLocale = await currentHostLocale();
+    const hostTheme = await currentHostTheme();
     const homeDir = os.homedir?.() || '';
-    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostLocale, homeDir, counts, agents: selected })).digest('hex').slice(0, 24);
+    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostLocale, hostTheme, homeDir, counts, agents: selected })).digest('hex').slice(0, 24);
     if (data.etag === etag) return { unchanged: true, etag };
-    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
+    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), ...(hostTheme ? { hostTheme } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
   }
 
   async function readBlockSnapshot(blockId) {

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { syncVendor } from '../packages/rex-superagent-ui-antigravity/scripts/sync-vendor.mjs';
+import { syncVendor as syncDshVendor } from '../packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs';
 import { runBuild as buildOpenCodePlugin } from '../packages/rex-superagent-ui-opencode/scripts/build.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -13,6 +14,7 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const SKILL_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-skill');
 const UI_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-ui-antigravity');
 const OPENCODE_UI_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-ui-opencode');
+const DSH_UI_SOURCE = path.join(REPO_ROOT, 'packages/rex-superagent-ui-dsh');
 const execFileAsync = promisify(execFile);
 const SKILL_NAME = 'rex-superagent';
 const UI_NAME = 'rex-superagent-ui';
@@ -23,11 +25,14 @@ const COPY_EXCLUDES = new Set(['node_modules', 'tests', '.tmp', '.temp', '.git',
 const HELP = `Usage: node scripts/install.mjs [options]
 
 Install the rex-superagent skill and host UI plugins (Antigravity / OpenCode) locally (copy mode by default).
+DeepSeek Harness (DSH) Desktop manages its own profile: the installer only prepares the DSH plugin assets;
+add packages/rex-superagent-ui-dsh through DSH Desktop > Plugins > Add plugin.
 
 Default Paths:
   Skill:              ~/.agents/skills/rex-superagent
   Antigravity plugin: ~/.gemini/config/plugins/rex-superagent-ui
   OpenCode plugin:    ~/.config/opencode/plugins/rex-superagent-ui
+  DSH plugin:         prepared in place; install packages/rex-superagent-ui-dsh via DSH Plugins > Add plugin
   Agent config:       ~/.rex-superagent/agents.json (overridable via REX_SUPERAGENT_CONFIG)
 
 Options:
@@ -38,7 +43,7 @@ Options:
   --uninstall                  Remove installed skill and/or UI plugin directories or symlinks
   --only=skill                 Operate only on the skill
   --only=ui                    Operate only on UI plugins (filtered by --host)
-  --host=antigravity|opencode|all
+  --host=antigravity|opencode|dsh|all
                                Select UI host(s) to install or uninstall (default: all)
   --skills-dir=<path>          Custom parent directory for skill (default: ~/.agents/skills)
   --plugin-dir=<path>          Custom parent directory for Antigravity plugin (default: ~/.gemini/config/plugins)
@@ -47,7 +52,7 @@ Options:
   --help, -h                   Show this help message
 
 Examples:
-  node scripts/install.mjs                          # Copy-install skill + Antigravity + OpenCode plugins
+  node scripts/install.mjs                          # Copy-install skill + Antigravity + OpenCode; prepare DSH assets
   node scripts/install.mjs --link                   # Symlink install for local development
   node scripts/install.mjs --only=ui --host=opencode --force
   node scripts/install.mjs --dry-run                # Preview planned operations
@@ -106,7 +111,7 @@ function parseArgs(argv) {
     } else if (argument.startsWith('--host=') || argument === '--host') {
       const parsed = readValue(argument, index, '--host');
       index = parsed.index;
-      if (!['antigravity', 'opencode', 'all'].includes(parsed.value)) fail('--host only accepts "antigravity", "opencode", or "all"');
+      if (!['antigravity', 'opencode', 'dsh', 'all'].includes(parsed.value)) fail('--host only accepts "antigravity", "opencode", "dsh", or "all"');
       options.host = parsed.value;
     } else if (argument.startsWith('--skills-dir=') || argument === '--skills-dir') {
       const parsed = readValue(argument, index, '--skills-dir');
@@ -191,6 +196,19 @@ async function ensureOpenCodeBuild(options) {
   }
   await buildOpenCodePlugin({ quiet: true });
   log('Built OpenCode plugin dist/ artifacts');
+}
+
+async function ensureDshVendor(options) {
+  if (options.dryRun) {
+    plan(options, 'Will run sync-vendor to populate DSH plugin vendor/');
+    return;
+  }
+  await syncDshVendor({ quiet: true });
+  log('Synced DSH plugin vendor assets (packages/rex-superagent-ui-dsh/vendor)');
+}
+
+function logDshInstallHint() {
+  log(`DSH Desktop profile is managed by DSH itself: add ${path.relative(REPO_ROOT, DSH_UI_SOURCE)} in DSH Desktop > Plugins > Add plugin (or ask an agent to install_bundle it)`);
 }
 
 async function removeTarget(target) {
@@ -340,12 +358,14 @@ async function main() {
   const doUi = options.only !== 'skill';
   const doAntigravity = doUi && (options.host === 'all' || options.host === 'antigravity');
   const doOpenCode = doUi && (options.host === 'all' || options.host === 'opencode');
+  const doDsh = doUi && (options.host === 'all' || options.host === 'dsh');
 
   if (options.uninstall) {
     log(`Uninstall mode${options.dryRun ? ' (dry-run)' : ''}`);
     if (doSkill) await uninstallTarget(options, 'skill', skillTarget);
     if (doAntigravity) await uninstallTarget(options, 'Antigravity plugin', antigravityTarget);
     if (doOpenCode) await uninstallTarget(options, 'OpenCode plugin', opencodeTarget);
+    if (doDsh) log('DSH Desktop plugin lives in the DSH profile: remove it from DSH Desktop > Plugins (no local files removed by this script)');
     log('Uninstall complete');
     return;
   }
@@ -354,14 +374,17 @@ async function main() {
   if (doSkill) log(`Skill target: ${skillTarget}`);
   if (doAntigravity) log(`Antigravity plugin target: ${antigravityTarget}`);
   if (doOpenCode) log(`OpenCode plugin target: ${opencodeTarget}`);
+  if (doDsh) log(`DSH plugin source (prepared, not installed by this script): ${DSH_UI_SOURCE}`);
   if (doAntigravity) await ensureVendor(options);
   if (doOpenCode) await ensureOpenCodeBuild(options);
+  if (doDsh) await ensureDshVendor(options);
   if (doSkill) {
     await installSkill(options, skillTarget);
     await initializeConfig(options);
   }
   if (doAntigravity) await installUi(options, antigravityTarget);
   if (doOpenCode) await installOpenCodeUi(options, opencodeTarget);
+  if (doDsh) logDshInstallHint();
   log(options.dryRun ? 'Dry-run complete; no files were modified' : 'Installation complete');
 }
 

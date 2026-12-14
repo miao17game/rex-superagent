@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Rex Subagents",
+    "description": "在右侧栏独立的 Rex Subagents 标签页中打开实时看板：查看并输入交互式 Rex 终端、审批等待中的提示、引导 CLI 子代理。可从右侧栏引导页的 Rex Subagents 卡片、输入框下方的状态胶囊（当前会话有子代理时出现）、/rex-board 命令或快捷键（macOS ⌥⌘R、Windows/Linux Ctrl+Alt+R）打开。需要本机运行 Rex 并安装 rex-superagent skill；每个 DSH 会话通过 DSH_SESSION_ID 关联到看板。"
+  }
+}

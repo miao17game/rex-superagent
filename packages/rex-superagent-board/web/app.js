@@ -182,6 +182,15 @@ const API = {
   theme: '/api/theme',
 };
 
+const BOARD_TOKEN = (() => {
+  try {
+    if (typeof window.__REX_BOARD_TOKEN__ === 'string' && window.__REX_BOARD_TOKEN__) return window.__REX_BOARD_TOKEN__;
+    return new URLSearchParams(location.search).get('rexToken') || '';
+  } catch {
+    return '';
+  }
+})();
+
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 let dynamicConversationId = '';
@@ -529,8 +538,17 @@ const state = {
 /* ------------------------------------------------------------------ */
 /* Utilities                                                           */
 /* ------------------------------------------------------------------ */
-const apiFetch = (path, options) =>
-  (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch)(path, options);
+const apiFetch = (path, options) => {
+  let requestOptions = options;
+  if (BOARD_TOKEN) {
+    const headers = { ...(options?.headers || {}) };
+    if (!Object.keys(headers).some((key) => key.toLowerCase() === 'x-rex-board-token')) {
+      headers['x-rex-board-token'] = BOARD_TOKEN;
+    }
+    requestOptions = { ...(options || {}), headers };
+  }
+  return (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch)(path, requestOptions);
+};
 
 async function getJson(path, { timeoutMs = 12000, signal: externalSignal } = {}) {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1768,6 +1786,9 @@ async function pollBoard(force = false) {
     }
     if (typeof data.hostLocale === 'string' && data.hostLocale.trim()) {
       applyHostLocale(data.hostLocale);
+    }
+    if (data.hostTheme && typeof data.hostTheme === 'object') {
+      applyThemeChange(data.hostTheme);
     }
     if (typeof data.homeDir === 'string') {
       state.homeDir = data.homeDir;

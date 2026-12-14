@@ -22,6 +22,8 @@ importers:
         specifier: workspace:*
         version: link:../rex-superagent-board
 
+  packages/rex-superagent-ui-dsh: {}
+
   packages/rex-superagent-ui-opencode:
     dependencies:
       '@bigmogician/rex-superagent-board':

@@ -1,0 +1,3 @@
+- insert:
+    - id: rex-superagent-ui
+      name: '@bigmogician/rex-superagent-ui-dsh'

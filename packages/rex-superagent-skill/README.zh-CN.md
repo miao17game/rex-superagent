@@ -15,12 +15,12 @@ packages/rex-superagent-skill/
 ├── scripts/
 │   └── subagent_ctl.py           # Python >= 3.7 控制器（零第三方依赖）
 ├── tests/
-│   └── test_subagent_ctl.py      # Python unittest（11 个用例）
+│   └── test_subagent_ctl.py      # Python unittest（16 个用例）
 ├── README.md
 └── README.zh-CN.md
 ```
 
-运行测试与校验（包含语法检查、`--help` 校验及 11 个 `unittest` 用例）：
+运行测试与校验（包含语法检查、`--help` 校验及 16 个 `unittest` 用例）：
 
 ```sh
 # 在仓库根目录
@@ -32,7 +32,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` 共 11 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件，以及 `conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）。
+`tests/test_subagent_ctl.py` 共 16 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件，以及 `conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）。
 
 ## Agent 分工与参数外置配置
 
@@ -130,7 +130,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
 - 默认路径：`~/.local/state/rex-superagent/registry.json`（可通过环境变量 `REX_SUPERAGENT_REGISTRY` 覆盖）。
 - 并发安全：写入时通过 `<registry>.lock` 加 `fcntl.flock` 排他锁，并经临时文件 `fsync` + `os.replace` 原子替换；单次更新失败仅向 stderr 打印警告，不中断主命令。
 - 触发时机：`spawn`、`send`、`watch`、`approve`、`stop`（`interrupt` / `close`）都会以增量合并方式更新对应 `block_id` 记录，不会在局部事件里覆盖早期写入的 `cwd`、`topic` 等身份信息。
-- 关键字段：`block_id`、`session_id`、`window_id`、`placement`、`label`、`topic`、`agent_type`、`cwd`、`model`、`conversation_id`（取 `--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）、`task_summary`（截断至 240 字符）、`done_file`、`done_detected`、`last_action`、`status_hint`、`created_at`、`updated_at`、`closed`。
+- 关键字段：`block_id`、`session_id`、`window_id`、`placement`、`label`、`topic`、`agent_type`、`cwd`、`model`、`conversation_id`（取 `--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）、`task_summary`（截断至 240 字符）、`done_file`、`done_detected`、`last_action`、`status_hint`、`created_at`、`updated_at`、`closed`。
 - 宿主 UI 看板直接读取这份文件，用来关联「当前对话」任务、展示任务摘要和判断完成标记是否落盘。
 
 ### 2. 完成契约（`done_file`）

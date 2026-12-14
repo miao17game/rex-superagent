@@ -2,7 +2,7 @@
 
 [English](deployment.md) · **简体中文** · [返回 README](../README.zh-CN.md)
 
-本文档覆盖 `rex-superagent` 技能包与两个宿主 UI 插件（**Antigravity** 与 **OpenCode Desktop**）的完整部署流程，包括环境检查、复制部署与软链开发的区别、Agent 集群外置配置初始化、按宿主选择性安装、环境变量参考、验证以及常见排障。
+本文档覆盖 `rex-superagent` 技能包与三个宿主 UI 插件（**Antigravity**、**OpenCode Desktop** 与 **DeepSeek Harness Desktop**）的完整部署流程，包括环境检查、复制部署与软链开发的区别、Agent 集群外置配置初始化、按宿主选择性安装、环境变量参考、验证以及常见排障。
 
 ---
 
@@ -39,7 +39,7 @@ pnpm install
 
 ## 2. 两种安装模式对比
 
-根目录的 [`scripts/install.mjs`](../scripts/install.mjs) 负责同时处理技能、Agent 集群配置初始化，以及 Antigravity 与 OpenCode Desktop 两个宿主插件。安装包含 UI 插件时，脚本会自动为 Antigravity 同步 `ghostty-web` 静态产物，并为 OpenCode 插件构建 `dist/` 产物。
+根目录的 [`scripts/install.mjs`](../scripts/install.mjs) 负责同时处理技能、Agent 集群配置初始化，以及 Antigravity 与 OpenCode Desktop 两个宿主插件的本地安装。安装包含 UI 插件时，脚本会自动为 Antigravity 同步 `ghostty-web` 静态产物，为 OpenCode 插件构建 `dist/` 产物，并同步 DeepSeek Harness（DSH）插件所需的 `vendor/` 资源。DSH 的 profile 由 DSH 自身管理，插件本身需要在 DSH Desktop 的 **Plugins > Add plugin** 中安装（见下文）。
 
 | 对比项 | 复制部署（`pnpm install:local`） | 软链开发部署（`pnpm install:link`） |
 | :--- | :--- | :--- |
@@ -49,6 +49,7 @@ pnpm install
 | **Agent 配置行为** | 安装包含 skill 时自动执行 `init-config` 初始化 `~/.rex-superagent/agents.json`；已存在则保留跳过 | 同复制模式；已有配置不受 `--force` 影响 |
 | **Antigravity 插件** | 复制 `plugin.json`、`assets`、`rules`、`sidecars`（含已同步的 `web/vendor/`）到 `~/.gemini/config/plugins/rex-superagent-ui`（自动排除 `node_modules`、`tests`、`.tmp` 等） | 创建软链 `~/.gemini/config/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-antigravity` |
 | **OpenCode 插件** | 构建并复制 `package.json` 与 `dist/`（`server.js`、`rpc.js`、`gui-experimental.cjs`）到 `~/.config/opencode/plugins/rex-superagent-ui` | 构建 `dist/` 后创建软链 `~/.config/opencode/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-opencode` |
+| **DSH 插件** | 仅同步 `packages/rex-superagent-ui-dsh/vendor/` 资源；插件在 DSH Desktop **Plugins > Add plugin** 选择 `packages/rex-superagent-ui-dsh` 安装（不修改 DSH profile） | 同复制模式；DSH 以本地目录链接方式指向本仓库包目录 |
 | **更新方式** | 仓库改代码后重新运行并加 `--force` 覆盖（不覆盖用户 `agents.json`） | 改代码即时生效（若修改了 `board` 前端或 OpenCode TS 源码，重跑 `pnpm build` 即可） |
 | **对仓库的依赖** | 部署后完全独立，删除或移动本仓库不影响运行 | 依赖仓库路径保持不变 |
 
@@ -63,12 +64,23 @@ pnpm install:local
 - **技能**：`~/.agents/skills/rex-superagent`
 - **Antigravity 插件**：`~/.gemini/config/plugins/rex-superagent-ui`（对应仓库 `packages/rex-superagent-ui-antigravity`，本机必须保留 `rex-superagent-ui` 目录名，因为 `plugin.json` 的 `name` 与 `sidecar://rex-superagent-ui/rex_board/` 路由依赖此名）
 - **OpenCode 插件**：`~/.config/opencode/plugins/rex-superagent-ui`（对应仓库 `packages/rex-superagent-ui-opencode`）
+- **DSH 插件**：不复制到 profile；在 DSH Desktop **Plugins > Add plugin** 中选择 `packages/rex-superagent-ui-dsh`（DSH 以本地目录链接方式安装）
 - **Agent 配置**：`~/.rex-superagent/agents.json`（首次自动从 `config/agents.default.json` 初始化；可通过 `REX_SUPERAGENT_CONFIG` 或 `--config-path` 覆写路径）
 
 为什么 Antigravity 插件部署后不依赖仓库的 `node_modules`？
 
 - `rex_board` 后端只用 Node.js 内置模块（`node:http`、`node:crypto`、`node:fs` 等）以及 Antigravity 宿主自带的 `sidecar_sdk`，没有第三方服务端 npm 依赖。
 - 唯一的外部依赖是浏览器端使用的 `ghostty-web`。`install.mjs` 在复制前先执行 `sync-vendor.mjs`，把 `ghostty-web.umd.cjs` 和 `ghostty-vt.wasm` 拷贝进 `sidecars/rex_board/web/vendor/`。运行时 `resolveGhosttyDir()` 直接读取 `web/vendor/`，无需 `node_modules`。
+
+### DeepSeek Harness Desktop 插件（`rex-superagent-ui-dsh`）
+
+DSH Desktop 的 profile 由 DSH 自己维护，`scripts/install.mjs` 不会写入 `~/.dsh/profiles/<profile>/package.json`。使用 DSH 宿主时：
+
+1. 在仓库根目录运行 `pnpm install && pnpm build`（或 `node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs`），生成 `packages/rex-superagent-ui-dsh/vendor/`。
+2. 在 DSH Desktop 打开 **Plugins** 页面，点击 **Add plugin**，选择 `packages/rex-superagent-ui-dsh` 目录；或由启用 `plugin_manager` 的 agent 调用 `install_bundle`，`target` 传入该包绝对路径。DSH 会以本地目录链接方式把它写入当前 profile 的 bundle 列表。
+3. 在新会话中验证：输入框下方出现 `Rex Subagents` 状态胶囊（需要当前会话有受控子代理）、`/rex-board` 命令可用、快捷键（macOS `⌥⌘R`，Windows/Linux `Ctrl+Alt+R`）可打开看板、shell 中能读取 `$DSH_REX_BOARD_URL`。看板在右侧栏独立的 Rex Subagents 标签页中打开（右侧栏引导页也提供入口卡片），页面由独立 loopback 端口与随机 token 保护的看板服务承载。
+
+修改插件代码或共享看板后，重新运行 `node packages/rex-superagent-ui-dsh/scripts/sync-vendor.mjs`，并在 DSH Plugins 页面切换该行开关（或重启 DSH）让插件重新编排。插件要求 DSH `^0.3.0-rc.2`，目前仅在 DSH Desktop 0.3.0-rc.2 的 desktop profile 上验证。
 
 ### 开发软链部署（适合本地改代码）
 
@@ -134,7 +146,7 @@ node ./scripts/install.mjs --only=skill --force --reset-config
 | `--reset-config` | 显式将 Agent 配置重置为默认模板（仅在安装包含 skill 时生效） | 关闭 |
 | `--uninstall` | 卸载目标路径下的技能和/或插件（不会删除用户 `~/.rex-superagent/agents.json`） | 关闭 |
 | `--only=skill` / `--only=ui` | 仅安装或卸载技能或 UI 插件 | 两个都处理 |
-| `--host=antigravity\|opencode\|all` | 选择要安装或卸载的 UI 宿主 | `all` |
+| `--host=antigravity\|opencode\|dsh\|all` | 选择要处理的 UI 宿主；`dsh` 只同步 DSH 插件资源并输出安装指引，不修改 DSH profile；`all` 包含三个宿主（DSH 同样只同步资源） | `all` |
 | `--skills-dir=<path>` | 自定义技能安装的父目录（支持 `~/`） | `~/.agents/skills` |
 | `--plugin-dir=<path>` | 自定义 Antigravity 插件安装的父目录（支持 `~/`） | `~/.gemini/config/plugins` |
 | `--opencode-plugin-dir=<path>` | 自定义 OpenCode 插件安装的父目录（支持 `~/`） | `~/.config/opencode/plugins` |
@@ -151,10 +163,13 @@ node ./scripts/install.mjs --dry-run
 node ./scripts/install.mjs --only=ui --host=opencode --force
 node ./scripts/install.mjs --only=ui --host=antigravity --force
 
+# 仅同步 DSH 插件资源并输出指引（随后在 DSH Desktop Plugins > Add plugin 安装）
+node ./scripts/install.mjs --only=ui --host=dsh
+
 # 只安装技能到指定目录，并将配置初始化到自定义路径
 node ./scripts/install.mjs --only=skill --skills-dir=~/custom-skills --config-path=~/custom-agents.json --force
 
-# 卸载默认位置的技能和两个宿主插件
+# 卸载默认位置的技能和 Antigravity / OpenCode 宿主插件（DSH 插件在 DSH Plugins 页面移除）
 pnpm uninstall:local
 
 # 仅卸载 UI 插件（或仅卸载其中某个宿主）
@@ -197,8 +212,10 @@ ln -s ~/.agents/skills/rex-superagent ~/.config/opencode/skills/rex-superagent
 | `REX_SUPERAGENT_CONFIG` | `subagent_ctl.py`、`install.mjs` | `~/.rex-superagent/agents.json` | 用户自定义 Agent 集群配置路径（支持 `~/`；在 `install.mjs` 中低于 `--config-path`） |
 | `REX_SUPERAGENT_REGISTRY` | `subagent_ctl.py`、`backend.mjs` | `~/.local/state/rex-superagent/registry.json` | 技能与 UI 共享的受控任务状态注册表路径（记录 `conversation_id`、`done_file`、`task_summary` 等） |
 | `REX_SUPERAGENT_CONVERSATION_ID` | `subagent_ctl.py`、`backend.mjs`、`ui-opencode` | 未设置 | 通用会话 ID（环境变量最高优先级）。OpenCode 插件的 shell hook（`create.before`）会自动从 `OPENCODE_SESSION_ID` 注入该变量 |
+| `DSH_SESSION_ID` | `subagent_ctl.py`、`ui-dsh` | 未设置 | 由 DeepSeek Harness 自动注入当前 DSH 会话 ID；`subagent_ctl.py` 在 `REX_SUPERAGENT_CONVERSATION_ID` 之后、`ANTIGRAVITY_CONVERSATION_ID` 之前读取它，用于把子代理绑定到当前 DSH 会话并推导宿主主题提示 |
 | `ANTIGRAVITY_CONVERSATION_ID` | `subagent_ctl.py`、`backend.mjs` | 未设置 | Antigravity 当前对话 ID（未设 `REX_SUPERAGENT_CONVERSATION_ID` 时使用） |
 | `OPENCODE_SESSION_ID` | `subagent_ctl.py`、`backend.mjs`、`ui-opencode` | 未设置 | OpenCode 当前会话 ID 回退值 |
+| `DSH_REX_BOARD_URL` | shell 中的工具/脚本 | 未设置 | 只在 DSH 插件激活且看板服务已启动时由 Host 的 `shellEnv` 注入；内容是绑定调用方 DSH 会话、带随机 token 与语言的看板直链，可用于一次性分享给用户 |
 | `ANTIGRAVITY_SIDECAR_WEB_PORT` | `rex_board/main.mjs` | 未设置 | 由 Antigravity 宿主注入。存在时以 `sidecar_sdk` 模式启动；未设置时必须传 `--standalone-port=<port>` |
 | `REX_E2E_SESSION` | `test_ghostty_e2e.mjs` | E2E 必填 | E2E 测试使用的真实 Rex 会话 ID（格式 `session:<uuid>`） |
 | `REX_E2E_BLOCK_ID` | `test_ghostty_e2e.mjs` | E2E 必填 | E2E 中作为只读对照的真实 Rex block ID（格式 `block:<uuid>`） |
@@ -219,12 +236,13 @@ ln -s ~/.agents/skills/rex-superagent ~/.config/opencode/skills/rex-superagent
 pnpm test
 ```
 
-该命令会依次运行 4 个包的校验与测试：
+该命令会依次运行 5 个包的校验与测试：
 
-- `packages/rex-superagent-skill`：`python3 -m py_compile`、`--help` 校验，以及 `tests/test_subagent_ctl.py` 的 11 个 `unittest` 用例。
-- `packages/rex-superagent-board`：`sync-vendor` 与 `tests/test_server.mjs` 的 10 组服务端测试。
+- `packages/rex-superagent-skill`：`python3 -m py_compile`、`--help` 校验，以及 `tests/test_subagent_ctl.py` 的 16 个 `unittest` 用例。
+- `packages/rex-superagent-board`：`sync-vendor`、`tests/test_server.mjs` 的 12 组服务端测试，以及 `tests/test_board_ui.mjs` 的 12 项前端测试。
 - `packages/rex-superagent-ui-antigravity`：`sync-vendor` 与 `tests/test_server.mjs` 的 11 组测试（本机存在 `sidecar_sdk` 时自动执行 SDK 集成挂载测试）。
-- `packages/rex-superagent-ui-opencode`：`scripts/build.mjs` 与 `tests/test_plugin.mjs` 的 5 组插件测试（构建产物、服务端/RPC Hook、GUI main/window 沙箱、桌面会话同步生命周期与内存看板路由）。
+- `packages/rex-superagent-ui-opencode`：`scripts/build.mjs` 与 `tests/test_plugin.mjs` 的 6 组插件测试（构建产物、服务端/RPC Hook、GUI main/window 沙箱、桌面会话同步生命周期、宿主语言联动与内存看板路由）。
+- `packages/rex-superagent-ui-dsh`：`sync-vendor` 与 `tests/test_plugin.mjs` 的 6 组插件测试（manifest/icon/locale、Host 清洗与看板 URL、summary/sync 路由、token 保护看板服务、Host apply 生命周期、Client 注册、侧栏标签类型与引导入口、打开侧栏看板标签）。
 
 ### 5.2 检查已安装技能脚本与 Agent 配置
 
@@ -266,6 +284,20 @@ PLAYWRIGHT_CORE_PATH=/path/to/playwright-core/index.mjs \
 node packages/rex-superagent-ui-antigravity/tests/test_ghostty_e2e.mjs
 ```
 
+### 5.5 在 DSH Desktop 中验证插件
+
+插件安装并激活后，在 DSH 会话内可以执行：
+
+```sh
+# 确认 shell 环境变量已绑定当前会话（输出带随机端口与 token 的看板直链）
+printf '%s\n' "$DSH_REX_BOARD_URL"
+
+# 通过 DSH 同源路由查看当前会话的子代理摘要
+curl -s "http://127.0.0.1:<DSH 端口>/rex-superagent/summary?conversationId=$DSH_SESSION_ID"
+```
+
+界面侧需要手动确认：DSH **Plugins** 页面中插件的标题、描述、图标与详情（README 回退）；当前会话通过 `subagent_ctl.py spawn --detached ...` 创建受控子代理后，输入框下方状态胶囊出现且计数正确；点击右侧栏引导页卡片、状态胶囊、执行 `/rex-board` 或按快捷键后，看板在右侧栏独立标签页中打开并正常加载终端；切换 DSH 深浅色或语言后看板在一个同步周期内跟随。自动化测试覆盖了 Host/Client 注册与路由，但真实 DSH 界面中的可视化验证需要手动完成。
+
 ---
 
 ## 6. 常见排障
@@ -306,3 +338,14 @@ node packages/rex-superagent-ui-antigravity/sidecars/rex_board/main.mjs --standa
 ### 6. UI 提示 `ghostty-web` 资源 404 或构建产物缺失
 
 - 先在仓库根目录运行 `pnpm install && pnpm build`，确保 `sync-vendor.mjs` 已复制 `ghostty-web.umd.cjs` 和 `ghostty-vt.wasm` 到 `web/vendor/`，并生成 OpenCode 插件 `dist/` 产物。
+
+### 7. DSH 插件不出现或状态胶囊不显示
+
+- 确认 DSH 版本满足 `^0.3.0-rc.2`，并在 DSH **Plugins** 页面确认 `rex-superagent-ui` 行处于启用状态；修改源码或 vendor 后切换该行开关（或重启 DSH）让插件重新编排。
+- 状态胶囊仅在当前会话存在受控子代理时显示；没有子代理时隐藏是预期行为。可先用 `subagent_ctl.py list --json` 确认 registry 中是否存在 `conversation_id` 等于当前 `$DSH_SESSION_ID` 的记录。
+- 如果看板服务启动失败，检查 DSH 日志中的 `[rex-superagent-ui] Rex Subagents board server unavailable` 警告；常见原因是缺少 `vendor/`（重新运行 `sync-vendor.mjs`）或端口绑定被拦截。
+
+### 8. DSH 看板页面返回 403 或 API 返回 401
+
+- 看板每次插件激活都会生成新的随机 token，旧直链会失效；请从状态胶囊、`/rex-board`、快捷键或当前 shell 的 `$DSH_REX_BOARD_URL` 重新打开。
+- 页面必须带 `?token=<hex48>`，API 请求必须带 `x-rex-board-token` 请求头；页面自带的 `app.js` 会自动补头，手动 `curl` 时需要显式加上。

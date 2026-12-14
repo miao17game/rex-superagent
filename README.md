@@ -4,7 +4,7 @@
 
 # Rex Superagent
 
-**Build your own specialized AI coding agent cluster on top of [Rex](https://www.superlogical.com/rex) interactive terminals — assign distinct roles to `OpenCode`, `Codex`, `Claude Code`, `Pi`, or custom CLIs, and customize your dev workflow with live Ghostty panels embedded in OpenCode Desktop and Antigravity.**
+**Build your own specialized AI coding agent cluster on top of [Rex](https://www.superlogical.com/rex) interactive terminals — assign distinct roles to `OpenCode`, `Codex`, `Claude Code`, `Pi`, or custom CLIs, and customize your dev workflow with live Ghostty panels embedded in OpenCode Desktop, Antigravity, and DeepSeek Harness Desktop.**
 
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20.0-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![pnpm >= 9](https://img.shields.io/badge/pnpm-%3E%3D9.0-F69220?style=flat-square&logo=pnpm&logoColor=white)](pnpm-workspace.yaml)
@@ -17,7 +17,7 @@
 
 ---
 
-**Rex Superagent** builds on Rex's interactive PTY capabilities to turn individual coding CLIs into a **role-specialized, composable agent cluster**. Instead of forcing one agent or one workflow to do everything, you define each CLI's role, model, guardrails, and CLI flags in config, spin up collaborative agent teams inside persistent Rex terminals, and customize how you observe and steer them — whether through visible Rex tabs/splits or live Ghostty terminals embedded directly inside **OpenCode Desktop** and **Antigravity**.
+**Rex Superagent** builds on Rex's interactive PTY capabilities to turn individual coding CLIs into a **role-specialized, composable agent cluster**. Instead of forcing one agent or one workflow to do everything, you define each CLI's role, model, guardrails, and CLI flags in config, spin up collaborative agent teams inside persistent Rex terminals, and customize how you observe and steer them — whether through visible Rex tabs/splits or live Ghostty terminals embedded directly inside **OpenCode Desktop**, **Antigravity**, and **DeepSeek Harness**.
 
 ---
 
@@ -38,6 +38,12 @@ Zero-dependency Sidecar plugin exposing both an **Auxiliary Pane** (`/`) and a f
 <p align="center">
   <img src="docs/assets/ui-antigravity.jpg" alt="Rex Subagents Sidecar in Antigravity App" width="100%" />
 </p>
+
+### DeepSeek Harness Desktop (`rex-superagent-ui-dsh`)
+
+A DSH Desktop host plugin: a `Rex Subagents` status pill below the composer, the `/rex-board` command and desktop shortcut (macOS `⌥⌘R` / Windows, Linux `Ctrl+Alt+R`), a system-prompt + `DSH_REX_BOARD_URL` session binding, and the live board in its own right-sidebar tab (also reachable from a card on the right-sidebar guide page).
+
+> No live screenshot yet for this host; the board page shares the same `rex-superagent-board` frontend with OpenCode Desktop and Antigravity.
 
 ---
 
@@ -60,7 +66,7 @@ Zero-dependency Sidecar plugin exposing both an **Auxiliary Pane** (`/`) and a f
   <img src="docs/assets/architecture.svg" alt="Rex Superagent System Architecture" width="100%" />
 </p>
 
-This repository is structured as a `pnpm` monorepo with four focused packages:
+This repository is structured as a `pnpm` monorepo with five focused packages:
 
 | Package | Name & Role | Key Tech & Entry Points |
 | :--- | :--- | :--- |
@@ -68,8 +74,9 @@ This repository is structured as a `pnpm` monorepo with four focused packages:
 | [`packages/rex-superagent-board`](packages/rex-superagent-board/package.json) | **Shared Board Engine** — Unified HTTP/RPC backend, Rex Unix Socket client, and terminal UI | Node.js `>= 20`, `ghostty-web` (`^0.4.0`), `src/backend.mjs`, `src/rex_rpc.mjs`, `web/` |
 | [`packages/rex-superagent-ui-antigravity`](packages/rex-superagent-ui-antigravity/README.md) | **Antigravity Sidecar Plugin** — Self-contained Sidecar bundle + vendor assets + host rules | `sidecar_sdk`, Aux Pane (`/`) & Sidebar (`/full`), `rules/AGENTS.md`, `sync-vendor.mjs` |
 | [`packages/rex-superagent-ui-opencode`](packages/rex-superagent-ui-opencode/package.json) | **OpenCode Desktop V2 Plugin** — Embedded desktop side panel, status pills, and session hooks | `@opencode/plugin`, SolidJS, Electron `WebContentsView`, `ComposerPill`, `Command`, `LinkHandler` |
+| [`packages/rex-superagent-ui-dsh`](packages/rex-superagent-ui-dsh/README.md) | **DeepSeek Harness Desktop Plugin** — Status pill, `/rex-board` command, shortcut, prompt injection, and a dedicated right-sidebar board tab | DSH bundle (Host + Client), dedicated loopback board server, `client.js`, `sync-vendor.mjs` |
 
-> **Self-contained deployment**: When installed via `pnpm install:local`, the skill runs on pure Python 3 stdlib, the Antigravity plugin bundles `ghostty-web` vendor assets without needing `node_modules`, and the OpenCode plugin compiles into `dist/server.js`, `dist/rpc.js`, and `dist/gui-experimental.cjs`.
+> **Self-contained deployment**: When installed via `pnpm install:local`, the skill runs on pure Python 3 stdlib, the Antigravity plugin bundles `ghostty-web` vendor assets without needing `node_modules`, and the OpenCode plugin compiles into `dist/server.js`, `dist/rpc.js`, and `dist/gui-experimental.cjs`. The DSH plugin is installed as a local directory through DSH Desktop's **Plugins > Add plugin**, with its `vendor/` assets synced by `pnpm build` (or `pnpm install:local`).
 
 ---
 
@@ -143,19 +150,19 @@ Model resolution order: explicit `--model` flag > configured `default_model` > C
 # 1. Install workspace dependencies
 pnpm install
 
-# 2. Build shared ghostty-web vendor assets and OpenCode plugin bundles
+# 2. Sync host vendor assets and build OpenCode plugin bundles
 pnpm build
 
-# 3. Run all package test suites (Skill + Board + OpenCode + Antigravity)
+# 3. Run all package test suites (Skill + Board + OpenCode + Antigravity + DeepSeek Harness)
 pnpm test
 ```
 
 ### Deploy Locally
 
-The unified installer (`scripts/install.mjs`) deploys the skill, initializes `~/.rex-superagent/agents.json` (without overwriting existing user config), and installs both host UI plugins:
+The unified installer (`scripts/install.mjs`) deploys the skill, initializes `~/.rex-superagent/agents.json` (without overwriting existing user config), installs the Antigravity and OpenCode host UI plugins, and syncs the DSH plugin assets (the DSH profile is managed by DSH itself; install the plugin from DSH Desktop's **Plugins > Add plugin**):
 
 ```sh
-# Standard self-contained copy install (Skill + Antigravity + OpenCode)
+# Standard self-contained copy install (Skill + Antigravity + OpenCode + DSH plugin assets)
 pnpm install:local
 
 # Symlink install for active local development (edits take effect immediately)
@@ -173,6 +180,9 @@ node ./scripts/install.mjs --dry-run
 node ./scripts/install.mjs --only=ui --host=opencode --force
 node ./scripts/install.mjs --only=ui --host=antigravity --force
 
+# Sync DSH plugin assets and print install instructions (then pick packages/rex-superagent-ui-dsh in DSH Desktop > Plugins > Add plugin)
+node ./scripts/install.mjs --only=ui --host=dsh
+
 # Install only the skill (or reuse in ~/.claude/skills, ~/.codex/skills, etc.)
 node ./scripts/install.mjs --only=skill --link --skills-dir=~/.claude/skills
 
@@ -182,7 +192,7 @@ pnpm install:local -- --force
 # Explicitly reset ~/.rex-superagent/agents.json back to agents.default.json
 pnpm install:local -- --force --reset-config
 
-# Uninstall installed skill and plugins (keeps user agents.json intact)
+# Uninstall installed skill and Antigravity / OpenCode plugins (keeps user agents.json; remove the DSH plugin in DSH Plugins)
 pnpm uninstall:local
 
 # Run the standalone live board UI without a host app (http://127.0.0.1:4319)
@@ -193,6 +203,7 @@ Default installation paths:
 - **Skill**: `~/.agents/skills/rex-superagent`
 - **Antigravity Plugin**: `~/.gemini/config/plugins/rex-superagent-ui`
 - **OpenCode Plugin**: `~/.config/opencode/plugins/rex-superagent-ui`
+- **DSH Plugin**: Not copied into the DSH profile; pick `packages/rex-superagent-ui-dsh` in DSH Desktop **Plugins > Add plugin** (DSH links the local directory)
 - **Agent Config**: `~/.rex-superagent/agents.json`
 
 </details>
@@ -233,4 +244,5 @@ python3 "$CTL" stop <block_id> --close
 - [Installation, Environment Variables & Troubleshooting](docs/deployment.md)
 - [`@bigmogician/rex-superagent-skill` Reference](packages/rex-superagent-skill/README.md)
 - [`@bigmogician/rex-superagent-ui-antigravity` Reference](packages/rex-superagent-ui-antigravity/README.md)
+- [`@bigmogician/rex-superagent-ui-dsh` DeepSeek Harness Desktop plugin reference](packages/rex-superagent-ui-dsh/README.md)
 - [简体中文 README](README.zh-CN.md) · [简体中文部署指南](docs/deployment.zh-CN.md)

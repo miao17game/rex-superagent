@@ -14,3 +14,4 @@ packages/rex-superagent-ui-antigravity/sidecars/rex_board/web/
 packages/rex-superagent-ui-antigravity/sidecars/rex_board/node_modules/
 packages/rex-superagent-ui-opencode/dist/
 packages/rex-superagent-ui-opencode/src/generated/
+packages/rex-superagent-ui-dsh/vendor/

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Rex Subagents",
+    "description": "Opens the Rex Subagents live board in its own right-sidebar tab: watch and type into interactive Rex terminals, approve waiting prompts, and steer CLI subagents. Open it from the Rex Subagents card in the right-sidebar guide, the pill below the composer once the current session has subagents, the /rex-board command, or the shortcut (⌥⌘R on macOS, Ctrl+Alt+R on Windows/Linux). Requires Rex and the rex-superagent skill; each DSH session binds to the board through DSH_SESSION_ID."
+  }
+}

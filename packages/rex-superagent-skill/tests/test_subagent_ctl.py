@@ -268,10 +268,16 @@ class AgentConfigTests(unittest.TestCase):
         }, clear=False):
             os.environ.pop("REX_SUPERAGENT_CONVERSATION_ID", None)
             os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            os.environ.pop("DSH_SESSION_ID", None)
             rec = controller.record_block_event("block:oc", last_action="spawn", agent_type="codex")
             self.assertEqual(rec["conversation_id"], "ses_opencode_1")
 
+            with mock.patch.dict(os.environ, {"DSH_SESSION_ID": "dsh_session_1"}):
+                rec = controller.record_block_event("block:dsh", last_action="spawn", agent_type="codex")
+                self.assertEqual(rec["conversation_id"], "dsh_session_1")
+
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv_ag_1"}):
+                os.environ.pop("DSH_SESSION_ID", None)
                 rec = controller.record_block_event("block:ag", last_action="spawn", agent_type="codex")
                 self.assertEqual(rec["conversation_id"], "conv_ag_1")
 

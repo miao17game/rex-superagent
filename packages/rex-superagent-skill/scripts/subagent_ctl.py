@@ -531,6 +531,7 @@ def resolve_spawn_theme(conv_id: str | None = None) -> dict[str, Any] | None:
     resolved_conv = (
         (conv_id or "").strip()
         or (os.environ.get("REX_SUPERAGENT_CONVERSATION_ID") or "").strip()
+        or (os.environ.get("DSH_SESSION_ID") or "").strip()
         or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
         or (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
     )
@@ -543,7 +544,9 @@ def resolve_spawn_theme(conv_id: str | None = None) -> dict[str, Any] | None:
     hosts = data.get("hosts")
     if isinstance(hosts, dict):
         host_hint = ""
-        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT"):
+        if os.environ.get("DSH_SESSION_ID"):
+            host_hint = "deepseek-harness"
+        elif os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT"):
             host_hint = "antigravity"
         elif os.environ.get("OPENCODE_SESSION_ID"):
             host_hint = "opencode"
@@ -1056,6 +1059,7 @@ def record_block_event(
         now_ms = int(time.time() * 1000)
         env_conv = (
             os.environ.get("REX_SUPERAGENT_CONVERSATION_ID")
+            or os.environ.get("DSH_SESSION_ID")
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or os.environ.get("OPENCODE_SESSION_ID")
             or ""
@@ -2701,7 +2705,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--session", help="Target session ID (when creating a new tab)")
     p_spawn.add_argument(
         "--conv-id",
-        help="Conversation ID to bind in the registry (default: $REX_SUPERAGENT_CONVERSATION_ID / $ANTIGRAVITY_CONVERSATION_ID / $OPENCODE_SESSION_ID)",
+        help="Conversation ID to bind in the registry (default: $REX_SUPERAGENT_CONVERSATION_ID / $DSH_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID / $OPENCODE_SESSION_ID)",
     )
     p_spawn.add_argument("--window", action="store_true", help="Open a visible tab in Rex desktop (default)")
     p_spawn.add_argument("--detached", action="store_true", help="Create a detached background block without touching Rex desktop layout")
@@ -2752,7 +2756,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--session", help="Session that holds the block (optional; auto-resolved)")
     p_send.add_argument(
         "--conv-id",
-        help="Conversation ID to bind in the registry (default: $REX_SUPERAGENT_CONVERSATION_ID / $ANTIGRAVITY_CONVERSATION_ID / $OPENCODE_SESSION_ID)",
+        help="Conversation ID to bind in the registry (default: $REX_SUPERAGENT_CONVERSATION_ID / $DSH_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID / $OPENCODE_SESSION_ID)",
     )
     p_send.add_argument("--task", help="Prompt text to send")
     p_send.add_argument("--task-file", help="Read prompt text from file")

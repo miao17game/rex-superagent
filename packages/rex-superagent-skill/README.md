@@ -15,7 +15,7 @@ packages/rex-superagent-skill/
 ├── scripts/
 │   └── subagent_ctl.py           # Python >= 3.7 controller (stdlib only)
 ├── tests/
-│   └── test_subagent_ctl.py      # Python unittest suite (11 test cases)
+│   └── test_subagent_ctl.py      # Python unittest suite (16 test cases)
 ├── README.md
 └── README.zh-CN.md
 ```
@@ -32,7 +32,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` runs 11 unit tests covering default config loading & `agents --json`, home path & `REX_SUPERAGENT_CONFIG` overrides, field-level partial merges & managed label matching, CLI/model/`--yolo` overrides, disabled agents & `--allow-disabled` / legacy flags, custom agents, `spawn` visible-tab default vs `--detached`, `init-config` preservation & `--force` reset, invalid/unreadable config fallback without overwriting user bytes, and `conversation_id` precedence (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`).
+`tests/test_subagent_ctl.py` runs 16 unit tests covering default config loading & `agents --json`, home path & `REX_SUPERAGENT_CONFIG` overrides, field-level partial merges & managed label matching, CLI/model/`--yolo` overrides, disabled agents & `--allow-disabled` / legacy flags, custom agents, `spawn` visible-tab default vs `--detached`, `init-config` preservation & `--force` reset, invalid/unreadable config fallback without overwriting user bytes, and `conversation_id` precedence (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`).
 
 ## Externalized Agent Cluster Config
 
@@ -130,7 +130,7 @@ Long-prompt protection: prompts containing newlines or length `>= 200` chars are
 - **Path**: `~/.local/state/rex-superagent/registry.json` (overridable via `REX_SUPERAGENT_REGISTRY`).
 - **Concurrency Safety**: Protected by `fcntl.flock` on `<registry>.lock` and written atomically via temp file `fsync` + `os.replace`.
 - **Incremental Updates**: `spawn`, `send`, `watch`, `approve`, and `stop` merge event metadata into the `block_id` record without clobbering earlier `cwd` or `topic` fields.
-- **Fields**: `block_id`, `session_id`, `window_id`, `placement`, `label`, `topic`, `agent_type`, `cwd`, `model`, `conversation_id` (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), `task_summary` (up to 240 chars), `done_file`, `done_detected`, `last_action`, `status_hint`, `created_at`, `updated_at`, `closed`.
+- **Fields**: `block_id`, `session_id`, `window_id`, `placement`, `label`, `topic`, `agent_type`, `cwd`, `model`, `conversation_id` (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), `task_summary` (up to 240 chars), `done_file`, `done_detected`, `last_action`, `status_hint`, `created_at`, `updated_at`, `closed`.
 
 ### 2. Completion Contract (`done_file`)
 

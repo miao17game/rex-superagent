@@ -4,7 +4,7 @@
 
 # Rex Superagent
 
-**基于 [Rex](https://www.superlogical.com/rex) 可交互终端能力，将不同 Coding Agent 职能化并组建你的专属 Agent 集群 —— 自由定制 `OpenCode`、`Codex`、`Claude Code`、`Pi` 或任意自定义 CLI 的分工协作，并在 OpenCode Desktop 与 Antigravity 中直连实时 Ghostty 终端看板。**
+**基于 [Rex](https://www.superlogical.com/rex) 可交互终端能力，将不同 Coding Agent 职能化并组建你的专属 Agent 集群 —— 自由定制 `OpenCode`、`Codex`、`Claude Code`、`Pi` 或任意自定义 CLI 的分工协作，并在 OpenCode Desktop、Antigravity 与 DeepSeek Harness Desktop 中直连实时 Ghostty 终端看板。**
 
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20.0-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![pnpm >= 9](https://img.shields.io/badge/pnpm-%3E%3D9.0-F69220?style=flat-square&logo=pnpm&logoColor=white)](pnpm-workspace.yaml)
@@ -17,7 +17,7 @@
 
 ---
 
-**Rex Superagent** 基于 Rex 原生的可交互终端能力，将各类 Coding CLI **职能化拆解并自由组合成多 Agent 集群**。你可以按自己的开发习惯，通过配置文件定义每个 Agent 的擅长领域、模型、启动参数与禁用边界，把编码、重构、审查、方案撰写分配给最趁手的 CLI；既可以在 Rex 桌面端开 Tab/分屏直观联动，也能在 **OpenCode Desktop** 和 **Antigravity** 侧边栏里直接嵌入实时 Ghostty 终端，拥有极高的自由度与可玩性。
+**Rex Superagent** 基于 Rex 原生的可交互终端能力，将各类 Coding CLI **职能化拆解并自由组合成多 Agent 集群**。你可以按自己的开发习惯，通过配置文件定义每个 Agent 的擅长领域、模型、启动参数与禁用边界，把编码、重构、审查、方案撰写分配给最趁手的 CLI；既可以在 Rex 桌面端开 Tab/分屏直观联动，也能在 **OpenCode Desktop**、**Antigravity** 与 **DeepSeek Harness** 的侧边栏/右侧栏里直接嵌入实时 Ghostty 终端，拥有极高的自由度与可玩性。
 
 ---
 
@@ -38,6 +38,12 @@
 <p align="center">
   <img src="docs/assets/ui-antigravity.jpg" alt="Antigravity App 中的 Rex Subagents Sidecar 实时终端面板" width="100%" />
 </p>
+
+### DeepSeek Harness Desktop（`rex-superagent-ui-dsh`）
+
+DSH Desktop 宿主插件：在输入框下方提供 `Rex Subagents` 状态胶囊，注册 `/rex-board` 命令与桌面快捷键（macOS `⌥⌘R` / Windows、Linux `Ctrl+Alt+R`），通过系统提示与 `DSH_REX_BOARD_URL` 环境变量绑定当前会话，并在右侧栏独立标签页中打开实时看板（右侧栏引导页也提供入口卡片）。
+
+> 该宿主暂无实景截图；看板页面与 OpenCode Desktop、Antigravity 共用同一套 `rex-superagent-board` 前端。
 
 ---
 
@@ -60,7 +66,7 @@
   <img src="docs/assets/architecture.zh-CN.svg" alt="Rex Superagent 系统架构图" width="100%" />
 </p>
 
-本仓库采用 `pnpm` Monorepo 组织，拆分为四个职责清晰、按需组合的包：
+本仓库采用 `pnpm` Monorepo 组织，拆分为五个职责清晰、按需组合的包：
 
 | 目录 | 包名与定位 | 核心实现与入口 |
 | :--- | :--- | :--- |
@@ -68,8 +74,9 @@
 | [`packages/rex-superagent-board`](packages/rex-superagent-board/package.json) | **共享看板引擎** —— 统一 HTTP/RPC 后端、Rex Unix Socket 客户端与前端看板 | Node.js `>= 20`、`ghostty-web`（`^0.4.0`）、`src/backend.mjs`、`src/rex_rpc.mjs`、`web/` |
 | [`packages/rex-superagent-ui-antigravity`](packages/rex-superagent-ui-antigravity/README.md) | **Antigravity 插件** —— 自包含 Sidecar 服务、静态 vendor 产物与宿主引导规则 | `sidecar_sdk`、辅助小窗（`/`）& 侧边栏（`/full`）、`rules/AGENTS.md`、`sync-vendor.mjs` |
 | [`packages/rex-superagent-ui-opencode`](packages/rex-superagent-ui-opencode/package.json) | **OpenCode Desktop V2 插件** —— 内嵌侧边看板、状态胶囊、快捷键与会话上下文注入 | `@opencode/plugin`、SolidJS、Electron `WebContentsView`、`ComposerPill`、`Command`、`LinkHandler` |
+| [`packages/rex-superagent-ui-dsh`](packages/rex-superagent-ui-dsh/README.zh-CN.md) | **DeepSeek Harness Desktop 插件** —— 状态胶囊、`/rex-board` 命令、快捷键、提示注入与右侧栏独立看板标签 | DSH bundle（Host + Client）、独立 loopback 看板服务、`client.js`、`sync-vendor.mjs` |
 
-> **部署自包含**：执行 `pnpm install:local` 后，Skill 仅靠 Python 3 标准库运行；Antigravity 插件将 `ghostty-web` 静态产物打入 `web/vendor/`，脱离仓库和 `node_modules` 即可独立运行；OpenCode 插件编译产出自包含的 `dist/server.js`、`dist/rpc.js` 与 `dist/gui-experimental.cjs`。
+> **部署自包含**：执行 `pnpm install:local` 后，Skill 仅靠 Python 3 标准库运行；Antigravity 插件将 `ghostty-web` 静态产物打入 `web/vendor/`，脱离仓库和 `node_modules` 即可独立运行；OpenCode 插件编译产出自包含的 `dist/server.js`、`dist/rpc.js` 与 `dist/gui-experimental.cjs`。DSH 插件通过 DSH Desktop 的 **Plugins > Add plugin** 以本地目录方式安装，其 `vendor/` 由 `pnpm build`（或 `pnpm install:local`）同步生成。
 
 ---
 
@@ -143,19 +150,19 @@
 # 1. 安装 workspace 依赖
 pnpm install
 
-# 2. 同步 ghostty-web 前端资源并构建 OpenCode 插件产物
+# 2. 同步各宿主 vendor 资源并构建 OpenCode 插件产物
 pnpm build
 
-# 3. 运行全部包测试（Skill + Board + OpenCode + Antigravity）
+# 3. 运行全部包测试（Skill + Board + OpenCode + Antigravity + DeepSeek Harness）
 pnpm test
 ```
 
 ### 一键本地部署
 
-根目录统一安装脚本 `scripts/install.mjs` 会同时部署技能、初始化 `~/.rex-superagent/agents.json`（保留已有用户配置），并安装 Antigravity 与 OpenCode 宿主插件：
+根目录统一安装脚本 `scripts/install.mjs` 会同时部署技能、初始化 `~/.rex-superagent/agents.json`（保留已有用户配置），安装 Antigravity 与 OpenCode 宿主插件，并同步 DSH 插件资源（DSH profile 由 DSH 自身管理，插件在 DSH Desktop 的 **Plugins > Add plugin** 中安装）：
 
 ```sh
-# 标准复制部署（技能 + Antigravity + OpenCode 插件，安装后脱离仓库独立运行）
+# 标准复制部署（技能 + Antigravity + OpenCode 插件 + 准备 DSH 插件资源）
 pnpm install:local
 
 # 开发软链部署（适合本地调试，改代码即时生效）
@@ -173,6 +180,9 @@ node ./scripts/install.mjs --dry-run
 node ./scripts/install.mjs --only=ui --host=opencode --force
 node ./scripts/install.mjs --only=ui --host=antigravity --force
 
+# 仅同步 DSH 插件资源并输出安装指引（随后在 DSH Desktop 的 Plugins > Add plugin 选择 packages/rex-superagent-ui-dsh）
+node ./scripts/install.mjs --only=ui --host=dsh
+
 # 仅安装技能到指定客户端目录（如 Claude Code / Codex）
 node ./scripts/install.mjs --only=skill --link --skills-dir=~/.claude/skills
 
@@ -182,7 +192,7 @@ pnpm install:local -- --force
 # 显式将 ~/.rex-superagent/agents.json 重置为默认模板
 pnpm install:local -- --force --reset-config
 
-# 卸载已安装的技能与两个宿主插件（保留用户 agents.json）
+# 卸载已安装的技能与 Antigravity / OpenCode 宿主插件（保留用户 agents.json；DSH 插件在 DSH Plugins 页面移除）
 pnpm uninstall:local
 
 # 脱离宿主 App 单独运行看板前端进行调试（http://127.0.0.1:4319）
@@ -193,6 +203,7 @@ pnpm dev:ui
 - **Skill**：`~/.agents/skills/rex-superagent`
 - **Antigravity 插件**：`~/.gemini/config/plugins/rex-superagent-ui`
 - **OpenCode 插件**：`~/.config/opencode/plugins/rex-superagent-ui`
+- **DSH 插件**：不复制到 profile；在 DSH Desktop **Plugins > Add plugin** 选择 `packages/rex-superagent-ui-dsh`（DSH 以本地目录链接方式安装）
 - **Agent 配置**：`~/.rex-superagent/agents.json`
 
 </details>
@@ -233,4 +244,5 @@ python3 "$CTL" stop <block_id> --close
 - [安装与部署指南（环境变量、多客户端复用与排障手册）](docs/deployment.zh-CN.md)
 - [`@bigmogician/rex-superagent-skill` 控制器与协议详情](packages/rex-superagent-skill/README.zh-CN.md)
 - [`@bigmogician/rex-superagent-ui-antigravity` Sidecar 与 API 详情](packages/rex-superagent-ui-antigravity/README.zh-CN.md)
+- [`@bigmogician/rex-superagent-ui-dsh` DeepSeek Harness Desktop 插件详情](packages/rex-superagent-ui-dsh/README.zh-CN.md)
 - [English README](README.md) · [English Deployment Guide](docs/deployment.md)
