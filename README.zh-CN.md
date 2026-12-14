@@ -4,7 +4,7 @@
 
 # Rex Superagent
 
-**基于 [Rex](https://github.com/superlogical/rex) 可交互终端能力，将不同 Coding Agent 职能化并组建你的专属 Agent 集群 —— 自由定制 `OpenCode`、`Codex`、`Claude Code`、`Pi` 或任意自定义 CLI 的分工协作，并在 OpenCode Desktop 与 Antigravity 中直连实时 Ghostty 终端看板。**
+**基于 [Rex](https://www.superlogical.com/rex) 可交互终端能力，将不同 Coding Agent 职能化并组建你的专属 Agent 集群 —— 自由定制 `OpenCode`、`Codex`、`Claude Code`、`Pi` 或任意自定义 CLI 的分工协作，并在 OpenCode Desktop 与 Antigravity 中直连实时 Ghostty 终端看板。**
 
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20.0-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![pnpm >= 9](https://img.shields.io/badge/pnpm-%3E%3D9.0-F69220?style=flat-square&logo=pnpm&logoColor=white)](pnpm-workspace.yaml)

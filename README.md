@@ -4,7 +4,7 @@
 
 # Rex Superagent
 
-**Build your own specialized AI coding agent cluster on top of [Rex](https://github.com/superlogical/rex) interactive terminals — assign distinct roles to `OpenCode`, `Codex`, `Claude Code`, `Pi`, or custom CLIs, and customize your dev workflow with live Ghostty panels embedded in OpenCode Desktop and Antigravity.**
+**Build your own specialized AI coding agent cluster on top of [Rex](https://www.superlogical.com/rex) interactive terminals — assign distinct roles to `OpenCode`, `Codex`, `Claude Code`, `Pi`, or custom CLIs, and customize your dev workflow with live Ghostty panels embedded in OpenCode Desktop and Antigravity.**
 
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20.0-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![pnpm >= 9](https://img.shields.io/badge/pnpm-%3E%3D9.0-F69220?style=flat-square&logo=pnpm&logoColor=white)](pnpm-workspace.yaml)
