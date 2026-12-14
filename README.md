@@ -21,7 +21,7 @@
 
 ---
 
-## Live IDE Experience
+## Live Host Experience
 
 ### OpenCode Desktop (`rex-superagent-ui-opencode`)
 
@@ -31,12 +31,12 @@ Native OpenCode V2 Desktop plugin featuring an embedded `WebContentsView` side p
   <img src="docs/assets/ui-opencode.jpg" alt="Rex Subagents embedded in OpenCode Desktop" width="100%" />
 </p>
 
-### Antigravity IDE (`rex-superagent-ui-antigravity`)
+### Antigravity App (`rex-superagent-ui-antigravity`)
 
 Zero-dependency Sidecar plugin exposing both an **Auxiliary Pane** (`/`) and a full **Sidebar** (`/full`), with one-click navigation pills (`sidecar://rex-superagent-ui/rex_board/`), automatic `--detached` background block routing, and a real-time `ghostty-web` WASM terminal.
 
 <p align="center">
-  <img src="docs/assets/ui-antigravity.jpg" alt="Rex Subagents Sidecar in Antigravity IDE" width="100%" />
+  <img src="docs/assets/ui-antigravity.jpg" alt="Rex Subagents Sidecar in Antigravity App" width="100%" />
 </p>
 
 ---
@@ -49,7 +49,7 @@ Zero-dependency Sidecar plugin exposing both an **Auxiliary Pane** (`/`) and a f
 | **Live Interactive Terminals** | Every subagent runs in a real Rex PTY streamed over Unix Socket RPC (`rex.data.terminal.v1`) into a `ghostty-web` WASM canvas — watch, type, paste, or `Ctrl+C` at any time |
 | **Human-in-the-Loop Control** | Instant `waiting_approval` detection with inline keyboard/IME input and one-step `approve`, letting you steer agents freely without killing their sessions |
 | **Completion Contract (`done_file`)** | Explicit `--auto-done` completion contract + non-blocking background `watch` wakeup so multi-agent pipelines advance only when builds, tests, and background tasks truly finish |
-| **Hackable Host Ergonomics** | Runs silently as `--detached` blocks inside IDE UI hosts, opens visible tabs/splits in pure CLI workflows, and lets you plug in custom agents or swap hosts freely |
+| **Hackable Host Ergonomics** | Runs silently as `--detached` blocks inside desktop UI hosts, opens visible tabs/splits in pure CLI workflows, and lets you plug in custom agents or swap hosts freely |
 | **Managed Session Isolation** | Enforces strict `<Prefix> - <Topic>` boundaries so user-owned personal terminal tabs are never modified or closed by default |
 
 ---
@@ -208,7 +208,7 @@ CTL=~/.agents/skills/rex-superagent/scripts/subagent_ctl.py
 python3 "$CTL" agents --json
 python3 "$CTL" list --json
 
-# Spawn a detached background subagent with Completion Contract (recommended for IDE UI hosts)
+# Spawn a detached background subagent with Completion Contract (recommended for desktop UI hosts)
 python3 "$CTL" spawn --agent codex --cwd /path/to/repo --topic DeepAudit \
   --detached --wait-ready --auto-done --task "Audit race conditions and add unit tests" --json
 

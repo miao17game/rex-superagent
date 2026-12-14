@@ -31,12 +31,12 @@
   <img src="docs/assets/ui-opencode.jpg" alt="OpenCode Desktop 中的 Rex Subagents 实时终端侧边栏" width="100%" />
 </p>
 
-### Antigravity IDE（`rex-superagent-ui-antigravity`）
+### Antigravity App（`rex-superagent-ui-antigravity`）
 
 零第三方运行依赖的 Antigravity Sidecar 插件：提供**辅助小窗（`/`）**与**完整侧边栏（`/full`）**双入口，支持对话内一键直达胶囊（`sidecar://rex-superagent-ui/rex_board/`）、自动 `--detached` 后台块启动约束，以及基于 `ghostty-web` WASM 的实时交互终端。
 
 <p align="center">
-  <img src="docs/assets/ui-antigravity.jpg" alt="Antigravity IDE 中的 Rex Subagents Sidecar 实时终端面板" width="100%" />
+  <img src="docs/assets/ui-antigravity.jpg" alt="Antigravity App 中的 Rex Subagents Sidecar 实时终端面板" width="100%" />
 </p>
 
 ---
@@ -49,7 +49,7 @@
 | **可交互持久化终端** | 每个子代理都运行在真实 Rex PTY 中，通过 Unix Socket RPC（`rex.data.terminal.v1`）推流到 `ghostty-web` WASM 画布，随时直接查看、键入（含中文 IME）、粘贴或 `Ctrl+C` |
 | **人在回路自由接管** | 自动识别 `waiting_approval` 权限/信任弹窗，支持在面板内直接交互或 `approve` 放行，无需杀掉重试即可无缝接管 |
 | **完成契约（`done_file`）** | 通过 `--auto-done` 附加 `[Completion Contract]` 并配合后台 `watch` 异步唤醒，确保多 Agent 协作链条在构建、测试与后台任务彻底结束后再推进 |
-| **高自由度工作流定制** | 在 IDE 插件环境中自动以 `--detached` 静默托管，纯 CLI 调度时默认开可见 Tab/分屏；支持随时增删自定义 Agent 与切换宿主 |
+| **高自由度工作流定制** | 在宿主 UI 插件环境中自动以 `--detached` 静默托管，纯 CLI 调度时默认开可见 Tab/分屏；支持随时增删自定义 Agent 与切换宿主 |
 | **受控会话安全隔离** | 严格限定 `<前缀> - <主题>` 受控命名边界，默认永不触碰、复用或关闭用户自己的个人终端 Tab |
 
 ---
@@ -208,7 +208,7 @@ CTL=~/.agents/skills/rex-superagent/scripts/subagent_ctl.py
 python3 "$CTL" agents --json
 python3 "$CTL" list --json
 
-# 启动后台受控子代理并附加完成契约（IDE 宿主插件模式下推荐 --detached）
+# 启动后台受控子代理并附加完成契约（宿主 UI 插件模式下推荐 --detached）
 python3 "$CTL" spawn --agent codex --cwd /path/to/repo --topic DeepAudit \
   --detached --wait-ready --auto-done --task "排查并发竞态并补齐单测" --json
 
