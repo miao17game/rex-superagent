@@ -1,6 +1,6 @@
 {
   "name": "@bigmogician/rex-superagent-skill",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Rex Superagent orchestration skill and Python subagent controller.",
   "scripts": {

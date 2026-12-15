@@ -1,6 +1,6 @@
 {
   "name": "@bigmogician/rex-superagent-board",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Shared Rex Superagent board backend, Unix socket RPC client, and ghostty-web frontend.",
