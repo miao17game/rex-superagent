@@ -66,7 +66,7 @@ All `/api/*` responses include `X-Content-Type-Options: nosniff` and `Cache-Cont
 | `GET /`, `GET /full` | — | Serves `web/index.html` |
 | `GET /preload.js` | — | Empty JS in standalone mode; injected by `sidecar_sdk` in Antigravity |
 | `GET /styles.css`, `/app.js`, `/vendor/ghostty-web.umd.cjs`, `/vendor/ghostty-vt.wasm` | — | Static UI assets and Ghostty WASM binary (`application/wasm`) |
-| `GET /api/health` | — | Returns `{ ok, rexAvailable, conversationId }` |
+| `GET /api/health` | — | Returns `{ ok, version, rexAvailable, conversationId }` |
 | `GET /api/board` | `scope=conv\|managed\|all`, `etag`, `conversationId` | Merges `registry.json` and live Rex blocks sorted newest-first; supports `If-None-Match` (`304`) and `?etag=` |
 | `GET /api/capture` | `blockId` (required), `sessionId`, `mode=vt\|html` | Captures terminal snapshot (`cols`, `rows`, `owner`); VT mode caps at 1200 lines / 256 KB; HTML mode sanitizes via whitelist (600 lines / 256 KB) |
 | `GET /api/stream` | `blockId` (required), `sessionId`, `seq`, `waitMs` | Incremental VT long-polling over Rex Unix Socket; returns `{ ok: true, supported: false }` when RPC is unavailable |

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { checkVersions } from './version.mjs';
 import { buildBoard } from '../packages/rex-superagent-board/scripts/build.mjs';
 import { runBuild as buildAntigravityPlugin } from '../packages/rex-superagent-ui-antigravity/scripts/build.mjs';
 import { runBuild as buildDshPlugin } from '../packages/rex-superagent-ui-dsh/scripts/build.mjs';
@@ -381,6 +382,8 @@ async function main() {
     return;
   }
 
+  const { version } = await checkVersions({ quiet: true });
+  log(`Release version: v${version}`);
   log(`${options.mode === 'link' ? 'Symlink' : 'Copy'} install mode${options.dryRun ? ' (dry-run)' : ''}`);
   if (doSkill) log(`Skill target: ${skillTarget}`);
   if (doAntigravity) log(`Antigravity plugin target: ${antigravityTarget}`);

@@ -264,7 +264,7 @@ In another terminal:
 
 ```sh
 curl -s http://127.0.0.1:4319/api/health
-# Expected: {"ok":true,"rexAvailable":true,"conversationId":""}
+# Expected: {"ok":true,"version":"0.1.0","rexAvailable":true,"conversationId":""}
 
 curl -I http://127.0.0.1:4319/vendor/ghostty-vt.wasm
 # Expected: HTTP/1.1 200 OK with Content-Type: application/wasm

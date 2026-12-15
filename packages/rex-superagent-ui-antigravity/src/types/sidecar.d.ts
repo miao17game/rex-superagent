@@ -84,6 +84,7 @@ declare module '*/backend.mjs' {
   export function createBackend(options?: BackendOptions): Promise<BoardBackend>;
   export function startStandaloneServer(options?: StandaloneServerOptions): Promise<StandaloneServer>;
 
+  export const BOARD_VERSION: string;
   export const SUBAGENT_CTL: string;
   export const REGISTRY_PATH: string;
   export const STATIC_ASSETS: Record<string, StaticAsset>;
@@ -141,6 +142,7 @@ declare module '@bigmogician/rex-superagent-board/backend' {
   export function createBackend(options?: BackendOptions): Promise<BoardBackend>;
   export function startStandaloneServer(options?: StandaloneServerOptions): Promise<StandaloneServer>;
 
+  export const BOARD_VERSION: string;
   export const SUBAGENT_CTL: string;
   export const REGISTRY_PATH: string;
   export const STATIC_ASSETS: Record<string, StaticAsset>;

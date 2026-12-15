@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const MAX_CHUNKS_BYTES = 512 * 1024;
 const STREAM_IDLE_MS = 25_000;
+const BOARD_VERSION = typeof __REX_BOARD_VERSION__ === 'string' ? __REX_BOARD_VERSION__ : '0.0.0';
 
 export interface RexSocketOptions {
   platform?: NodeJS.Platform;
@@ -442,7 +443,7 @@ export function createRexRpc({ socketPath }: RexRpcOptions): RexRpcClient {
       ws.sendText(JSON.stringify({
         type: 'hello',
         api_revision: 24,
-        client: { kind: 'other', platform: getClientPlatform(), name: 'rex-superagent-board', version: '0.2.0' },
+        client: { kind: 'other', platform: getClientPlatform(), name: 'rex-superagent-board', version: BOARD_VERSION },
       }));
 
       await welcomePromise;

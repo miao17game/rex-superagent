@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBackend, resolveAntigravityHostLocale, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../dist/backend.mjs';
+import { BOARD_VERSION, createBackend, resolveAntigravityHostLocale, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../dist/backend.mjs';
 import { getDefaultRexSocketCandidates, resolveRexSocketPath } from '../dist/rex_rpc.mjs';
 
 const require = createRequire(import.meta.url);
@@ -266,7 +266,7 @@ async function runTests() {
     const backend = await createBackend({ rexBin: null, conversationId: 'empty-conv', loadRegistry: async () => ({ blocks: {} }) });
     await withServer(backend, async base => {
       const health = await jsonRequest(base, '/api/health');
-      assert.deepEqual(health.data, { ok: true, rexAvailable: false, conversationId: 'empty-conv' });
+      assert.deepEqual(health.data, { ok: true, version: BOARD_VERSION, rexAvailable: false, conversationId: 'empty-conv' });
       const board = await jsonRequest(base, '/api/board?scope=all');
       assert.equal(board.response.status, 200);
       assert.deepEqual(board.data.agents, []);

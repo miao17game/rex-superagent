@@ -6,7 +6,7 @@ import { chmod, readFile, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createBackend, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../sidecars/rex_board/main.mjs';
+import { BOARD_VERSION, createBackend, resolveRexBin, sanitizeTerminalHtml, startStandaloneServer } from '../sidecars/rex_board/main.mjs';
 import { getDefaultRexSocketCandidates, resolveRexSocketPath } from '../sidecars/rex_board/rex_rpc.mjs';
 
 const require = createRequire(import.meta.url);
@@ -261,7 +261,7 @@ async function runTests() {
     const backend = await createBackend({ rexBin: null, conversationId: 'empty-conv', loadRegistry: async () => ({ blocks: {} }) });
     await withServer(backend, async base => {
       const health = await jsonRequest(base, '/api/health');
-      assert.deepEqual(health.data, { ok: true, rexAvailable: false, conversationId: 'empty-conv' });
+      assert.deepEqual(health.data, { ok: true, version: BOARD_VERSION, rexAvailable: false, conversationId: 'empty-conv' });
       const board = await jsonRequest(base, '/api/board?scope=all');
       assert.equal(board.response.status, 200);
       assert.deepEqual(board.data.agents, []);
@@ -633,7 +633,7 @@ async function runTests() {
     const running = await startChild({ REX_BIN: '/missing/rex-board-test', REX_SUPERAGENT_REGISTRY: '/missing/rex-board-test-registry.json', ANTIGRAVITY_SIDECAR_WEB_PORT: '0', ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN: 'test-token', ANTIGRAVITY_SIDECAR_UI_TOKEN: '', ANTIGRAVITY_CONVERSATION_ID: 'sdk-conv' }, [], ['--import', loader]);
     try {
       const health = await jsonRequest(running.base, '/api/health');
-      assert.deepEqual(health.data, { ok: true, rexAvailable: false, conversationId: 'sdk-conv' });
+      assert.deepEqual(health.data, { ok: true, version: BOARD_VERSION, rexAvailable: false, conversationId: 'sdk-conv' });
       const board = await jsonRequest(running.base, '/api/board?scope=all');
       assert.deepEqual(board.data.agents, []);
       assert.ok(typeof board.data.hostLocale === 'string' && board.data.hostLocale.length > 0);

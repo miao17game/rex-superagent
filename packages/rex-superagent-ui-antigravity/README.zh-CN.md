@@ -66,7 +66,7 @@ packages/rex-superagent-ui-antigravity/
 | `GET /`、`GET /full` | 无 | 返回前端入口 `web/index.html`（未安装页面时返回占位 HTML） |
 | `GET /preload.js` | 无 | 独立模式返回空 JS；Sidecar SDK 模式由宿主注入主题与会话桥接脚本 |
 | `GET /styles.css`、`/app.js`、`/vendor/ghostty-web.umd.cjs`、`/vendor/ghostty-vt.wasm` | 无 | 提供前端静态文件与 Ghostty WASM 二进制（`application/wasm`） |
-| `GET /api/health` | 无 | 返回 `{ ok, rexAvailable, conversationId }` |
+| `GET /api/health` | 无 | 返回 `{ ok, version, rexAvailable, conversationId }` |
 | `GET /api/board` | Query: `scope=conv\|managed\|all`（默认 `conv`）、`etag`、`conversationId` | 合并 `registry.json` 与 Rex 实时块列表，按创建时间（支持 UUIDv7 与混合时间戳）倒序返回任务与各视图计数；支持 `If-None-Match`（返回 `304`）和 `?etag=`（返回 `{ unchanged: true, etag }`） |
 | `GET /api/capture` | Query: `blockId`（必填）、`sessionId`、`mode=vt\|html`（默认 HTML） | 抓取终端快照及 `cols`/`rows`/`owner`。`mode=vt` 返回带光标/样式/模式的原始 VT（最多 1200 行 / 256 KB）；HTML 模式经标签与行内样式白名单清洗，上限 600 行 / 256 KB，同时附带纯文本 |
 | `GET /api/stream` | Query: `blockId`（必填）、`sessionId`、`seq`、`waitMs` | 基于 Rex Unix Socket 的增量 VT 长轮询接口；首帧或序列号落后时返回 `reset: true` 与全量 VT 快照；RPC 不可用时返回 `{ ok: true, supported: false }` 触发前端降级轮询 `capture` |

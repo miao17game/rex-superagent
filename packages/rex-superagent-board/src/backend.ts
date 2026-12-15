@@ -208,6 +208,7 @@ const createInertAwareJoin = () => (...parts: string[]) => {
 };
 const safePathJoin = createInertAwareJoin();
 const safeEnv = () => (typeof process !== 'undefined' && process.env ? process.env : {});
+export const BOARD_VERSION = typeof __REX_BOARD_VERSION__ === 'string' ? __REX_BOARD_VERSION__ : '0.0.0';
 export const SUBAGENT_CTL = safeEnv().REX_SUBAGENT_CTL || safePathJoin(os.homedir() || '', '.agents/skills/rex-superagent/scripts/subagent_ctl.py');
 export const REGISTRY_PATH = safeEnv().REX_SUPERAGENT_REGISTRY || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/registry.json');
 export const THEME_CACHE_PATH = safeEnv().REX_SUPERAGENT_THEME_PATH || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/host-theme.json');
@@ -1251,7 +1252,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
         if (!['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/action', '/api/input', '/api/resize', '/api/theme'].includes(pathname)) throw new HttpError(404, 'Not Found');
         if (method !== expectedMethod) throw new HttpError(405, 'Method Not Allowed');
         let result;
-        if (pathname === '/api/health') result = { ok: true, rexAvailable: !!binary, conversationId: getConversationId() || '' };
+        if (pathname === '/api/health') result = { ok: true, version: BOARD_VERSION, rexAvailable: !!binary, conversationId: getConversationId() || '' };
         if (pathname === '/api/board') result = await board(data);
         if (pathname === '/api/capture') result = await capture(data);
         if (pathname === '/api/stream') result = await stream(data);

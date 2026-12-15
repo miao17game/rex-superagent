@@ -11,7 +11,10 @@
   "scripts": {
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
-    "test": "pnpm -r --if-present test",
+    "version:check": "node ./scripts/version.mjs check",
+    "version:bump": "node ./scripts/version.mjs bump",
+    "version:tag": "node ./scripts/version.mjs tag",
+    "test": "node ./scripts/version.mjs check && pnpm -r --if-present test",
     "dev:ui": "pnpm --filter @bigmogician/rex-superagent-ui-antigravity dev",
     "install:local": "node ./scripts/install.mjs",
     "install:link": "node ./scripts/install.mjs --link",

@@ -20,6 +20,7 @@ const backendModule = await (async () => {
 })();
 
 export const {
+  BOARD_VERSION,
   createBackend,
   resolveAntigravityHostLocale,
   resolveRexBin,

@@ -1,3 +1,5 @@
+declare const __REX_BOARD_VERSION__: string;
+
 declare module 'sidecar_sdk' {
   export class Response {
     constructor(body: string | Buffer, options: { contentType: string; status: number; headers: Record<string, string> });

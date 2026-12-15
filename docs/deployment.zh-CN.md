@@ -264,7 +264,7 @@ node ~/.gemini/config/plugins/rex-superagent-ui/sidecars/rex_board/main.mjs --st
 
 ```sh
 curl -s http://127.0.0.1:4319/api/health
-# 预期返回：{"ok":true,"rexAvailable":true,"conversationId":""}
+# 预期返回：{"ok":true,"version":"0.1.0","rexAvailable":true,"conversationId":""}
 
 curl -I http://127.0.0.1:4319/vendor/ghostty-vt.wasm
 # 预期返回 HTTP/1.1 200 OK 且 Content-Type: application/wasm

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,8 @@ function preserveBrowserSourceFormatting(source) {
 }
 
 export async function buildBoard({ quiet = false } = {}) {
+  const pkg = JSON.parse(await readFile(path.join(BOARD_ROOT, 'package.json'), 'utf8'));
+  const boardVersion = typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0';
   await build({
     absWorkingDir: BOARD_ROOT,
     entryPoints: ['src/rex_rpc.ts', 'src/backend.ts'],
@@ -29,6 +31,9 @@ export async function buildBoard({ quiet = false } = {}) {
     outdir: 'dist',
     bundle: true,
     packages: 'external',
+    define: {
+      __REX_BOARD_VERSION__: JSON.stringify(boardVersion),
+    },
     plugins: [{
       name: 'board-rpc-runtime-extension',
       setup(builder) {
