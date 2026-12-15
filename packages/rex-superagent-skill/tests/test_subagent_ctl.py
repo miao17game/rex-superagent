@@ -30,6 +30,8 @@ class AgentConfigTests(unittest.TestCase):
         self.config_path = self.root / "config" / "agents.json"
         self.environment = mock.patch.dict(os.environ, {
             "REX_SUPERAGENT_CONFIG": str(self.config_path),
+            "REX_SUPERAGENT_REGISTRY": str(self.root / "state" / "registry.json"),
+            "REX_SUPERAGENT_NO_DAEMON": "1",
             "HOME": str(self.root),
         })
         self.environment.start()
@@ -549,6 +551,426 @@ class AgentConfigTests(unittest.TestCase):
         self.assertIn("-m", cdx)
         cc = controller.build_resume_cli_parts("claude-code", specs["claude-code"], agent_session_id="uuid-123")
         self.assertEqual(cc[-2:], ["--resume", "uuid-123"])
+
+
+class EventBusAndWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="rex-event-bus-")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.reg_path = self.root / "state" / "registry.json"
+        self.env_patch = mock.patch.dict(os.environ, {
+            "REX_SUPERAGENT_REGISTRY": str(self.reg_path),
+            "REX_SUPERAGENT_CONVERSATION_ID": "conv-bus-1",
+            "REX_SUPERAGENT_NO_DAEMON": "1",
+            "HOME": str(self.root),
+        })
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _run_ctl(self, *args):
+        parsed = controller.build_parser().parse_args(list(args))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = parsed.func(parsed)
+        return rc, json.loads(out.getvalue())
+
+    def test_completion_contract_includes_notify_when_block_given(self):
+        done = str(self.root / ".tmp" / "done.json")
+        plain = controller.attach_completion_contract("Do work", done)
+        self.assertIn(done, plain)
+        self.assertNotIn("notify --block", plain)
+
+        with_block = controller.attach_completion_contract("Do work", done, block_id="block:abc")
+        self.assertIn(done, with_block)
+        self.assertIn("notify --block block:abc --event done", with_block)
+
+    def test_send_increments_generation_and_clears_stale_done_file(self):
+        old_done = self.root / "old.done.json"
+        old_done.write_text('{"ok":true}', encoding="utf-8")
+        controller.record_block_event(
+            "block:reuse",
+            last_action="spawn",
+            session_id="ses:1",
+            label="Cdx - Reuse",
+            agent_type="codex",
+            cwd=str(self.root),
+            task_text="first task",
+            done_file=str(old_done),
+        )
+        reg1 = controller._load_registry()["blocks"]["block:reuse"]
+        self.assertEqual(reg1["task_generation"], 1)
+        self.assertTrue(reg1["done_detected"])
+
+        details = {
+            "block_id": "block:reuse",
+            "session_id": "ses:1",
+            "window_id": None,
+            "window_label": "Cdx - Reuse",
+            "block_label": "Cdx - Reuse",
+            "agent_type": "codex",
+            "managed": True,
+            "cwd": str(self.root),
+            "status": "idle",
+        }
+        with mock.patch.object(controller, "get_block_details", return_value=details), \
+                mock.patch.object(controller, "send_prompt_to_block", return_value=None):
+            rc, out = self._run_ctl("send", "block:reuse", "--task", "second task without done-file", "--json")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["task_sent"])
+        reg2 = controller._load_registry()["blocks"]["block:reuse"]
+        self.assertEqual(reg2["task_generation"], 2)
+        self.assertNotIn("done_file", reg2)
+        self.assertFalse(reg2["done_detected"])
+
+    def test_await_conv_handles_concurrent_blocks_and_never_drops_gap_events(self):
+        done_a = self.root / "a.done.json"
+        done_b = self.root / "b.done.json"
+        controller.record_block_event(
+            "block:a", last_action="spawn", session_id="ses:1", label="Cdx - A",
+            agent_type="codex", cwd=str(self.root), task_text="Task A", done_file=str(done_a),
+        )
+        controller.record_block_event(
+            "block:b", last_action="spawn", session_id="ses:1", label="OC - B",
+            agent_type="opencode", cwd=str(self.root), task_text="Task B", done_file=str(done_b),
+        )
+
+        # A finishes first while B is still busy
+        poll_count = {"n": 0}
+        def fake_details(bid, **kw):
+            poll_count["n"] += 1
+            if bid == "block:a" and poll_count["n"] >= 1:
+                done_a.write_text('{"task":"A"}', encoding="utf-8")
+            return {
+                "block_id": bid, "session_id": "ses:1", "agent_type": "codex" if bid == "block:a" else "opencode",
+                "status": "busy", "child_pids": [1234], "tail_preview": ["working..."],
+            }
+
+        with mock.patch.object(controller, "get_block_details", side_effect=fake_details), \
+                mock.patch.object(controller.time, "sleep"):
+            rc, res1 = self._run_ctl("await", "--conv", "--interval", "0.01", "--no-ack", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(res1["status"], "events")
+        self.assertEqual(len(res1["events"]), 1)
+        self.assertEqual(res1["events"][0]["block_id"], "block:a")
+        self.assertEqual(res1["still_running"], ["block:b"])
+
+        # Because --no-ack was used, events --unacked still shows seq 1; ack it explicitly
+        _, ev_list = self._run_ctl("events", "--unacked", "--json")
+        self.assertEqual(len(ev_list["events"]), 1)
+        seq_a = ev_list["events"][0]["seq"]
+        self._run_ctl("ack", "--seq", str(seq_a), "--json")
+
+        # Simulate B finishing during a gap when NO watcher/await was running
+        done_b.write_text('{"task":"B"}', encoding="utf-8")
+
+        def fake_details_b(bid, **kw):
+            return {
+                "block_id": bid, "session_id": "ses:1", "agent_type": "opencode",
+                "status": "idle", "child_pids": [], "tail_preview": ["done"],
+            }
+
+        with mock.patch.object(controller, "get_block_details", side_effect=fake_details_b), \
+                mock.patch.object(controller.time, "sleep"):
+            rc2, res2 = self._run_ctl("await", "--conv", "--interval", "0.01", "--json")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(res2["events"][0]["block_id"], "block:b")
+        self.assertEqual(res2["events"][0]["done_payload"], {"task": "B"})
+        self.assertEqual(res2["still_running"], [])
+
+        # Subsequent await returns all_done immediately
+        rc3, res3 = self._run_ctl("await", "--conv", "--json")
+        self.assertEqual(rc3, 0)
+        self.assertEqual(res3["status"], "all_done")
+        self.assertEqual(res3["orchestration"]["next_action"], "idle")
+
+    def test_waiting_approval_then_approve_with_await_resumes_to_completion(self):
+        done_file = self.root / "app.done.json"
+        controller.record_block_event(
+            "block:app", last_action="spawn", session_id="ses:1", label="CC - App",
+            agent_type="claude-code", cwd=str(self.root), task_text="Need approval", done_file=str(done_file),
+        )
+        approval_state = {
+            "block_id": "block:app", "session_id": "ses:1", "window_id": None, "window_label": "CC - App",
+            "block_label": "CC - App", "agent_type": "claude-code", "managed": True, "cwd": str(self.root),
+            "status": "waiting_approval", "child_pids": [], "tail_preview": ["Trust directory? [Enter]"],
+        }
+        with mock.patch.object(controller, "get_block_details", return_value=approval_state), \
+                mock.patch.object(controller.time, "sleep"):
+            rc, res = self._run_ctl("await", "--conv", "--interval", "0.01", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["events"][0]["event"], "waiting_approval")
+
+        # Now approve --await in one step; on the 2nd scan the subagent writes done_file
+        scans = {"count": 0}
+        def after_approve_details(bid, **kw):
+            scans["count"] += 1
+            if scans["count"] == 1:
+                return approval_state  # capture_lines=15 inside cmd_approve
+            if scans["count"] >= 3:
+                done_file.write_text('"approved_and_finished"', encoding="utf-8")
+            return {**approval_state, "status": "busy", "tail_preview": ["Running..."]}
+
+        with mock.patch.object(controller, "get_block_details", side_effect=after_approve_details), \
+                mock.patch.object(controller, "run_rex") as mock_rex, \
+                mock.patch.object(controller.time, "sleep"):
+            rc2, app_out = self._run_ctl("approve", "block:app", "--await", "--json")
+        self.assertEqual(rc2, 0)
+        self.assertTrue(app_out["approved"])
+        self.assertEqual(app_out["events"][0]["event"], "completed")
+        self.assertEqual(app_out["events"][0]["done_payload"], "approved_and_finished")
+        mock_rex.assert_called_once()
+
+    def test_stall_detection_fires_only_when_silent_without_children(self):
+        done_file = self.root / "stall.done.json"
+        controller.record_block_event(
+            "block:stall", last_action="spawn", session_id="ses:1", label="Cdx - Stall",
+            agent_type="codex", cwd=str(self.root), task_text="Hang task", done_file=str(done_file),
+        )
+        silent_busy = {
+            "block_id": "block:stall", "session_id": "ses:1", "agent_type": "codex",
+            "status": "busy", "child_pids": [], "tail_preview": ["frozen output"],
+        }
+        with mock.patch.object(controller, "get_block_details", return_value=silent_busy):
+            # Initial poll records last_output_sig and last_activity_ms
+            evs1, active1, _ = controller.poll_scope_once("conv-bus-1", stall_timeout=0.05)
+            self.assertEqual(evs1, [])
+            self.assertEqual(active1, ["block:stall"])
+            import time as _time
+            _time.sleep(0.08)
+            evs2, _, _ = controller.poll_scope_once("conv-bus-1", stall_timeout=0.05)
+        self.assertEqual(len(evs2), 1)
+        self.assertEqual(evs2[0]["event"], "stalled")
+        self.assertEqual(evs2[0]["reason"], "stalled")
+
+    def test_watch_legacy_single_block_and_send_await_combo(self):
+        done_w = self.root / "legacy.done.json"
+        done_w.write_text('{"legacy":1}', encoding="utf-8")
+        details = {
+            "block_id": "block:leg", "session_id": "ses:1", "window_id": None, "window_label": "OC - Leg",
+            "block_label": "OC - Leg", "agent_type": "opencode", "managed": True, "cwd": str(self.root),
+            "status": "busy", "child_pids": [], "tail_preview": ["ok"],
+        }
+        with mock.patch.object(controller, "get_block_details", return_value=details), \
+                mock.patch.object(controller, "resolve_block_labels", return_value=("ses:1", "OC - Leg", "OC - Leg")), \
+                mock.patch.object(controller.time, "sleep"):
+            rc, w_out = self._run_ctl("watch", "block:leg", "--done-file", str(done_w), "--json")
+        self.assertEqual(rc, 0)
+        self.assertTrue(w_out["completed"])
+        self.assertEqual(w_out["reason"], "done_file")
+        self.assertEqual(w_out["done_payload"], {"legacy": 1})
+
+        # send --await combo (write done_s when prompt is dispatched, simulating subagent execution)
+        done_s = self.root / "combo.done.json"
+        def dispatch_and_finish(*args, **kwargs):
+            done_s.write_text('"combo-ok"', encoding="utf-8")
+            return None
+
+        with mock.patch.object(controller, "get_block_details", return_value={**details, "status": "idle"}), \
+                mock.patch.object(controller, "send_prompt_to_block", side_effect=dispatch_and_finish), \
+                mock.patch.object(controller.time, "sleep"):
+            rc_s, s_out = self._run_ctl(
+                "send", "block:leg", "--task", "combo", "--done-file", str(done_s), "--await", "--json"
+            )
+        self.assertEqual(rc_s, 0)
+        self.assertTrue(s_out["task_sent"])
+        self.assertEqual(s_out["events"][0]["done_payload"], "combo-ok")
+
+
+class WatcherDaemonIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="rex-daemon-int-")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.reg_path = self.root / "state" / "registry.json"
+        self.mock_rex = self.root / "bin" / "rex"
+        self.mock_rex.parent.mkdir(parents=True, exist_ok=True)
+        self.mock_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['block', 'inspect']:\n"
+            "    print(json.dumps({'block_id': args[-1], 'session_id': 'ses:mock', 'label': 'Cdx - Daemon', 'cwd': '/tmp', 'process': {'pid': 99999, 'command': 'codex', 'child_pids': [99998]}}))\n"
+            "elif args[:2] == ['block', 'call']:\n"
+            "    if 'title' in args:\n"
+            "        print(json.dumps({'title': 'working'}))\n"
+            "    else:\n"
+            "        print(json.dumps({'pid': 99999, 'command': 'codex', 'child_pids': [99998]}))\n"
+            "elif args[:1] == ['capture']:\n"
+            "    print('Working in daemon...')\n"
+            "elif args[:2] == ['session', 'inspect']:\n"
+            "    print(json.dumps({'session_id': 'ses:mock', 'windows': [{'window_id': 'win:1', 'label': 'Cdx - Daemon', 'blocks': [{'block_id': 'block:d1', 'label': 'Cdx - Daemon'}]}]}))\n"
+            "else:\n"
+            "    print('{}')\n",
+            encoding="utf-8",
+        )
+        self.mock_rex.chmod(0o755)
+        self.base_env = {
+            **os.environ,
+            "REX_BIN": str(self.mock_rex),
+            "REX_SUPERAGENT_REGISTRY": str(self.reg_path),
+            "REX_SUPERAGENT_CONVERSATION_ID": "conv-daemon-e2e",
+            "HOME": str(self.root),
+        }
+        self.base_env.pop("REX_SUPERAGENT_NO_DAEMON", None)
+
+    def tearDown(self):
+        subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "daemon", "stop", "--conv-id", "conv-daemon-e2e", "--json"],
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_daemon_notify_wakes_await_immediately_and_fires_callback_cmd(self):
+        import time as _time
+        done_file = self.root / "daemon.done.json"
+        cb_log = self.root / "callback.jsonl"
+        cb_script = self.root / "on_event.py"
+        cb_script.write_text(
+            f"#!/usr/bin/env python3\nimport sys\nwith open({str(cb_log)!r}, 'a', encoding='utf-8') as f: f.write(sys.stdin.read())\n",
+            encoding="utf-8",
+        )
+        cb_script.chmod(0o755)
+
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            controller.record_block_event(
+                "block:d1",
+                last_action="spawn",
+                session_id="ses:mock",
+                label="Cdx - Daemon",
+                agent_type="codex",
+                cwd=str(self.root),
+                task_text="Daemon e2e task",
+                done_file=str(done_file),
+            )
+
+        # Start daemon with long poll interval (30s) so only `notify` can wake `await` quickly!
+        start_proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "daemon", "start",
+                "--conv-id", "conv-daemon-e2e",
+                "--interval", "30",
+                "--idle-ttl", "1.0",
+                "--callback-cmd", f"{sys.executable} {cb_script}",
+                "--json",
+            ],
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        start_data = json.loads(start_proc.stdout)
+        self.assertTrue(start_data["ok"])
+        self.assertTrue(start_data["daemon"]["pid"] > 0)
+
+        # Launch blocking `await --conv --json` in a subprocess
+        await_proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT_PATH), "await", "--conv", "--conv-id", "conv-daemon-e2e", "--timeout", "10", "--json"],
+            env=self.base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _time.sleep(0.25)
+
+        # Write done_file and fire `notify` -> should wake `await` well under 2 seconds!
+        t0 = _time.monotonic()
+        done_file.write_text('{"result":"fast-callback"}', encoding="utf-8")
+        notify_proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "notify",
+                "--block", "block:d1",
+                "--event", "done",
+                "--file", str(done_file),
+                "--conv-id", "conv-daemon-e2e",
+                "--json",
+            ],
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        notify_data = json.loads(notify_proc.stdout)
+        self.assertTrue(notify_data["delivered_to_daemon"])
+
+        stdout, stderr = await_proc.communicate(timeout=5)
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(await_proc.returncode, 0, stderr)
+        self.assertLess(elapsed, 4.0)
+        await_data = json.loads(stdout)
+        self.assertEqual(await_data["status"], "events")
+        self.assertEqual(await_data["events"][0]["event"], "completed")
+        self.assertEqual(await_data["events"][0]["reason"], "notify")
+        self.assertEqual(await_data["events"][0]["done_payload"], {"result": "fast-callback"})
+        self.assertEqual(await_data["still_running"], [])
+
+        # Verify external callback_cmd received the event JSON
+        for _ in range(20):
+            if cb_log.exists() and cb_log.stat().st_size > 0:
+                break
+            _time.sleep(0.05)
+        self.assertTrue(cb_log.exists())
+        cb_payload = json.loads(cb_log.read_text(encoding="utf-8").strip().splitlines()[-1])
+        self.assertEqual(cb_payload["block_id"], "block:d1")
+        self.assertEqual(cb_payload["event"], "completed")
+
+        # Verify daemon status and clean stop
+        status_proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "daemon", "status", "--conv-id", "conv-daemon-e2e", "--json"],
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        status_data = json.loads(status_proc.stdout)
+        self.assertTrue(status_data["running"])
+        self.assertEqual(status_data["orchestration"]["unacked_events"], 0)
+
+        stop_proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "daemon", "stop", "--conv-id", "conv-daemon-e2e", "--json"],
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue(json.loads(stop_proc.stdout)["stopped"])
+
+        # Wait briefly for daemon socket cleanup
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            paths = controller.resolve_watcher_paths("conv-daemon-e2e")
+        for _ in range(30):
+            if not os.path.exists(paths["socket_path"]):
+                break
+            _time.sleep(0.05)
+        self.assertFalse(os.path.exists(paths["socket_path"]))
+
+    def test_daemon_auto_exits_after_idle_ttl(self):
+        import time as _time
+        start_proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "daemon", "start",
+                "--conv-id", "conv-daemon-ttl",
+                "--interval", "30",
+                "--idle-ttl", "0.4",
+                "--json",
+            ],
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        start_data = json.loads(start_proc.stdout)
+        self.assertTrue(start_data["ok"])
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            paths = controller.resolve_watcher_paths("conv-daemon-ttl")
+        self.assertTrue(os.path.exists(paths["socket_path"]))
+        for _ in range(40):
+            if not os.path.exists(paths["socket_path"]):
+                break
+            _time.sleep(0.05)
+        self.assertFalse(os.path.exists(paths["socket_path"]))
+        self.assertFalse(os.path.exists(paths["pid_path"]))
 
 
 if __name__ == "__main__":

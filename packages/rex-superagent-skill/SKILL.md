@@ -26,8 +26,11 @@ As **Superagent**, use `python3 <SkillRoot>/scripts/subagent_ctl.py` to discover
 ## Runtime Safeguards
 
 - **Workspace Temp Directory**: Completion marker files and multi-agent handoff briefs must live inside a gitignored workspace directory (resolved via `temp-dir` or `--auto-done`). If none of `.tmp / .temp / logs / tmp / temp` is ignored in a Git repository and the command errors, **ask the user how to proceed** — never silently create untracked directories or write outside the workspace.
-- **Async Completion Contract (No False Idle)**: For long-running tasks, pass `--auto-done` (or `--done-file`) on `spawn`/`send` and start `watch <block_id> --done-file <path> --json` in the background (`WaitMsBeforeAsync=500`) to wake up only when the completion marker is written.
-- **Approval Prompts (`waiting_approval`)**: When a subagent hits a directory trust or permission prompt, never kill or force-`send`. Check `tail_preview` first: if the action is within task scope, approve it with `approve` (if intercepted during `spawn`, follow up with `send` + `watch` after approving); otherwise reject or `stop`.
+- **Event-Bus Callback & Single Aggregated Wait (`await --conv`)**:
+  - Pass `--auto-done` (or `--done-file`) on `spawn`/`send`. For a single task, pass `--await` directly (`WaitMsBeforeAsync=500`) to dispatch and wait in one call; for parallel tasks, dispatch all tasks first, then start **one** background `await --conv --json` (`WaitMsBeforeAsync=500`).
+  - `await --conv` connects to a per-conversation watcher daemon (with persistent event queue & `notify` fast callback), has no 600s cutoff (`--timeout 0` default, `--stall-timeout 900`), and wakes you only on real events (`completed`, `waiting_approval`, `exited`, `stalled`, or `all_done`).
+  - **Never Stop With Active Tasks**: Whenever an event wakes you (or after context compaction), check `orchestration.active_count` / `still_running` (or run `events --unacked --json`). While `active_count > 0`, always resume waiting via `await --conv --json` (or `approve <block_id> --await --json`) before ending your turn.
+- **Approval Prompts (`waiting_approval`)**: When a subagent hits a directory trust or permission prompt, never kill or force-`send`. Check `tail_preview` first: if the action is within task scope, approve it with `approve <block_id> --await --json` (if intercepted during `spawn`, follow up with `send ... --await` after approving); otherwise reject or `stop`.
 
 ## Prompt Requirements
 

@@ -11,14 +11,17 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -1008,6 +1011,19 @@ def summarize_task_text(task_text: str | None) -> str:
     return re.sub(r"\s+", " ", task_text).strip()[:TASK_SUMMARY_LIMIT]
 
 
+def resolve_effective_conv_id(explicit_conv_id: str | None = None) -> str:
+    """Resolve conversation ID by priority: explicit > REX_SUPERAGENT_CONVERSATION_ID > host envs."""
+    if explicit_conv_id is not None and explicit_conv_id.strip():
+        return explicit_conv_id.strip()
+    return (
+        os.environ.get("REX_SUPERAGENT_CONVERSATION_ID")
+        or os.environ.get("DSH_SESSION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("OPENCODE_SESSION_ID")
+        or ""
+    ).strip()
+
+
 def record_block_event(
     block_id: str,
     *,
@@ -1024,6 +1040,7 @@ def record_block_event(
     conv_id: str | None = None,
     task_text: str | None = None,
     done_file: str | None = None,
+    clear_done_file: bool = False,
     status_hint: str | None = None,
     closed: bool = False,
     agent_session_id: str | None = None,
@@ -1047,7 +1064,7 @@ def record_block_event(
     """
     if not block_id:
         raise ValueError("block_id is required")
-    if last_action not in ("spawn", "send", "watch", "approve", "interrupt", "close", "restore"):
+    if last_action not in ("spawn", "send", "watch", "await", "notify", "approve", "interrupt", "close", "restore"):
         raise ValueError(f"Unsupported last_action: {last_action}")
 
     with _registry_lock():
@@ -1057,19 +1074,18 @@ def record_block_event(
         record: dict[str, Any] = dict(previous) if isinstance(previous, dict) else {}
 
         now_ms = int(time.time() * 1000)
-        env_conv = (
-            os.environ.get("REX_SUPERAGENT_CONVERSATION_ID")
-            or os.environ.get("DSH_SESSION_ID")
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            or os.environ.get("OPENCODE_SESSION_ID")
-            or ""
-        ).strip()
+        env_conv = resolve_effective_conv_id()
         if conv_id_override is not None:
             resolved_conv = conv_id_override.strip()
         else:
             existing_conv = str(record.get("conversation_id") or "").strip()
             resolved_conv = (conv_id or "").strip() or existing_conv or (env_conv if use_env_conv else "")
-        resolved_done = done_file or record.get("done_file") or ""
+        if done_file:
+            resolved_done = done_file
+        elif clear_done_file:
+            resolved_done = ""
+        else:
+            resolved_done = str(record.get("done_file") or "")
         resolved_created = (
             created_at_override
             if created_at_override is not None
@@ -1094,7 +1110,6 @@ def record_block_event(
             "model": model,
             "yolo": yolo,
             "conversation_id": resolved_conv,
-            "done_file": resolved_done or None,
             "last_action": last_action,
             "created_at": resolved_created,
             "updated_at": resolved_updated,
@@ -1112,6 +1127,23 @@ def record_block_event(
             if value is None:
                 continue
             record[key] = value
+
+        if resolved_done:
+            record["done_file"] = resolved_done
+        elif clear_done_file or "done_file" not in record:
+            record.pop("done_file", None)
+
+        prev_gen = int(record.get("task_generation") or 0)
+        if last_action == "send" or (last_action == "spawn" and (task_text is not None or done_file is not None)):
+            record["task_generation"] = prev_gen + 1
+        elif "task_generation" not in record:
+            record["task_generation"] = prev_gen
+
+        prev_approval_epoch = int(record.get("approval_epoch") or 0)
+        if last_action == "approve":
+            record["approval_epoch"] = prev_approval_epoch + 1
+        elif "approval_epoch" not in record:
+            record["approval_epoch"] = prev_approval_epoch
 
         if task_text is not None:
             record["task_summary"] = summarize_task_text(task_text)
@@ -1578,6 +1610,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                     "session_id": session_id,
                     "session_source": session_info.get("source"),
                     "subagents": subagents,
+                    "orchestration": build_orchestration_summary(None),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1702,16 +1735,33 @@ def resolve_done_file(
     return path
 
 
-def attach_completion_contract(task_text: str, done_file: str | None) -> str:
-    """Append an explicit completion sentinel instruction to the task prompt."""
+def attach_completion_contract(
+    task_text: str,
+    done_file: str | None,
+    *,
+    block_id: str | None = None,
+) -> str:
+    """Append an explicit completion sentinel and best-effort notify callback contract."""
     if not done_file:
         return task_text
+    notify_step = ""
+    if block_id:
+        ctl_script = os.path.abspath(__file__)
+        notify_step = (
+            "\n2. Then best-effort trigger fast callback (ignore if sandbox blocks outside-workspace paths): "
+            f"python3 {shlex_quote(ctl_script)} notify --block {shlex_quote(block_id)} "
+            f"--event done --file {shlex_quote(done_file)}"
+        )
+        step_prefix = "1. "
+    else:
+        step_prefix = ""
     return (
         f"{task_text.rstrip()}\n\n"
         "[Completion Contract]\n"
         "Only after ALL work (including any async/background tasks, subagents, builds, or tests) "
-        f"has completely finished, write a brief JSON or text summary to: {done_file}\n"
-        "Do NOT create this file while any background task is still running."
+        "has completely finished:\n"
+        f"{step_prefix}Write a brief JSON or text summary to: {done_file}{notify_step}\n"
+        "Do NOT create this file or trigger the callback while any background task is still running."
     )
 
 
@@ -1982,16 +2032,17 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             if last_status == "waiting_approval":
                 raise RuntimeError(
                     f"Spawned {agent} ({block_id}) is paused at a trust/approval prompt (status=waiting_approval); "
-                    f"inspect with `inspect {block_id}`, approve with `approve {block_id}`, then run `send {block_id}`."
+                    f"inspect with `inspect {block_id}`, approve with `approve {block_id} --await`, then run `send {block_id}`."
                 )
             raise RuntimeError(
                 f"Spawned {agent} ({block_id}) did not become ready (status={last_status}) within {args.ready_timeout}s; "
                 f"inspect with `inspect {block_id}` or close with `stop {block_id} --close`."
             )
 
-        if final_prompt:
+        if task_text:
+            dispatched_prompt = attach_completion_contract(task_text, done_file, block_id=block_id)
             handoff = send_prompt_to_block(
-                block_id, final_prompt, workspace=cwd, session_id=session_id
+                block_id, dispatched_prompt, workspace=cwd, session_id=session_id
             )
             result["task_sent"] = True
             if handoff:
@@ -2001,6 +2052,34 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 result["final_state"] = wait_for_idle(
                     block_id, agent, timeout=args.timeout, lines=args.lines, session_id=session_id
                 )
+
+    scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+    if result.get("task_sent") or done_file:
+        ensure_watcher_daemon_if_active(scope_id, callback_cmd=getattr(args, "callback_cmd", None))
+
+    if getattr(args, "await_after", False) and (result.get("task_sent") or done_file):
+        await_res = _await_via_daemon_or_local(
+            scope_id,
+            block_ids=[block_id],
+            timeout=getattr(args, "await_timeout", 0.0),
+            stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            lines=args.lines,
+            auto_ack=True,
+            use_daemon=not getattr(args, "no_daemon", False),
+            callback_cmd=getattr(args, "callback_cmd", None),
+        )
+        result["await_status"] = await_res.get("status")
+        result["events"] = await_res.get("events") or []
+        result["still_running"] = await_res.get("still_running") or []
+        result["orchestration"] = await_res.get("orchestration")
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"Spawned {agent} in block {block_id} -> await={result['await_status']} events={len(result['events'])}")
+        return 2 if await_res.get("status") == "timeout" else 0
+
+    if result.get("task_sent") or done_file:
+        result["orchestration"] = build_orchestration_summary(getattr(args, "conv_id", None))
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2047,7 +2126,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         agent,
         workspace=ws,
     )
-    final_prompt = attach_completion_contract(task_text, done_file)
+    final_prompt = attach_completion_contract(task_text, done_file, block_id=args.block_id)
     handoff = send_prompt_to_block(
         args.block_id,
         final_prompt,
@@ -2075,6 +2154,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         conv_id=getattr(args, "conv_id", None),
         task_text=task_text,
         done_file=done_file,
+        clear_done_file=True,
         status_hint=details.get("status"),
     )
 
@@ -2087,6 +2167,36 @@ def cmd_send(args: argparse.Namespace) -> int:
             lines=args.lines,
             session_id=details.get("session_id"),
         )
+
+    scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+    if not getattr(args, "conv_id", None):
+        reg_rec = (_load_registry().get("blocks") or {}).get(args.block_id)
+        if isinstance(reg_rec, dict) and str(reg_rec.get("conversation_id") or "").strip():
+            scope_id = str(reg_rec["conversation_id"]).strip()
+
+    ensure_watcher_daemon_if_active(scope_id, callback_cmd=getattr(args, "callback_cmd", None))
+
+    if getattr(args, "await_after", False):
+        await_res = _await_via_daemon_or_local(
+            scope_id,
+            timeout=getattr(args, "await_timeout", 0.0),
+            stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            lines=args.lines,
+            auto_ack=True,
+            use_daemon=not getattr(args, "no_daemon", False),
+            callback_cmd=getattr(args, "callback_cmd", None),
+        )
+        out["await_status"] = await_res.get("status")
+        out["events"] = await_res.get("events") or []
+        out["still_running"] = await_res.get("still_running") or []
+        out["orchestration"] = await_res.get("orchestration")
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"Sent task to {agent} ({args.block_id}) -> await={out['await_status']} events={len(out['events'])}")
+        return 2 if await_res.get("status") == "timeout" else 0
+
+    out["orchestration"] = build_orchestration_summary(None if scope_id == "_default" else scope_id)
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -2123,82 +2233,1578 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return 0
 
 
+EVENTS_VERSION = 1
+MAX_EVENT_HISTORY = 50
+DEFAULT_STALL_TIMEOUT = 900.0
+DEFAULT_DAEMON_IDLE_TTL = 120.0
+DEFAULT_POLL_INTERVAL = 2.0
+DEFAULT_DEBOUNCE = 6.0
+CALLBACK_CMD_ENV_VAR = "REX_SUPERAGENT_CALLBACK_CMD"
+NO_DAEMON_ENV_VAR = "REX_SUPERAGENT_NO_DAEMON"
+TERMINAL_EVENT_TYPES = ("completed", "exited")
+
+
+def resolve_state_dir() -> str:
+    """Resolve the persistent state root directory (isolated alongside REX_SUPERAGENT_REGISTRY)."""
+    return os.path.dirname(resolve_registry_path()) or "."
+
+
+def normalize_scope_id(conv_id: str | None = None) -> str:
+    """Normalize conversation ID to a non-empty internal scope key."""
+    resolved = resolve_effective_conv_id(conv_id)
+    return resolved or "_default"
+
+
+def resolve_watcher_paths(scope_id: str | None = None) -> dict[str, str]:
+    """Resolve per-conversation watcher daemon and event queue paths."""
+    normalized = normalize_scope_id(scope_id) if scope_id is None else ((scope_id or "").strip() or "_default")
+    state_dir = resolve_state_dir()
+    watchers_dir = os.path.join(state_dir, "watchers")
+    os.makedirs(watchers_dir, exist_ok=True)
+    scope_hash = hashlib.sha1(f"{state_dir}::{normalized}".encode("utf-8")).hexdigest()[:16]
+    sock_path = os.path.join(watchers_dir, f"w_{scope_hash}.sock")
+    if len(sock_path.encode("utf-8")) >= 96:
+        tmp_base = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+        sock_path = os.path.join(tmp_base, f"rex-sa-{scope_hash}.sock")
+    return {
+        "scope_id": normalized,
+        "hash": scope_hash,
+        "watchers_dir": watchers_dir,
+        "events_path": os.path.join(watchers_dir, f"{scope_hash}.events.json"),
+        "lock_path": os.path.join(watchers_dir, f"{scope_hash}.lock"),
+        "events_lock_path": os.path.join(watchers_dir, f"{scope_hash}.events.lock"),
+        "pid_path": os.path.join(watchers_dir, f"{scope_hash}.pid"),
+        "log_path": os.path.join(watchers_dir, f"{scope_hash}.log"),
+        "socket_path": sock_path,
+    }
+
+
+def _empty_events_state(scope_id: str) -> dict[str, Any]:
+    return {
+        "version": EVENTS_VERSION,
+        "scope_id": scope_id,
+        "next_seq": 1,
+        "ack_seq": 0,
+        "events": [],
+        "blocks": {},
+    }
+
+
+@contextlib.contextmanager
+def _events_lock(scope_id: str) -> Any:
+    """Exclusive file lock protecting per-conversation event queue read-modify-write."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX fallback
+        yield
+        return
+
+    paths = resolve_watcher_paths(scope_id)
+    handle = None
+    try:
+        handle = open(paths["events_lock_path"], "a+", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if handle is not None:
+            handle.close()
+        handle = None
+    try:
+        yield
+    finally:
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+
+def _load_events_state(scope_id: str) -> dict[str, Any]:
+    paths = resolve_watcher_paths(scope_id)
+    try:
+        with open(paths["events_path"], "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return _empty_events_state(scope_id)
+    if not isinstance(data, dict):
+        return _empty_events_state(scope_id)
+    events = data.get("events")
+    blocks = data.get("blocks")
+    return {
+        "version": EVENTS_VERSION,
+        "scope_id": str(data.get("scope_id") or scope_id),
+        "next_seq": max(1, int(data.get("next_seq") or 1)),
+        "ack_seq": max(0, int(data.get("ack_seq") or 0)),
+        "events": list(events) if isinstance(events, list) else [],
+        "blocks": dict(blocks) if isinstance(blocks, dict) else {},
+    }
+
+
+def _save_events_state(scope_id: str, state: dict[str, Any]) -> str:
+    paths = resolve_watcher_paths(scope_id)
+    events = list(state.get("events") or [])
+    ack_seq = int(state.get("ack_seq") or 0)
+    if len(events) > MAX_EVENT_HISTORY:
+        unacked = [ev for ev in events if int(ev.get("seq") or 0) > ack_seq]
+        acked = [ev for ev in events if int(ev.get("seq") or 0) <= ack_seq]
+        keep_acked = max(0, MAX_EVENT_HISTORY - len(unacked))
+        events = (acked[-keep_acked:] if keep_acked else []) + unacked
+        state["events"] = events
+    directory = os.path.dirname(paths["events_path"]) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".events-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, paths["events_path"])
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+    return paths["events_path"]
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_pid_info(pid_path: str) -> dict[str, Any] | None:
+    try:
+        with open(pid_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_pid_info(pid_path: str, payload: dict[str, Any]) -> None:
+    directory = os.path.dirname(pid_path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".pid-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_path, pid_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def _daemon_disabled() -> bool:
+    raw = (os.environ.get(NO_DAEMON_ENV_VAR) or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _unix_rpc(sock_path: str, payload: dict[str, Any], *, timeout: float | None = 5.0) -> dict[str, Any]:
+    """Send a single-line JSON request over AF_UNIX and return the parsed response."""
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(timeout)
+        client.connect(sock_path)
+        wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        client.sendall(wire)
+        chunks: list[bytes] = []
+        while True:
+            data = client.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise RuntimeError("Empty response from watcher daemon")
+        first_line = raw.splitlines()[0]
+        parsed = json.loads(first_line)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Invalid watcher daemon response")
+        return parsed
+    finally:
+        client.close()
+
+
+def ping_watcher_daemon(scope_id: str) -> dict[str, Any] | None:
+    """Return daemon ping info if the per-conversation watcher daemon is alive."""
+    paths = resolve_watcher_paths(scope_id)
+    if not os.path.exists(paths["socket_path"]):
+        return None
+    try:
+        resp = _unix_rpc(paths["socket_path"], {"op": "ping"}, timeout=1.5)
+        if resp.get("ok"):
+            return resp
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _dispatch_callback_cmd(callback_cmd: str | None, event_record: dict[str, Any]) -> None:
+    """Execute user-configured external callback command asynchronously without blocking the loop."""
+    cmd = (callback_cmd or os.environ.get(CALLBACK_CMD_ENV_VAR) or "").strip()
+    if not cmd:
+        return
+    env = dict(os.environ)
+    env["REX_SUPERAGENT_EVENT_JSON"] = json.dumps(event_record, ensure_ascii=False)
+    env["REX_SUPERAGENT_EVENT_SEQ"] = str(event_record.get("seq") or "")
+    env["REX_SUPERAGENT_EVENT_TYPE"] = str(event_record.get("event") or "")
+    env["REX_SUPERAGENT_BLOCK_ID"] = str(event_record.get("block_id") or "")
+    env["REX_SUPERAGENT_SCOPE_ID"] = str(event_record.get("scope_id") or "")
+
+    def _run() -> None:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write((env["REX_SUPERAGENT_EVENT_JSON"] + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            proc.wait(timeout=30)
+        except Exception:  # noqa: BLE001 - best-effort user callback hook
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _record_matches_scope(rec: dict[str, Any], scope_id: str) -> bool:
+    rec_conv = str(rec.get("conversation_id") or "").strip()
+    if scope_id == "_default":
+        return rec_conv == ""
+    return rec_conv == scope_id
+
+
+def _is_record_task_active(rec: dict[str, Any], block_tracker: dict[str, Any]) -> bool:
+    """Determine whether a registry block still has an uncompleted task to monitor."""
+    if rec.get("closed"):
+        return False
+    gen = int(rec.get("task_generation") or 0)
+    has_done_file = bool(rec.get("done_file"))
+    if gen <= 0 and not has_done_file:
+        return False
+    emitted = set(block_tracker.get("emitted_keys") or [])
+    for ev_type in TERMINAL_EVENT_TYPES:
+        if f"gen:{gen}:{ev_type}" in emitted:
+            return False
+    return True
+
+
+def _append_event_locked(
+    state: dict[str, Any],
+    *,
+    scope_id: str,
+    block_id: str,
+    dedup_key: str | None,
+    event_type: str,
+    reason: str,
+    rec: dict[str, Any],
+    done_file: str | None = None,
+    done_payload: Any = None,
+    block_state: dict[str, Any] | None = None,
+    message: str | None = None,
+) -> dict[str, Any] | None:
+    blocks_map = state.setdefault("blocks", {})
+    tracker = blocks_map.setdefault(block_id, {})
+    emitted = list(tracker.get("emitted_keys") or [])
+    if dedup_key and dedup_key in emitted:
+        return None
+    if dedup_key:
+        emitted.append(dedup_key)
+        tracker["emitted_keys"] = emitted[-32:]
+
+    seq = int(state.get("next_seq") or 1)
+    state["next_seq"] = seq + 1
+    ev: dict[str, Any] = {
+        "seq": seq,
+        "timestamp_ms": int(time.time() * 1000),
+        "scope_id": scope_id,
+        "block_id": block_id,
+        "session_id": rec.get("session_id") or (block_state or {}).get("session_id"),
+        "agent_type": rec.get("agent_type") or (block_state or {}).get("agent_type"),
+        "topic": rec.get("topic") or "",
+        "label": rec.get("label") or (block_state or {}).get("block_label") or "",
+        "task_generation": int(rec.get("task_generation") or 0),
+        "event": event_type,
+        "reason": reason,
+        "completed": event_type == "completed",
+    }
+    if done_file:
+        ev["done_file"] = done_file
+    if done_payload is not None:
+        ev["done_payload"] = done_payload
+    if block_state is not None:
+        ev["block_state"] = block_state
+    if message:
+        ev["message"] = message
+    state.setdefault("events", []).append(ev)
+    return ev
+
+
+def ack_events(
+    scope_id: str,
+    *,
+    up_to_seq: int | None = None,
+    block_id: str | None = None,
+) -> dict[str, Any]:
+    """Advance ack_seq (and optionally filter by block_id) in the persistent event queue."""
+    with _events_lock(scope_id):
+        state = _load_events_state(scope_id)
+        events = state.get("events") or []
+        prev_ack = int(state.get("ack_seq") or 0)
+        target_seq = prev_ack
+        if up_to_seq is not None:
+            target_seq = max(prev_ack, int(up_to_seq))
+        elif block_id:
+            matching = [int(ev.get("seq") or 0) for ev in events if ev.get("block_id") == block_id]
+            if matching:
+                # Mark only matching contiguous/individual events via acked_blocks or advance when safe
+                for ev in events:
+                    if ev.get("block_id") == block_id:
+                        ev["acked"] = True
+                while True:
+                    next_unacked = [
+                        ev for ev in events
+                        if int(ev.get("seq") or 0) > target_seq
+                    ]
+                    if next_unacked and next_unacked[0].get("acked"):
+                        target_seq = int(next_unacked[0].get("seq") or target_seq)
+                    else:
+                        break
+        else:
+            if events:
+                target_seq = max(prev_ack, max(int(ev.get("seq") or 0) for ev in events))
+        state["ack_seq"] = target_seq
+        _save_events_state(scope_id, state)
+        remaining = [
+            ev for ev in events
+            if int(ev.get("seq") or 0) > target_seq and not ev.get("acked")
+        ]
+        return {
+            "scope_id": scope_id,
+            "previous_ack_seq": prev_ack,
+            "ack_seq": target_seq,
+            "unacked_count": len(remaining),
+        }
+
+
+def get_unacked_events(
+    scope_id: str,
+    *,
+    block_ids: list[str] | None = None,
+    limit: int | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Return (unacked_events, ack_seq, next_seq) for scope_id."""
+    with _events_lock(scope_id):
+        state = _load_events_state(scope_id)
+        ack_seq = int(state.get("ack_seq") or 0)
+        next_seq = int(state.get("next_seq") or 1)
+        out = [
+            ev for ev in (state.get("events") or [])
+            if int(ev.get("seq") or 0) > ack_seq and not ev.get("acked")
+        ]
+        if block_ids:
+            allowed = set(block_ids)
+            out = [ev for ev in out if ev.get("block_id") in allowed]
+        if limit is not None and limit > 0:
+            out = out[-limit:]
+        return out, ack_seq, next_seq
+
+
+def poll_scope_once(
+    scope_id: str,
+    *,
+    block_ids: list[str] | None = None,
+    ad_hoc_blocks: dict[str, dict[str, Any]] | None = None,
+    debounce: float = DEFAULT_DEBOUNCE,
+    stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    ignore_children: bool = False,
+    lines: int = 40,
+    callback_cmd: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Scan all active managed blocks in scope_id once and emit state transition events.
+
+    Returns (new_events, active_block_ids, waiting_approval_block_ids).
+    """
+    registry = _load_registry()
+    reg_blocks = registry.get("blocks") or {}
+
+    targets: dict[str, dict[str, Any]] = {}
+    if block_ids:
+        for bid in block_ids:
+            rec = reg_blocks.get(bid)
+            if isinstance(rec, dict) and not rec.get("closed"):
+                targets[bid] = dict(rec)
+            elif ad_hoc_blocks and bid in ad_hoc_blocks:
+                targets[bid] = dict(ad_hoc_blocks[bid])
+            else:
+                targets[bid] = {"block_id": bid, "task_generation": 1, "approval_epoch": 0}
+    else:
+        for bid, rec in reg_blocks.items():
+            if not isinstance(rec, dict) or rec.get("closed"):
+                continue
+            if _record_matches_scope(rec, scope_id):
+                targets[bid] = dict(rec)
+
+    now_ms = int(time.time() * 1000)
+    now_mono_ms = now_ms
+
+    with _events_lock(scope_id):
+        ev_state = _load_events_state(scope_id)
+        blocks_tracker = ev_state.setdefault("blocks", {})
+
+        to_scan: list[tuple[str, dict[str, Any]]] = []
+        active_block_ids: list[str] = []
+        waiting_approval_ids: list[str] = []
+
+        for bid, rec in targets.items():
+            tracker = blocks_tracker.setdefault(bid, {})
+            gen = int(rec.get("task_generation") or 0)
+            app_epoch = int(rec.get("approval_epoch") or 0)
+            if tracker.get("generation") != gen:
+                tracker["generation"] = gen
+                tracker["idle_since_ms"] = None
+                tracker["approval_hits"] = 0
+                tracker["last_activity_ms"] = now_mono_ms
+                tracker["stall_epoch"] = 0
+            if tracker.get("approval_epoch") != app_epoch:
+                tracker["approval_epoch"] = app_epoch
+                tracker["approval_hits"] = 0
+                tracker["last_activity_ms"] = now_mono_ms
+
+            if _is_record_task_active(rec, tracker):
+                to_scan.append((bid, rec))
+
+        # Perform Rex I/O outside modifying ev_state, then commit atomically?
+        # Keep lock held briefly or re-acquire; holding per-scope events lock avoids concurrent double-emit.
+        new_events: list[dict[str, Any]] = []
+        mark_done_blocks: list[str] = []
+        mark_closed_blocks: list[str] = []
+
+        for bid, rec in to_scan:
+            tracker = blocks_tracker.setdefault(bid, {})
+            gen = int(rec.get("task_generation") or 0)
+            app_epoch = int(rec.get("approval_epoch") or 0)
+            done_file = os.path.abspath(rec["done_file"]) if rec.get("done_file") else None
+
+            try:
+                details = get_block_details(
+                    bid, session_id=rec.get("session_id"), capture_lines=lines
+                )
+            except RuntimeError as exc:
+                ev = _append_event_locked(
+                    ev_state,
+                    scope_id=scope_id,
+                    block_id=bid,
+                    dedup_key=f"gen:{gen}:exited",
+                    event_type="exited",
+                    reason="block_gone",
+                    rec=rec,
+                    message=str(exc),
+                )
+                if ev:
+                    new_events.append(ev)
+                    mark_closed_blocks.append(bid)
+                continue
+
+            status = details["status"]
+            tail_sig = "\n".join(details.get("tail_preview") or [])
+            has_children = bool(details.get("child_pids")) and not ignore_children
+
+            if status == "waiting_approval":
+                hits = int(tracker.get("approval_hits") or 0) + 1
+                tracker["approval_hits"] = hits
+                tracker["last_activity_ms"] = now_mono_ms
+                waiting_approval_ids.append(bid)
+                if hits >= 2:
+                    ev = _append_event_locked(
+                        ev_state,
+                        scope_id=scope_id,
+                        block_id=bid,
+                        dedup_key=f"gen:{gen}:app:{app_epoch}:waiting_approval",
+                        event_type="waiting_approval",
+                        reason="waiting_approval",
+                        rec=rec,
+                        done_file=done_file,
+                        block_state=details,
+                    )
+                    if ev:
+                        new_events.append(ev)
+                active_block_ids.append(bid)
+                continue
+
+            tracker["approval_hits"] = 0
+
+            if done_file:
+                if os.path.exists(done_file) and os.path.getsize(done_file) > 0:
+                    time.sleep(0.25)
+                    done_payload = read_done_payload(done_file)
+                    ev = _append_event_locked(
+                        ev_state,
+                        scope_id=scope_id,
+                        block_id=bid,
+                        dedup_key=f"gen:{gen}:completed",
+                        event_type="completed",
+                        reason="done_file",
+                        rec=rec,
+                        done_file=done_file,
+                        done_payload=done_payload,
+                        block_state=details,
+                    )
+                    if ev:
+                        new_events.append(ev)
+                        mark_done_blocks.append(bid)
+                    continue
+                if status == "exited":
+                    ev = _append_event_locked(
+                        ev_state,
+                        scope_id=scope_id,
+                        block_id=bid,
+                        dedup_key=f"gen:{gen}:exited",
+                        event_type="exited",
+                        reason="exited",
+                        rec=rec,
+                        done_file=done_file,
+                        block_state=details,
+                    )
+                    if ev:
+                        new_events.append(ev)
+                    continue
+            else:
+                if status == "exited":
+                    ev = _append_event_locked(
+                        ev_state,
+                        scope_id=scope_id,
+                        block_id=bid,
+                        dedup_key=f"gen:{gen}:exited",
+                        event_type="completed",
+                        reason="exited",
+                        rec=rec,
+                        block_state=details,
+                    )
+                    if ev:
+                        new_events.append(ev)
+                    continue
+                if status == "idle" and not has_children:
+                    if tail_sig == tracker.get("last_output_sig"):
+                        idle_since = tracker.get("idle_since_ms")
+                        if idle_since is not None and (now_mono_ms - int(idle_since)) >= int(debounce * 1000):
+                            ev = _append_event_locked(
+                                ev_state,
+                                scope_id=scope_id,
+                                block_id=bid,
+                                dedup_key=f"gen:{gen}:completed",
+                                event_type="completed",
+                                reason="idle_debounced",
+                                rec=rec,
+                                block_state=details,
+                            )
+                            if ev:
+                                new_events.append(ev)
+                            continue
+                    else:
+                        tracker["idle_since_ms"] = now_mono_ms
+                else:
+                    tracker["idle_since_ms"] = None
+
+            # Activity & stall tracking (only fire stalled if busy without child_pids and silent >= stall_timeout)
+            prev_sig = tracker.get("last_output_sig")
+            if tail_sig != prev_sig or has_children or status != "busy":
+                tracker["last_output_sig"] = tail_sig
+                tracker["last_activity_ms"] = now_mono_ms
+                if status != "busy" or tail_sig != prev_sig or has_children:
+                    tracker["stall_epoch"] = int(tracker.get("stall_epoch") or 0) + (
+                        1 if f"gen:{gen}:stall:{int(tracker.get('stall_epoch') or 0)}:stalled" in (tracker.get("emitted_keys") or []) else 0
+                    )
+            elif stall_timeout and stall_timeout > 0:
+                last_act = int(tracker.get("last_activity_ms") or now_mono_ms)
+                if (now_mono_ms - last_act) >= int(stall_timeout * 1000):
+                    stall_epoch = int(tracker.get("stall_epoch") or 0)
+                    ev = _append_event_locked(
+                        ev_state,
+                        scope_id=scope_id,
+                        block_id=bid,
+                        dedup_key=f"gen:{gen}:stall:{stall_epoch}:stalled",
+                        event_type="stalled",
+                        reason="stalled",
+                        rec=rec,
+                        done_file=done_file,
+                        block_state=details,
+                        message=f"No output or child process activity for >= {int(stall_timeout)}s",
+                    )
+                    if ev:
+                        new_events.append(ev)
+
+            active_block_ids.append(bid)
+
+        _save_events_state(scope_id, ev_state)
+
+    for bid in mark_done_blocks:
+        record_block_event_safe(bid, last_action="await", status_hint="completed")
+    for bid in mark_closed_blocks:
+        record_block_event_safe(bid, last_action="await", status_hint="exited", closed=True)
+
+    for ev in new_events:
+        _dispatch_callback_cmd(callback_cmd, ev)
+
+    return new_events, active_block_ids, waiting_approval_ids
+
+
+def build_orchestration_summary(
+    conv_id: str | None = None,
+    *,
+    check_daemon: bool = True,
+    daemon_running_override: bool | None = None,
+) -> dict[str, Any]:
+    """Compute live orchestration status for the current conversation."""
+    scope_id = normalize_scope_id(conv_id)
+    registry = _load_registry()
+    reg_blocks = registry.get("blocks") or {}
+    with _events_lock(scope_id):
+        ev_state = _load_events_state(scope_id)
+
+    ack_seq = int(ev_state.get("ack_seq") or 0)
+    unacked = [
+        ev for ev in (ev_state.get("events") or [])
+        if int(ev.get("seq") or 0) > ack_seq and not ev.get("acked")
+    ]
+    blocks_tracker = ev_state.get("blocks") or {}
+
+    active_blocks: list[str] = []
+    for bid, rec in reg_blocks.items():
+        if not isinstance(rec, dict) or not _record_matches_scope(rec, scope_id):
+            continue
+        if _is_record_task_active(rec, blocks_tracker.get(bid) or {}):
+            active_blocks.append(bid)
+
+    if daemon_running_override is not None:
+        daemon_running = daemon_running_override
+    elif check_daemon:
+        daemon_running = bool(ping_watcher_daemon(scope_id))
+    else:
+        daemon_running = False
+
+    if unacked:
+        next_action = "consume_events"
+        recommended = "subagent_ctl.py await --conv --json"
+    elif active_blocks:
+        next_action = "await_conv"
+        recommended = "subagent_ctl.py await --conv --json"
+    else:
+        next_action = "idle"
+        recommended = None
+
+    return {
+        "scope_id": scope_id,
+        "active_blocks": active_blocks,
+        "active_count": len(active_blocks),
+        "unacked_events": len(unacked),
+        "ack_seq": ack_seq,
+        "next_seq": int(ev_state.get("next_seq") or 1),
+        "daemon_running": daemon_running,
+        "next_action": next_action,
+        "recommended_command": recommended,
+    }
+
+
+def _has_active_scope_tasks(scope_id: str) -> bool:
+    summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+    return bool(summary["active_count"] > 0 or summary["unacked_events"] > 0)
+
+
+def ensure_watcher_daemon(
+    scope_id: str,
+    *,
+    interval: float = DEFAULT_POLL_INTERVAL,
+    debounce: float = DEFAULT_DEBOUNCE,
+    stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    idle_ttl: float = DEFAULT_DAEMON_IDLE_TTL,
+    callback_cmd: str | None = None,
+    wait_ready_secs: float = 2.5,
+) -> dict[str, Any] | None:
+    """Ensure a background watcher daemon is running for scope_id; return ping info or None."""
+    if _daemon_disabled():
+        return None
+    existing = ping_watcher_daemon(scope_id)
+    if existing:
+        return existing
+
+    paths = resolve_watcher_paths(scope_id)
+    cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "daemon",
+        "run",
+        "--conv-id",
+        scope_id,
+        "--interval",
+        str(interval),
+        "--debounce",
+        str(debounce),
+        "--stall-timeout",
+        str(stall_timeout),
+        "--idle-ttl",
+        str(idle_ttl),
+    ]
+    resolved_cb = (callback_cmd or os.environ.get(CALLBACK_CMD_ENV_VAR) or "").strip()
+    if resolved_cb:
+        cmd.extend(["--callback-cmd", resolved_cb])
+
+    try:
+        with open(paths["log_path"], "a", encoding="utf-8") as log_f:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=log_f,
+                start_new_session=True,
+                close_fds=True,
+                env=dict(os.environ),
+            )
+    except OSError:
+        return None
+
+    deadline = time.monotonic() + wait_ready_secs
+    while time.monotonic() < deadline:
+        info = ping_watcher_daemon(scope_id)
+        if info:
+            return info
+        time.sleep(0.08)
+    return None
+
+
+def ensure_watcher_daemon_if_active(scope_id: str, **kwargs: Any) -> dict[str, Any] | None:
+    """Best-effort auto-start watcher daemon only when active tasks actually exist in registry."""
+    if _daemon_disabled():
+        return None
+    if not _has_active_scope_tasks(scope_id):
+        return None
+    return ensure_watcher_daemon(scope_id, **kwargs)
+
+
+def run_watcher_daemon(
+    scope_id: str,
+    *,
+    interval: float = DEFAULT_POLL_INTERVAL,
+    debounce: float = DEFAULT_DEBOUNCE,
+    stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    idle_ttl: float = DEFAULT_DAEMON_IDLE_TTL,
+    callback_cmd: str | None = None,
+) -> int:
+    """Run the per-conversation event watcher daemon over a Unix Domain Socket."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
+
+    paths = resolve_watcher_paths(scope_id)
+    lock_handle = None
+    if fcntl is not None:
+        lock_handle = open(paths["lock_path"], "a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock_handle.close()
+            return 0  # Another daemon already owns this scope
+
+    sock_path = paths["socket_path"]
+    if os.path.exists(sock_path):
+        with contextlib.suppress(OSError):
+            os.unlink(sock_path)
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(sock_path)
+    server.listen(32)
+    server.settimeout(0.25)
+
+    my_pid = os.getpid()
+    _write_pid_info(paths["pid_path"], {
+        "pid": my_pid,
+        "scope_id": scope_id,
+        "socket_path": sock_path,
+        "started_at_ms": int(time.time() * 1000),
+    })
+
+    cond = threading.Condition()
+    stop_flag = False
+    active_waiters = 0
+    latest_active_ids: list[str] = []
+    last_activity_mono = time.monotonic()
+    pending_notify_hints: list[dict[str, Any]] = []
+
+    def _select_unacked(block_ids: list[str] | None) -> tuple[list[dict[str, Any]], int, int]:
+        return get_unacked_events(scope_id, block_ids=block_ids)
+
+    def _build_await_payload(
+        status_label: str,
+        events_list: list[dict[str, Any]],
+        ack_seq: int,
+        next_seq: int,
+        active_ids: list[str],
+    ) -> dict[str, Any]:
+        delivered_max = max((int(ev.get("seq") or 0) for ev in events_list), default=ack_seq)
+        summary = build_orchestration_summary(
+            None if scope_id == "_default" else scope_id,
+            daemon_running_override=True,
+        )
+        return {
+            "ok": True,
+            "status": status_label,
+            "scope_id": scope_id,
+            "events": events_list,
+            "delivered_max_seq": delivered_max,
+            "ack_seq": ack_seq,
+            "next_seq": next_seq,
+            "still_running": active_ids,
+            "orchestration": summary,
+        }
+
+    def _handle_await_connection(conn: socket.socket, req: dict[str, Any]) -> None:
+        nonlocal active_waiters, last_activity_mono
+        raw_block_ids = req.get("block_ids")
+        block_ids = [str(b) for b in raw_block_ids] if isinstance(raw_block_ids, list) and raw_block_ids else None
+        req_timeout = float(req.get("timeout") or 0.0)
+        ack_before = req.get("ack_seq")
+        if ack_before is not None:
+            ack_events(scope_id, up_to_seq=int(ack_before))
+
+        deadline = (time.monotonic() + req_timeout) if req_timeout > 0 else None
+        with cond:
+            active_waiters += 1
+            last_activity_mono = time.monotonic()
+        try:
+            while True:
+                unacked, ack_seq, next_seq = _select_unacked(block_ids)
+                if unacked:
+                    payload = _build_await_payload("events", unacked, ack_seq, next_seq, latest_active_ids)
+                    break
+                with cond:
+                    if stop_flag:
+                        payload = _build_await_payload("stopped", [], ack_seq, next_seq, latest_active_ids)
+                        break
+                    cur_summary = build_orchestration_summary(
+                        None if scope_id == "_default" else scope_id,
+                        daemon_running_override=True,
+                    )
+                    cur_active = cur_summary["active_blocks"]
+                    if block_ids:
+                        cur_active = [bid for bid in cur_active if bid in set(block_ids)]
+                    if not cur_active and not pending_notify_hints:
+                        payload = _build_await_payload("all_done", [], ack_seq, next_seq, [])
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        payload = _build_await_payload("timeout", [], ack_seq, next_seq, cur_active)
+                        break
+                    wait_secs = 1.0 if deadline is None else max(0.05, min(1.0, deadline - time.monotonic()))
+                    cond.wait(timeout=wait_secs)
+
+            with contextlib.suppress(OSError):
+                conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            with cond:
+                active_waiters = max(0, active_waiters - 1)
+                last_activity_mono = time.monotonic()
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def _accept_loop() -> None:
+        nonlocal stop_flag, last_activity_mono
+        while True:
+            with cond:
+                if stop_flag:
+                    break
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            try:
+                conn.settimeout(5.0)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+                raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                if not raw:
+                    conn.close()
+                    continue
+                req = json.loads(raw.splitlines()[0])
+            except (OSError, ValueError):
+                with contextlib.suppress(OSError):
+                    conn.close()
+                continue
+
+            op = req.get("op")
+            if op == "await":
+                conn.settimeout(None)
+                threading.Thread(target=_handle_await_connection, args=(conn, req), daemon=True).start()
+                continue
+
+            try:
+                if op == "ping":
+                    summary = build_orchestration_summary(
+                        None if scope_id == "_default" else scope_id,
+                        daemon_running_override=True,
+                    )
+                    resp: dict[str, Any] = {"ok": True, "pid": my_pid, "scope_id": scope_id, **summary}
+                elif op == "notify":
+                    with cond:
+                        pending_notify_hints.append(req)
+                        last_activity_mono = time.monotonic()
+                        cond.notify_all()
+                    resp = {"ok": True, "accepted": True}
+                elif op == "ack":
+                    ack_res = ack_events(
+                        scope_id,
+                        up_to_seq=req.get("seq"),
+                        block_id=req.get("block_id"),
+                    )
+                    with cond:
+                        last_activity_mono = time.monotonic()
+                        cond.notify_all()
+                    resp = {"ok": True, **ack_res}
+                elif op == "stop":
+                    with cond:
+                        stop_flag = True
+                        cond.notify_all()
+                    resp = {"ok": True, "stopping": True}
+                else:
+                    resp = {"ok": False, "error": f"Unknown op: {op}"}
+                conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+    accept_thread.start()
+
+    try:
+        while True:
+            with cond:
+                if stop_flag:
+                    break
+                hints = list(pending_notify_hints)
+                pending_notify_hints.clear()
+
+            # Process explicit notify hints first so fast callbacks without done_file still land immediately
+            for hint in hints:
+                hint_bid = str(hint.get("block_id") or "").strip()
+                hint_ev = str(hint.get("event") or "done").strip()
+                hint_file = str(hint.get("file") or "").strip() or None
+                hint_msg = str(hint.get("message") or "").strip() or None
+                if hint_bid and hint_ev in ("done", "error", "approval"):
+                    registry = _load_registry()
+                    rec = (registry.get("blocks") or {}).get(hint_bid)
+                    if isinstance(rec, dict) and _record_matches_scope(rec, scope_id):
+                        done_path = hint_file or rec.get("done_file")
+                        payload_val: Any = hint_msg
+                        if done_path and os.path.isfile(done_path) and os.path.getsize(done_path) > 0:
+                            payload_val = read_done_payload(done_path)
+                        if hint_ev == "done" and (payload_val is not None or hint_msg is not None or not done_path):
+                            ev_type = "completed"
+                            dedup = f"gen:{int(rec.get('task_generation') or 0)}:completed"
+                        elif hint_ev == "approval":
+                            ev_type = "waiting_approval"
+                            dedup = f"gen:{int(rec.get('task_generation') or 0)}:app:{int(rec.get('approval_epoch') or 0)}:waiting_approval"
+                        elif hint_ev == "error":
+                            ev_type = "error"
+                            dedup = f"gen:{int(rec.get('task_generation') or 0)}:error"
+                        else:
+                            ev_type = ""
+                            dedup = None
+                        if ev_type:
+                            with _events_lock(scope_id):
+                                ev_state = _load_events_state(scope_id)
+                                emitted_ev = _append_event_locked(
+                                    ev_state,
+                                    scope_id=scope_id,
+                                    block_id=hint_bid,
+                                    dedup_key=dedup,
+                                    event_type=ev_type,
+                                    reason="notify",
+                                    rec=rec,
+                                    done_file=done_path,
+                                    done_payload=payload_val,
+                                    message=hint_msg,
+                                )
+                                _save_events_state(scope_id, ev_state)
+                            if emitted_ev:
+                                if ev_type == "completed":
+                                    record_block_event_safe(hint_bid, last_action="notify", status_hint="completed")
+                                _dispatch_callback_cmd(callback_cmd, emitted_ev)
+
+            if not os.path.exists(paths["pid_path"]):
+                with cond:
+                    stop_flag = True
+                    cond.notify_all()
+                break
+
+            new_events, active_ids, _ = poll_scope_once(
+                scope_id,
+                debounce=debounce,
+                stall_timeout=stall_timeout,
+                callback_cmd=callback_cmd,
+            )
+
+            with cond:
+                latest_active_ids = list(active_ids)
+                if new_events or active_ids or hints:
+                    last_activity_mono = time.monotonic()
+                if new_events or not active_ids:
+                    cond.notify_all()
+                unacked, _, _ = _select_unacked(None)
+                if (
+                    not active_ids
+                    and not unacked
+                    and active_waiters == 0
+                    and idle_ttl > 0
+                    and (time.monotonic() - last_activity_mono) >= idle_ttl
+                ):
+                    stop_flag = True
+                    cond.notify_all()
+                    break
+                wait_timeout = max(0.2, interval)
+                if not active_ids and not unacked and active_waiters == 0 and idle_ttl > 0:
+                    remaining_idle = max(0.05, idle_ttl - (time.monotonic() - last_activity_mono))
+                    wait_timeout = min(wait_timeout, remaining_idle)
+                cond.wait(timeout=wait_timeout)
+    finally:
+        with cond:
+            stop_flag = True
+            cond.notify_all()
+        with contextlib.suppress(OSError):
+            server.close()
+        accept_thread.join(timeout=1.5)
+        pid_info = _read_pid_info(paths["pid_path"])
+        if pid_info and pid_info.get("pid") == my_pid:
+            with contextlib.suppress(OSError):
+                os.unlink(paths["pid_path"])
+            with contextlib.suppress(OSError):
+                os.unlink(sock_path)
+        if lock_handle is not None:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                lock_handle.close()
+    return 0
+
+
+def _await_via_daemon_or_local(
+    scope_id: str,
+    *,
+    block_ids: list[str] | None = None,
+    ad_hoc_blocks: dict[str, dict[str, Any]] | None = None,
+    timeout: float = 0.0,
+    interval: float = DEFAULT_POLL_INTERVAL,
+    debounce: float = DEFAULT_DEBOUNCE,
+    stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    ignore_children: bool = False,
+    lines: int = 40,
+    auto_ack: bool = True,
+    use_daemon: bool = True,
+    callback_cmd: str | None = None,
+) -> dict[str, Any]:
+    """Wait for events or completion via watcher daemon, falling back to in-process polling."""
+    if use_daemon and not ad_hoc_blocks and not ignore_children and not _daemon_disabled():
+        info = ensure_watcher_daemon(
+            scope_id,
+            interval=interval,
+            debounce=debounce,
+            stall_timeout=stall_timeout,
+            callback_cmd=callback_cmd,
+        )
+        if info:
+            paths = resolve_watcher_paths(scope_id)
+            try:
+                resp = _unix_rpc(
+                    paths["socket_path"],
+                    {
+                        "op": "await",
+                        "block_ids": block_ids,
+                        "timeout": timeout,
+                    },
+                    timeout=(timeout + 5.0) if timeout > 0 else None,
+                )
+                events_list = list(resp.get("events") or [])
+                if auto_ack and events_list:
+                    max_seq = int(resp.get("delivered_max_seq") or 0)
+                    if max_seq > 0:
+                        try:
+                            ack_res = _unix_rpc(paths["socket_path"], {"op": "ack", "seq": max_seq}, timeout=2.0)
+                            resp["ack_seq"] = ack_res.get("ack_seq", max_seq)
+                        except (OSError, RuntimeError, ValueError):
+                            ack_res = ack_events(scope_id, up_to_seq=max_seq)
+                            resp["ack_seq"] = ack_res["ack_seq"]
+                        resp["orchestration"] = build_orchestration_summary(
+                            None if scope_id == "_default" else scope_id
+                        )
+                return resp
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+    # Fallback: in-process event scanner sharing exact same event queue and state machine
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+    while True:
+        unacked, ack_seq, next_seq = get_unacked_events(scope_id, block_ids=block_ids)
+        if unacked:
+            delivered_max = max(int(ev.get("seq") or 0) for ev in unacked)
+            if auto_ack:
+                ack_seq = ack_events(scope_id, up_to_seq=delivered_max)["ack_seq"]
+            summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+            return {
+                "ok": True,
+                "status": "events",
+                "scope_id": scope_id,
+                "events": unacked,
+                "delivered_max_seq": delivered_max,
+                "ack_seq": ack_seq,
+                "next_seq": next_seq,
+                "still_running": summary["active_blocks"],
+                "orchestration": summary,
+            }
+
+        new_events, active_ids, _ = poll_scope_once(
+            scope_id,
+            block_ids=block_ids,
+            ad_hoc_blocks=ad_hoc_blocks,
+            debounce=debounce,
+            stall_timeout=stall_timeout,
+            ignore_children=ignore_children,
+            lines=lines,
+            callback_cmd=callback_cmd,
+        )
+        if new_events:
+            unacked, ack_seq, next_seq = get_unacked_events(scope_id, block_ids=block_ids)
+            delivered_max = max((int(ev.get("seq") or 0) for ev in unacked), default=ack_seq)
+            if auto_ack and delivered_max > 0:
+                ack_seq = ack_events(scope_id, up_to_seq=delivered_max)["ack_seq"]
+            summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+            return {
+                "ok": True,
+                "status": "events",
+                "scope_id": scope_id,
+                "events": unacked or new_events,
+                "delivered_max_seq": delivered_max,
+                "ack_seq": ack_seq,
+                "next_seq": next_seq,
+                "still_running": active_ids,
+                "orchestration": summary,
+            }
+
+        if not active_ids:
+            summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+            return {
+                "ok": True,
+                "status": "all_done",
+                "scope_id": scope_id,
+                "events": [],
+                "delivered_max_seq": ack_seq,
+                "ack_seq": ack_seq,
+                "next_seq": next_seq,
+                "still_running": [],
+                "orchestration": summary,
+            }
+
+        if deadline is not None and time.monotonic() >= deadline:
+            summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+            return {
+                "ok": True,
+                "status": "timeout",
+                "scope_id": scope_id,
+                "events": [],
+                "delivered_max_seq": ack_seq,
+                "ack_seq": ack_seq,
+                "next_seq": next_seq,
+                "still_running": active_ids,
+                "orchestration": summary,
+            }
+        time.sleep(interval)
+
+
+def cmd_await(args: argparse.Namespace) -> int:
+    """Block until a managed subagent event arrives or all active tasks in the conversation finish."""
+    scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+    block_ids = list(args.blocks) if getattr(args, "blocks", None) else None
+    result = _await_via_daemon_or_local(
+        scope_id,
+        block_ids=block_ids,
+        timeout=args.timeout,
+        interval=args.interval,
+        debounce=args.debounce,
+        stall_timeout=args.stall_timeout,
+        ignore_children=args.ignore_children,
+        lines=args.lines,
+        auto_ack=not args.no_ack,
+        use_daemon=not args.no_daemon,
+        callback_cmd=args.callback_cmd,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Await ({result['scope_id']}): status={result['status']} "
+            f"events={len(result.get('events') or [])} still_running={len(result.get('still_running') or [])}"
+        )
+        for ev in result.get("events") or []:
+            print(f"  [seq={ev.get('seq')}] {ev.get('block_id')} ({ev.get('agent_type')}): {ev.get('event')} ({ev.get('reason')})")
+    return 2 if result.get("status") == "timeout" else 0
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    """Push a subagent callback event to the conversation watcher daemon and event queue."""
+    block_id = args.block
+    registry = _load_registry()
+    rec = (registry.get("blocks") or {}).get(block_id)
+    if not isinstance(rec, dict):
+        rec = {"block_id": block_id, "task_generation": 1, "approval_epoch": 0}
+    explicit_conv = getattr(args, "conv_id", None)
+    if explicit_conv:
+        scope_id = explicit_conv.strip()
+    elif str(rec.get("conversation_id") or "").strip():
+        scope_id = str(rec["conversation_id"]).strip()
+    else:
+        scope_id = normalize_scope_id(None)
+
+    done_file = os.path.abspath(args.file) if args.file else rec.get("done_file")
+    message = args.message
+    event_kind = args.event
+    callback_cmd = getattr(args, "callback_cmd", None)
+
+    delivered_to_daemon = False
+    paths = resolve_watcher_paths(scope_id)
+    if not _daemon_disabled() and os.path.exists(paths["socket_path"]):
+        try:
+            resp = _unix_rpc(
+                paths["socket_path"],
+                {
+                    "op": "notify",
+                    "block_id": block_id,
+                    "event": event_kind,
+                    "file": done_file,
+                    "message": message,
+                },
+                timeout=2.0,
+            )
+            delivered_to_daemon = bool(resp.get("ok"))
+        except (OSError, RuntimeError, ValueError):
+            delivered_to_daemon = False
+
+    emitted_ev: dict[str, Any] | None = None
+    if not delivered_to_daemon:
+        payload_val: Any = message
+        if done_file and os.path.isfile(done_file) and os.path.getsize(done_file) > 0:
+            payload_val = read_done_payload(done_file)
+        if event_kind == "done" and (payload_val is not None or message is not None or not done_file):
+            ev_type = "completed"
+            dedup = f"gen:{int(rec.get('task_generation') or 0)}:completed"
+        elif event_kind == "approval":
+            ev_type = "waiting_approval"
+            dedup = f"gen:{int(rec.get('task_generation') or 0)}:app:{int(rec.get('approval_epoch') or 0)}:waiting_approval"
+        elif event_kind == "error":
+            ev_type = "error"
+            dedup = f"gen:{int(rec.get('task_generation') or 0)}:error"
+        else:
+            ev_type = ""
+            dedup = None
+
+        if ev_type:
+            with _events_lock(scope_id):
+                ev_state = _load_events_state(scope_id)
+                emitted_ev = _append_event_locked(
+                    ev_state,
+                    scope_id=scope_id,
+                    block_id=block_id,
+                    dedup_key=dedup,
+                    event_type=ev_type,
+                    reason="notify",
+                    rec=rec,
+                    done_file=done_file,
+                    done_payload=payload_val,
+                    message=message,
+                )
+                _save_events_state(scope_id, ev_state)
+            if emitted_ev:
+                if ev_type == "completed":
+                    record_block_event_safe(block_id, last_action="notify", status_hint="completed")
+                _dispatch_callback_cmd(callback_cmd, emitted_ev)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "block_id": block_id,
+        "scope_id": scope_id,
+        "event": event_kind,
+        "delivered_to_daemon": delivered_to_daemon,
+        "queued_event": emitted_ev,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"Notified {event_kind} for {block_id} (daemon={delivered_to_daemon})")
+    return 0
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    """Inspect persisted watcher events and current orchestration summary."""
+    scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+    with _events_lock(scope_id):
+        state = _load_events_state(scope_id)
+    ack_seq = int(state.get("ack_seq") or 0)
+    events = list(state.get("events") or [])
+    if args.unacked:
+        events = [ev for ev in events if int(ev.get("seq") or 0) > ack_seq and not ev.get("acked")]
+    if args.limit > 0:
+        events = events[-args.limit:]
+    summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+    out = {
+        "scope_id": scope_id,
+        "ack_seq": ack_seq,
+        "next_seq": int(state.get("next_seq") or 1),
+        "events": events,
+        "orchestration": summary,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"Events ({scope_id}): ack_seq={ack_seq}, total_shown={len(events)}, active={summary['active_count']}")
+        for ev in events:
+            state_mark = "unacked" if int(ev.get("seq") or 0) > ack_seq and not ev.get("acked") else "acked"
+            print(f"  [{ev.get('seq')}:{state_mark}] {ev.get('block_id')} -> {ev.get('event')} ({ev.get('reason')})")
+    return 0
+
+
+def cmd_ack(args: argparse.Namespace) -> int:
+    """Acknowledge delivered watcher events so they are not re-emitted."""
+    scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+    paths = resolve_watcher_paths(scope_id)
+    res: dict[str, Any] | None = None
+    if os.path.exists(paths["socket_path"]) and not _daemon_disabled():
+        try:
+            rpc_res = _unix_rpc(
+                paths["socket_path"],
+                {"op": "ack", "seq": args.seq, "block_id": args.block},
+                timeout=2.0,
+            )
+            if rpc_res.get("ok"):
+                res = rpc_res
+        except (OSError, RuntimeError, ValueError):
+            res = None
+    if res is None:
+        res = ack_events(scope_id, up_to_seq=args.seq, block_id=args.block)
+    res["orchestration"] = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"Acked {scope_id}: ack_seq={res.get('ack_seq')} (unacked={res.get('unacked_count')})")
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    """Manage or run the per-conversation background watcher daemon."""
+    scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+    action = args.daemon_action
+    paths = resolve_watcher_paths(scope_id)
+
+    if action == "run":
+        return run_watcher_daemon(
+            scope_id,
+            interval=args.interval,
+            debounce=args.debounce,
+            stall_timeout=args.stall_timeout,
+            idle_ttl=args.idle_ttl,
+            callback_cmd=args.callback_cmd,
+        )
+
+    if action == "start":
+        info = ensure_watcher_daemon(
+            scope_id,
+            interval=args.interval,
+            debounce=args.debounce,
+            stall_timeout=args.stall_timeout,
+            idle_ttl=args.idle_ttl,
+            callback_cmd=args.callback_cmd,
+        )
+        out = {"ok": bool(info), "scope_id": scope_id, "daemon": info}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"Daemon ({scope_id}): {'running pid=' + str(info.get('pid')) if info else 'not started'}")
+        return 0 if info else 1
+
+    if action == "stop":
+        stopped = False
+        if os.path.exists(paths["socket_path"]):
+            try:
+                resp = _unix_rpc(paths["socket_path"], {"op": "stop"}, timeout=2.0)
+                stopped = bool(resp.get("ok"))
+            except (OSError, RuntimeError, ValueError):
+                stopped = False
+        if not stopped:
+            pid_info = _read_pid_info(paths["pid_path"])
+            pid = int(pid_info.get("pid") or 0) if pid_info else 0
+            if _is_pid_alive(pid):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, 15)
+                stopped = True
+        out = {"ok": True, "scope_id": scope_id, "stopped": stopped}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"Daemon ({scope_id}): stopped={stopped}")
+        return 0
+
+    # status
+    info = ping_watcher_daemon(scope_id)
+    summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
+    out = {
+        "scope_id": scope_id,
+        "running": bool(info),
+        "daemon": info,
+        "socket_path": paths["socket_path"],
+        "events_path": paths["events_path"],
+        "orchestration": summary,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"Daemon ({scope_id}): running={bool(info)}, active={summary['active_count']}, unacked={summary['unacked_events']}")
+    return 0
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
-    """Watch a subagent for true completion (via done-file or child-process + debounce fallback)."""
-    deadline = time.monotonic() + args.timeout
-    done_file = os.path.abspath(args.done_file) if args.done_file else None
-    last_tail_sig: str | None = None
-    stable_since: float | None = None
+    """Watch one subagent (or the whole conversation with --conv) until true completion or stall/approval."""
+    if getattr(args, "conv", False) or not args.block_id:
+        scope_id = normalize_scope_id(getattr(args, "conv_id", None))
+        await_res = _await_via_daemon_or_local(
+            scope_id,
+            timeout=args.timeout,
+            interval=args.interval,
+            debounce=args.debounce,
+            stall_timeout=args.stall_timeout,
+            ignore_children=args.ignore_children,
+            lines=args.lines,
+            auto_ack=not getattr(args, "no_ack", False),
+            use_daemon=not getattr(args, "no_daemon", False),
+            callback_cmd=getattr(args, "callback_cmd", None),
+        )
+        if args.json:
+            print(json.dumps(await_res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Watch --conv ({await_res['scope_id']}): status={await_res['status']} "
+                f"events={len(await_res.get('events') or [])} still_running={len(await_res.get('still_running') or [])}"
+            )
+            for ev in await_res.get("events") or []:
+                print(f"  [seq={ev.get('seq')}] {ev.get('block_id')} ({ev.get('agent_type')}): {ev.get('event')} ({ev.get('reason')})")
+        return 2 if await_res.get("status") == "timeout" else 0
 
-    reason = "timeout"
-    completed = False
-    done_payload: Any = None
-    last_details: dict[str, Any] = {}
-    approval_hits = 0
+    block_id = args.block_id
+    registry = _load_registry()
+    reg_rec = (registry.get("blocks") or {}).get(block_id)
+    reg_conv = str(reg_rec.get("conversation_id") or "").strip() if isinstance(reg_rec, dict) else ""
+    scope_id = (
+        getattr(args, "conv_id", None).strip()
+        if getattr(args, "conv_id", None)
+        else (reg_conv or normalize_scope_id(None))
+    )
 
-    # Resolve the owning session once so polling stays scoped and cheap.
-    session_id = args.session
+    done_file = os.path.abspath(args.done_file) if args.done_file else (
+        os.path.abspath(reg_rec["done_file"]) if isinstance(reg_rec, dict) and reg_rec.get("done_file") else None
+    )
+    session_id = args.session or (reg_rec.get("session_id") if isinstance(reg_rec, dict) else None)
     if not session_id:
         try:
-            session_id = resolve_block_labels(args.block_id)[0]
+            session_id = resolve_block_labels(block_id)[0]
         except RuntimeError:
             session_id = None
 
-    while True:
-        last_details = get_block_details(
-            args.block_id, session_id=session_id, capture_lines=args.lines
-        )
-        status = last_details["status"]
+    use_ad_hoc = not isinstance(reg_rec, dict) or bool(args.done_file and (not reg_rec.get("done_file") or os.path.abspath(reg_rec.get("done_file")) != done_file))
+    ad_hoc_blocks = None
+    if use_ad_hoc:
+        ad_hoc_blocks = {
+            block_id: {
+                "block_id": block_id,
+                "session_id": session_id,
+                "done_file": done_file,
+                "task_generation": int(reg_rec.get("task_generation") or 0) if isinstance(reg_rec, dict) else 0,
+                "approval_epoch": int(reg_rec.get("approval_epoch") or 0) if isinstance(reg_rec, dict) else 0,
+            }
+        }
 
-        if status == "waiting_approval":
-            approval_hits += 1
-            if approval_hits >= 2:
-                reason = "waiting_approval"
-                break
-        else:
-            approval_hits = 0
+    await_res = _await_via_daemon_or_local(
+        scope_id,
+        block_ids=[block_id],
+        ad_hoc_blocks=ad_hoc_blocks,
+        timeout=args.timeout,
+        interval=args.interval,
+        debounce=args.debounce,
+        stall_timeout=args.stall_timeout,
+        ignore_children=args.ignore_children,
+        lines=args.lines,
+        auto_ack=not getattr(args, "no_ack", False),
+        use_daemon=not getattr(args, "no_daemon", False) and not use_ad_hoc,
+        callback_cmd=getattr(args, "callback_cmd", None),
+    )
 
-        if done_file:
-            if os.path.exists(done_file) and os.path.getsize(done_file) > 0:
-                time.sleep(0.5)
-                done_payload = read_done_payload(done_file)
+    events_list = [ev for ev in (await_res.get("events") or []) if ev.get("block_id") == block_id]
+    matched_ev = events_list[-1] if events_list else None
+    completed = False
+    reason = "timeout" if await_res.get("status") == "timeout" else str(await_res.get("status") or "timeout")
+    done_payload: Any = None
+    last_details: dict[str, Any] = {}
+
+    if matched_ev:
+        completed = bool(matched_ev.get("completed"))
+        reason = str(matched_ev.get("reason") or matched_ev.get("event") or "unknown")
+        done_payload = matched_ev.get("done_payload")
+        last_details = matched_ev.get("block_state") or {}
+    elif await_res.get("status") == "all_done":
+        if done_file and os.path.isfile(done_file) and os.path.getsize(done_file) > 0:
+            completed = True
+            reason = "done_file"
+            done_payload = read_done_payload(done_file)
+        with contextlib.suppress(RuntimeError):
+            last_details = get_block_details(block_id, session_id=session_id, capture_lines=args.lines)
+            if not completed and last_details.get("status") == "exited" and not done_file:
                 completed = True
-                reason = "done_file"
-                break
-            if status == "exited":
                 reason = "exited"
-                break
-        else:
-            if status == "exited":
-                completed = True
-                reason = "exited"
-                break
-            has_children = bool(last_details.get("child_pids")) and not args.ignore_children
-            tail_sig = "\n".join(last_details.get("tail_preview") or [])
-            now = time.monotonic()
-            if status == "idle" and not has_children:
-                if tail_sig == last_tail_sig:
-                    if stable_since is not None and (now - stable_since) >= args.debounce:
-                        completed = True
-                        reason = "idle_debounced"
-                        break
-                else:
-                    last_tail_sig = tail_sig
-                    stable_since = now
-            else:
-                last_tail_sig = tail_sig
-                stable_since = None
 
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(args.interval)
+    if not last_details:
+        with contextlib.suppress(RuntimeError):
+            last_details = get_block_details(block_id, session_id=session_id, capture_lines=args.lines)
 
     result: dict[str, Any] = {
-        "block_id": args.block_id,
-        "agent_type": last_details.get("agent_type"),
+        "block_id": block_id,
+        "agent_type": last_details.get("agent_type") or (matched_ev.get("agent_type") if matched_ev else None),
         "completed": completed,
         "reason": reason,
         "block_state": last_details,
+        "orchestration": await_res.get("orchestration") or build_orchestration_summary(None if scope_id == "_default" else scope_id),
     }
     if done_file:
         result["done_file"] = done_file
@@ -2206,12 +3812,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
             result["done_payload"] = done_payload
 
     record_block_event_safe(
-        args.block_id,
+        block_id,
         last_action="watch",
         session_id=session_id or last_details.get("session_id"),
         window_id=last_details.get("window_id"),
         label=last_details.get("block_label"),
-        agent_type=last_details.get("agent_type"),
+        agent_type=result["agent_type"],
         cwd=last_details.get("cwd"),
         done_file=done_file,
         status_hint=f"completed={completed} reason={reason}",
@@ -2220,7 +3826,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"Watch {args.block_id} ({result['agent_type']}): completed={completed} reason={reason}")
+        print(f"Watch {block_id} ({result['agent_type']}): completed={completed} reason={reason}")
         if done_payload is not None:
             print(f"Done payload: {done_payload}")
     return 0 if completed else 2
@@ -2251,8 +3857,46 @@ def cmd_approve(args: argparse.Namespace) -> int:
         cwd=details.get("cwd"),
         status_hint="approved",
     )
+
+    reg_rec = (_load_registry().get("blocks") or {}).get(args.block_id)
+    scope_id = (
+        str(reg_rec.get("conversation_id") or "").strip()
+        if isinstance(reg_rec, dict) and str(reg_rec.get("conversation_id") or "").strip()
+        else normalize_scope_id(getattr(args, "conv_id", None))
+    )
+    if not _daemon_disabled():
+        paths = resolve_watcher_paths(scope_id)
+        if os.path.exists(paths["socket_path"]):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                _unix_rpc(paths["socket_path"], {"op": "notify", "block_id": args.block_id, "event": "progress"}, timeout=1.0)
+        else:
+            ensure_watcher_daemon_if_active(scope_id, callback_cmd=getattr(args, "callback_cmd", None))
+
+    out: dict[str, Any] = {"block_id": args.block_id, "approved": True, "key": args.key, "text": args.text}
+    if getattr(args, "await_after", False):
+        time.sleep(0.3)
+        await_res = _await_via_daemon_or_local(
+            scope_id,
+            timeout=getattr(args, "await_timeout", 0.0),
+            stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            lines=getattr(args, "lines", 40),
+            auto_ack=True,
+            use_daemon=not getattr(args, "no_daemon", False),
+            callback_cmd=getattr(args, "callback_cmd", None),
+        )
+        out["await_status"] = await_res.get("status")
+        out["events"] = await_res.get("events") or []
+        out["still_running"] = await_res.get("still_running") or []
+        out["orchestration"] = await_res.get("orchestration")
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"Approved {args.block_id} -> await={out['await_status']} events={len(out['events'])}")
+        return 2 if await_res.get("status") == "timeout" else 0
+
+    out["orchestration"] = build_orchestration_summary(None if scope_id == "_default" else scope_id)
     if args.json:
-        print(json.dumps({"block_id": args.block_id, "approved": True, "key": args.key, "text": args.text}, ensure_ascii=False))
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         print(f"Sent approval ({args.text or args.key}) to {args.block_id}.")
     return 0
@@ -2371,8 +4015,26 @@ def cmd_stop(args: argparse.Namespace) -> int:
             resume_mode=snap.get("resume_mode"),
         )
 
+    if args.close and succeeded and not _daemon_disabled():
+        reg_blocks_after = _load_registry().get("blocks") or {}
+        scopes_to_wake: set[str] = set()
+        for bid in succeeded:
+            rec = reg_blocks_after.get(bid)
+            if isinstance(rec, dict):
+                scopes_to_wake.add(str(rec.get("conversation_id") or "").strip() or "_default")
+        for sc in scopes_to_wake:
+            sock = resolve_watcher_paths(sc)["socket_path"]
+            if os.path.exists(sock):
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    _unix_rpc(sock, {"op": "notify", "block_id": succeeded[0], "event": "progress"}, timeout=1.0)
+
     if args.json:
-        payload_out: dict[str, Any] = {"action": action, "succeeded": succeeded, "errors": errors}
+        payload_out: dict[str, Any] = {
+            "action": action,
+            "succeeded": succeeded,
+            "errors": errors,
+            "orchestration": build_orchestration_summary(None),
+        }
         if succeeded_snapshots:
             payload_out["snapshots"] = {
                 bid: {
@@ -2611,6 +4273,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  4. Current pwd match against existing sessions\n"
             "  5. spawn only: auto-create session labeled with directory basename (list returns session_source='none')\n\n"
             "Block commands (inspect/send/wait/watch/approve/stop <block_id>) auto-resolve their session via block inspect.\n"
+            "Per-conversation event bus commands (await/notify/events/ack/daemon) coordinate async callbacks without 600s timeouts.\n"
             "Managed tabs follow '<Prefix> - <topic>' using configured prefixes; user-renamed or personal tabs are unmanaged\n"
             "and refused by send/approve/stop unless --allow-unmanaged is explicitly passed."
         ),
@@ -2621,9 +4284,11 @@ def build_parser() -> argparse.ArgumentParser:
             "  subagent_ctl.py list --json\n"
             "  subagent_ctl.py temp-dir --cwd /path/to/repo --json\n"
             "  subagent_ctl.py spawn --agent opencode --cwd /path/to/repo --topic EditRouter --wait-ready --auto-done --task '...' --json\n"
-            "  subagent_ctl.py send <block_id> --task '...' --auto-done --json\n"
-            "  subagent_ctl.py watch <block_id> --done-file <path> --timeout 600 --json\n"
-            "  subagent_ctl.py approve <block_id> --json\n"
+            "  subagent_ctl.py send <block_id> --task '...' --auto-done --await --json\n"
+            "  subagent_ctl.py await --conv --json\n"
+            "  subagent_ctl.py watch <block_id> --done-file <path> --json\n"
+            "  subagent_ctl.py approve <block_id> --await --json\n"
+            "  subagent_ctl.py events --unacked --json\n"
             "  subagent_ctl.py stop <block_id> --close\n\n"
             "Run `subagent_ctl.py <subcommand> --help` for full options and behavior of each subcommand."
         ),
@@ -2720,6 +4385,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--wait-ready", action="store_true", help="Wait until agent prompt is ready (exits early on waiting_approval)")
     p_spawn.add_argument("--ready-timeout", type=float, default=30.0, help="Seconds to wait for agent startup (default: 30)")
     p_spawn.add_argument("--wait", action="store_true", help="Wait synchronously for initial task completion")
+    p_spawn.add_argument("--await", "--watch", dest="await_after", action="store_true", help="Immediately enter event-bus callback wait after dispatching")
+    p_spawn.add_argument("--await-timeout", type=float, default=0.0, help="Await timeout in seconds (default: 0 = unlimited)")
+    p_spawn.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall detection window in seconds when awaiting (default: 900)")
+    p_spawn.add_argument("--no-daemon", action="store_true", help="Run in-process without starting background watcher daemon")
+    p_spawn.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_spawn.add_argument("--timeout", type=float, default=180.0, help="Task wait timeout in seconds (default: 180)")
     p_spawn.add_argument("--lines", type=int, default=30, help="Tail lines after wait (default: 30)")
     p_spawn.add_argument("--allow-antigravity", action="store_true", help="Allow spawning antigravity as subagent (disabled by default)")
@@ -2744,11 +4414,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Send a follow-up task to an existing managed subagent block",
         description=(
             "Send a prompt to an idle managed subagent. Refuses unmanaged/user-renamed tabs by default.\n"
-            "Use --auto-done or --done-file to attach [Completion Contract] and pair with `watch`."
+            "Use --auto-done or --done-file to attach [Completion Contract] and pair with `await --conv` (or pass --await)."
         ),
         epilog=(
             "Example:\n"
-            "  subagent_ctl.py send <block_id> --task 'Continue with ...' --auto-done --json"
+            "  subagent_ctl.py send <block_id> --task 'Continue with ...' --auto-done --await --json"
         ),
         formatter_class=raw,
     )
@@ -2765,6 +4435,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--force", action="store_true", help="Send even if subagent appears busy")
     p_send.add_argument("--allow-unmanaged", action="store_true", help="Allow sending to unmanaged/user-renamed panes")
     p_send.add_argument("--wait", action="store_true", help="Wait synchronously for subagent to return to idle")
+    p_send.add_argument("--await", "--watch", dest="await_after", action="store_true", help="Immediately enter event-bus callback wait after sending")
+    p_send.add_argument("--await-timeout", type=float, default=0.0, help="Await timeout in seconds (default: 0 = unlimited)")
+    p_send.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall detection window in seconds when awaiting (default: 900)")
+    p_send.add_argument("--no-daemon", action="store_true", help="Run in-process without starting background watcher daemon")
+    p_send.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_send.add_argument("--timeout", type=float, default=180.0, help="Wait timeout in seconds (default: 180)")
     p_send.add_argument("--lines", type=int, default=30, help="Tail lines after wait (default: 30)")
     p_send.add_argument("--json", action="store_true", help="Output JSON")
@@ -2773,7 +4448,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait = sub.add_parser(
         "wait",
         help="Synchronously wait for a short task to return to idle (no sentinel)",
-        description="Poll until the block reaches idle/exited or times out. For async tasks with sentinel files, prefer `watch`.",
+        description="Poll until the block reaches idle/exited or times out. For async tasks, prefer `await --conv` or `watch`.",
         formatter_class=raw,
     )
     p_wait.add_argument("block_id", help="Target Rex block ID")
@@ -2786,28 +4461,120 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_watch = sub.add_parser(
         "watch",
-        help="Watch a subagent for true completion (designed for async background wakeup)",
+        help="Watch a subagent (or --conv) until completion, approval, stall, or explicit timeout",
         description=(
-            "Monitor a subagent until completion, error, exited, waiting_approval, or timeout.\n"
-            "Recommended: pass --done-file from `spawn`/`send --auto-done` to avoid false-idle when subagents spawn background jobs.\n"
-            "Fallback (without --done-file): requires status=='idle' + no child PIDs + output stable for --debounce seconds."
+            "Monitor a specific block or all active blocks in the conversation (--conv) using the persistent event queue.\n"
+            "Default --timeout is 0 (unlimited, never drops mid-task due to 600s cutoff); uses --stall-timeout (default 900s) for silent hangs."
         ),
         epilog=(
-            "Example (run in background for async callback):\n"
-            "  subagent_ctl.py watch <block_id> --done-file /path/to/repo/.tmp/rex-done-....json --timeout 600 --json"
+            "Examples (run in background for async callback):\n"
+            "  subagent_ctl.py watch --conv --json\n"
+            "  subagent_ctl.py watch <block_id> --done-file /path/to/repo/.tmp/rex-done-....json --json"
         ),
         formatter_class=raw,
     )
-    p_watch.add_argument("block_id", help="Target Rex block ID")
+    p_watch.add_argument("block_id", nargs="?", help="Target Rex block ID (optional when --conv is used)")
+    p_watch.add_argument("--conv", action="store_true", help="Watch all active blocks in the current conversation")
+    p_watch.add_argument("--conv-id", help="Explicit conversation ID override")
     p_watch.add_argument("--session", help="Session that holds the block (optional; auto-resolved)")
     p_watch.add_argument("--done-file", help="Sentinel file path to wait for (recommended)")
-    p_watch.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds (default: 600)")
-    p_watch.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (default: 2)")
-    p_watch.add_argument("--debounce", type=float, default=6.0, help="Idle stability window in seconds in fallback mode (default: 6)")
+    p_watch.add_argument("--timeout", type=float, default=0.0, help="Hard timeout in seconds (default: 0 = unlimited)")
+    p_watch.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Silent hang threshold in seconds (default: 900; 0 disables)")
+    p_watch.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Polling interval in seconds (default: 2)")
+    p_watch.add_argument("--debounce", type=float, default=DEFAULT_DEBOUNCE, help="Idle stability window in seconds in fallback mode (default: 6)")
     p_watch.add_argument("--ignore-children", action="store_true", help="Ignore child PIDs in fallback mode")
+    p_watch.add_argument("--no-ack", action="store_true", help="Do not auto-ack delivered events")
+    p_watch.add_argument("--no-daemon", action="store_true", help="Poll in-process without background watcher daemon")
+    p_watch.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_watch.add_argument("--lines", type=int, default=40, help="Tail lines to return (default: 40)")
     p_watch.add_argument("--json", action="store_true", help="Output JSON")
     p_watch.set_defaults(func=cmd_watch)
+
+    p_await = sub.add_parser(
+        "await",
+        help="Wait via per-conversation event bus for next subagent callback or all-done",
+        description=(
+            "Connect to (or auto-start) the per-conversation watcher daemon and block until an unacknowledged\n"
+            "subagent event arrives (completed, waiting_approval, exited, stalled, error) or all active tasks finish.\n"
+            "Default --timeout is 0 (no artificial cutoff while agents are active)."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  subagent_ctl.py await --conv --json\n"
+            "  subagent_ctl.py await --block <id1> <id2> --json"
+        ),
+        formatter_class=raw,
+    )
+    p_await.add_argument("--conv", action="store_true", default=True, help="Aggregate all active tasks in current conversation (default)")
+    p_await.add_argument("--block", dest="blocks", action="append", help="Optional specific block ID(s) to filter")
+    p_await.add_argument("--conv-id", help="Explicit conversation ID override")
+    p_await.add_argument("--timeout", type=float, default=0.0, help="Hard timeout in seconds (default: 0 = unlimited)")
+    p_await.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Silent hang threshold in seconds (default: 900; 0 disables)")
+    p_await.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Polling interval in seconds (default: 2)")
+    p_await.add_argument("--debounce", type=float, default=DEFAULT_DEBOUNCE, help="Idle stability window in seconds without done-file (default: 6)")
+    p_await.add_argument("--ignore-children", action="store_true", help="Ignore child PIDs in fallback mode")
+    p_await.add_argument("--no-ack", action="store_true", help="Keep delivered events unacked until explicit `ack`")
+    p_await.add_argument("--no-daemon", action="store_true", help="Poll in-process without background watcher daemon")
+    p_await.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
+    p_await.add_argument("--lines", type=int, default=40, help="Tail lines in block_state (default: 40)")
+    p_await.add_argument("--json", action="store_true", help="Output JSON")
+    p_await.set_defaults(func=cmd_await)
+
+    p_notify = sub.add_parser(
+        "notify",
+        help="Push an immediate callback event from a subagent or hook to the watcher daemon",
+        description="Trigger immediate wake-up on the conversation watcher daemon (and persist event if daemon is absent).",
+        epilog=(
+            "Example:\n"
+            "  subagent_ctl.py notify --block <block_id> --event done --file /path/to/.tmp/rex-done-....json"
+        ),
+        formatter_class=raw,
+    )
+    p_notify.add_argument("--block", required=True, help="Source Rex block ID")
+    p_notify.add_argument("--event", choices=["done", "approval", "error", "progress"], default="done", help="Callback event type")
+    p_notify.add_argument("--file", help="Done sentinel file path")
+    p_notify.add_argument("--message", help="Optional brief summary message")
+    p_notify.add_argument("--conv-id", help="Explicit conversation ID override")
+    p_notify.add_argument("--callback-cmd", help="External shell command invoked asynchronously when queued directly")
+    p_notify.add_argument("--json", action="store_true", help="Output JSON")
+    p_notify.set_defaults(func=cmd_notify)
+
+    p_events = sub.add_parser(
+        "events",
+        help="Inspect persisted watcher events and current conversation orchestration state",
+        formatter_class=raw,
+    )
+    p_events.add_argument("--conv-id", help="Explicit conversation ID override")
+    p_events.add_argument("--unacked", action="store_true", help="Only list unacknowledged events")
+    p_events.add_argument("--limit", type=int, default=20, help="Maximum events to show (default: 20)")
+    p_events.add_argument("--json", action="store_true", help="Output JSON")
+    p_events.set_defaults(func=cmd_events)
+
+    p_ack = sub.add_parser(
+        "ack",
+        help="Acknowledge delivered watcher events",
+        formatter_class=raw,
+    )
+    p_ack.add_argument("--seq", type=int, help="Acknowledge all events up to sequence number")
+    p_ack.add_argument("--block", help="Acknowledge events belonging to a specific block ID")
+    p_ack.add_argument("--conv-id", help="Explicit conversation ID override")
+    p_ack.add_argument("--json", action="store_true", help="Output JSON")
+    p_ack.set_defaults(func=cmd_ack)
+
+    p_daemon = sub.add_parser(
+        "daemon",
+        help="Manage or inspect the per-conversation background watcher daemon",
+        formatter_class=raw,
+    )
+    p_daemon.add_argument("daemon_action", choices=["start", "stop", "status", "run"], help="Daemon action")
+    p_daemon.add_argument("--conv-id", help="Explicit conversation ID override")
+    p_daemon.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Polling interval in seconds (default: 2)")
+    p_daemon.add_argument("--debounce", type=float, default=DEFAULT_DEBOUNCE, help="Debounce window in seconds (default: 6)")
+    p_daemon.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall threshold in seconds (default: 900)")
+    p_daemon.add_argument("--idle-ttl", type=float, default=DEFAULT_DAEMON_IDLE_TTL, help="Auto-exit seconds after all tasks finish (default: 120)")
+    p_daemon.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
+    p_daemon.add_argument("--json", action="store_true", help="Output JSON")
+    p_daemon.set_defaults(func=cmd_daemon)
 
     p_approve = sub.add_parser(
         "approve",
@@ -2815,16 +4582,23 @@ def build_parser() -> argparse.ArgumentParser:
         description="Send optional text (e.g. --text y) and key (default: enter) to confirm a waiting_approval prompt.",
         epilog=(
             "Examples:\n"
-            "  subagent_ctl.py approve <block_id> --json\n"
+            "  subagent_ctl.py approve <block_id> --await --json\n"
             "  subagent_ctl.py approve <block_id> --text y --json"
         ),
         formatter_class=raw,
     )
     p_approve.add_argument("block_id", help="Target Rex block ID")
     p_approve.add_argument("--session", help="Session that holds the block (optional; auto-resolved)")
+    p_approve.add_argument("--conv-id", help="Explicit conversation ID override")
     p_approve.add_argument("--text", help="Optional text to type before pressing key (e.g. 'y')")
     p_approve.add_argument("--key", default="enter", help="Key to press (default: enter)")
     p_approve.add_argument("--allow-unmanaged", action="store_true", help="Allow approving unmanaged panes")
+    p_approve.add_argument("--await", "--watch", dest="await_after", action="store_true", help="Continue waiting on event bus immediately after approving")
+    p_approve.add_argument("--await-timeout", type=float, default=0.0, help="Await timeout in seconds (default: 0 = unlimited)")
+    p_approve.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall detection window in seconds when awaiting (default: 900)")
+    p_approve.add_argument("--no-daemon", action="store_true", help="Poll in-process without background watcher daemon")
+    p_approve.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
+    p_approve.add_argument("--lines", type=int, default=40, help="Tail lines in block_state when awaiting (default: 40)")
     p_approve.add_argument("--json", action="store_true", help="Output JSON")
     p_approve.set_defaults(func=cmd_approve)
 

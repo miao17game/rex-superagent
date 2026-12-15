@@ -15,7 +15,7 @@ packages/rex-superagent-skill/
 ├── scripts/
 │   └── subagent_ctl.py           # Python >= 3.7 controller (stdlib only)
 ├── tests/
-│   └── test_subagent_ctl.py      # Python unittest suite (16 test cases)
+│   └── test_subagent_ctl.py      # Python unittest suite (24 test cases)
 ├── README.md
 └── README.zh-CN.md
 ```
@@ -32,7 +32,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` runs 16 unit tests covering default config loading & `agents --json`, home path & `REX_SUPERAGENT_CONFIG` overrides, field-level partial merges & managed label matching, CLI/model/`--yolo` overrides, disabled agents & `--allow-disabled` / legacy flags, custom agents, `spawn` visible-tab default vs `--detached`, `init-config` preservation & `--force` reset, invalid/unreadable config fallback without overwriting user bytes, and `conversation_id` precedence (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`).
+`tests/test_subagent_ctl.py` runs 24 unit and integration tests covering default config loading & `agents --json`, home path & `REX_SUPERAGENT_CONFIG` overrides, field-level partial merges & managed label matching, CLI/model/`--yolo` overrides, disabled agents & `--allow-disabled` / legacy flags, custom agents, `spawn` visible-tab default vs `--detached`, `init-config` preservation & `--force` reset, invalid/unreadable config fallback without overwriting user bytes, `conversation_id` precedence (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), persistent event bus (`await`/`ack`/`events`), `send`/`approve --await` combos, stall detection, and live Unix-socket watcher daemon `notify`/`--callback-cmd`/auto-exit flows.
 
 ## Externalized Agent Cluster Config
 
@@ -113,30 +113,41 @@ Every subcommand supports `--json` and `<subcommand> --help`.
 | `init-config` | Initialize user agent config without overwriting existing files | `--path <path>`, `--force` (reset to template), `--json` |
 | `list` | List managed subagents and status (`idle` / `busy` / `waiting_approval` / `error` / `exited`) | `--session`, `--cwd`, `--agent`, `--lines` (default 12), `--include-unmanaged`, `--include-antigravity`, `--include-self` |
 | `inspect <block_id>` | Inspect process tree, child PIDs, cwd, and tail output | `--session`, `--lines` (default 40) |
-| `spawn` | Create a managed subagent and optionally dispatch initial task | `--agent` (required), `--cwd`, `--topic` / `--label`, `--model`, `--yolo`, `--allow-disabled`, `--conv-id`, `--wait-ready` (`--ready-timeout` 30s), `--task` / `--task-file`, `--auto-done` / `--done-file`, `--wait` (`--timeout` 180s), `--window` (default), `--detached` (`--cols` 120, `--rows` 36), `--split right\|left\|above\|below --target-block <id>` |
-| `send <block_id>` | Send follow-up prompt to an existing `idle` managed subagent | `--task` / `--task-file`, `--auto-done` / `--done-file`, `--conv-id`, `--force`, `--wait`, `--allow-unmanaged` |
+| `spawn` | Create a managed subagent and optionally dispatch initial task | `--agent` (required), `--cwd`, `--topic` / `--label`, `--model`, `--yolo`, `--allow-disabled`, `--conv-id`, `--wait-ready` (`--ready-timeout` 30s), `--task` / `--task-file`, `--auto-done` / `--done-file`, `--await` (`--watch`), `--wait` (`--timeout` 180s), `--window` (default), `--detached` (`--cols` 120, `--rows` 36), `--split right\|left\|above\|below --target-block <id>` |
+| `send <block_id>` | Send follow-up prompt to an existing `idle` managed subagent | `--task` / `--task-file`, `--auto-done` / `--done-file`, `--conv-id`, `--force`, `--await` (`--watch`), `--wait`, `--allow-unmanaged` |
 | `wait <block_id>` | Synchronously poll short tasks until `idle` or `exited` | `--timeout` (default 180s), `--interval` (default 2s), `--lines` (default 40) |
-| `watch <block_id>` | Watch for true completion for background async wakeup | `--done-file` (recommended), `--timeout` (default 600s), `--interval` (default 2s), `--debounce` (default 6s), `--ignore-children`, `--lines` (40). Exits `0` on completion, `2` on timeout/error/`waiting_approval` |
-| `approve <block_id>` | Approve a `waiting_approval` trust/permission prompt | `--text`, `--key` (default `enter`), `--allow-unmanaged` |
+| `await` | Block on the per-conversation event bus until next callback event or `all_done` | `--conv` (default), `--block <id>` (repeatable), `--conv-id`, `--timeout` (default 0 = unlimited), `--stall-timeout` (default 900s), `--no-ack`, `--no-daemon`, `--callback-cmd`, `--lines` (40). Exits `0` on event/`all_done`, `2` on explicit `--timeout` |
+| `watch [block_id]` | Watch a single block (or `--conv`) using the persistent event queue | `--conv`, `--done-file`, `--timeout` (default 0 = unlimited), `--stall-timeout` (default 900s), `--interval` (default 2s), `--debounce` (default 6s), `--ignore-children`, `--no-daemon`, `--lines` (40). Exits `0` on completion, `2` otherwise |
+| `notify` | Push an immediate callback event from a subagent or hook | `--block <id>` (required), `--event done\|approval\|error\|progress`, `--file <path>`, `--message <text>`, `--conv-id`, `--callback-cmd` |
+| `events` | Inspect persisted watcher events and live `orchestration` state | `--conv-id`, `--unacked`, `--limit` (default 20) |
+| `ack` | Acknowledge delivered watcher events | `--seq <N>`, `--block <id>`, `--conv-id` |
+| `daemon <action>` | Manage or inspect the per-conversation watcher daemon (`start\|stop\|status\|run`) | `--conv-id`, `--interval`, `--debounce`, `--stall-timeout`, `--idle-ttl` (120s), `--callback-cmd` |
+| `approve <block_id>` | Approve a `waiting_approval` trust/permission prompt | `--text`, `--key` (default `enter`), `--await` (`--watch`), `--allow-unmanaged` |
 | `temp-dir` | Resolve & create gitignored workspace temp dir | `--cwd`; checks `.tmp` > `.temp` > `logs` > `tmp` > `temp` via `git check-ignore` |
 | `stop [block_ids...]` | Interrupt (`Ctrl+C`) or close managed blocks | `--close`, `--all`, `--agent`, `--idle-only`, `--session`, `--cwd`, `--allow-unmanaged` |
 
 Long-prompt protection: prompts containing newlines or length `>= 200` chars are written to `<temp_dir>/rex-task-<ts>-<pid>.md` and referenced via a single-line instruction so TUIs never drop lines or submit prematurely (falls back to bracketed paste if no gitignored temp dir exists).
 
-## `registry.json` & Completion Contract (`done_file`)
+## `registry.json`, Event Bus & Completion Contract (`done_file`)
 
 ### 1. Shared Task Registry (`registry.json`)
 
 - **Path**: `~/.local/state/rex-superagent/registry.json` (overridable via `REX_SUPERAGENT_REGISTRY`).
 - **Concurrency Safety**: Protected by `fcntl.flock` on `<registry>.lock` and written atomically via temp file `fsync` + `os.replace`.
-- **Incremental Updates**: `spawn`, `send`, `watch`, `approve`, and `stop` merge event metadata into the `block_id` record without clobbering earlier `cwd` or `topic` fields.
-- **Fields**: `block_id`, `session_id`, `window_id`, `placement`, `label`, `topic`, `agent_type`, `cwd`, `model`, `conversation_id` (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), `task_summary` (up to 240 chars), `done_file`, `done_detected`, `last_action`, `status_hint`, `created_at`, `updated_at`, `closed`.
+- **Incremental Updates**: `spawn`, `send`, `watch`, `await`, `notify`, `approve`, and `stop` merge event metadata into the `block_id` record without clobbering earlier `cwd` or `topic` fields. `send` increments `task_generation` and clears stale `done_file` bindings; `approve` increments `approval_epoch`.
+- **Fields**: `block_id`, `session_id`, `window_id`, `placement`, `label`, `topic`, `agent_type`, `cwd`, `model`, `conversation_id` (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), `task_summary` (up to 240 chars), `task_generation`, `approval_epoch`, `done_file`, `done_detected`, `last_action`, `status_hint`, `created_at`, `updated_at`, `closed`.
 
-### 2. Completion Contract (`done_file`)
+### 2. Per-Conversation Watcher Daemon & Persistent Event Queue
+
+- **Zero-dependency Event Bus**: Stored alongside the registry under `watchers/<scope_hash>.events.json` with an exclusive `.events.lock` and a per-conversation Unix Domain Socket (`AF_UNIX`) managed by an on-demand Python stdlib daemon (`daemon run`, auto-started when tasks are dispatched and auto-exited after `--idle-ttl` seconds of zero active tasks).
+- **At-Least-Once Delivery**: State transitions (`completed`, `waiting_approval`, `exited`, `stalled`, `error`) are persisted with monotonic `seq` numbers before delivery and remain `unacked` until confirmed via `await` (auto-ack after receipt) or `ack`. Even if the host kills a background command or context compaction occurs, no event is lost.
+- **No False 600s Cutoffs**: Both `await` and `watch` default to `--timeout 0` (unlimited while tasks are alive) and use `--stall-timeout` (default `900s`) to detect true silent hangs (`status == "busy"`, no `child_pids`, unchanged output).
+- **External Callback Hook**: Set `--callback-cmd <cmd>` or `REX_SUPERAGENT_CALLBACK_CMD` to invoke a custom shell notification/webhook asynchronously whenever a new event is queued (receives JSON on `stdin` and `REX_SUPERAGENT_EVENT_*` env vars).
+
+### 3. Completion Contract (`done_file` + `notify`)
 
 1. Pass `--auto-done` (or `--done-file <path>`) on `spawn` or `send`. `--auto-done` allocates `rex-done-<agent>-<ts>-<pid>.json` inside a gitignored workspace temp directory.
-2. The controller appends `[Completion Contract]` to the prompt, instructing the subagent to write a concise JSON/text summary only after all builds, tests, and background processes finish.
-3. Run `watch <block_id> --done-file <path> --json` in the background:
-   - Once the file exists with size `> 0`, waits `0.5s`, reads content, and exits `0` (`completed: true, reason: "done_file"`).
-   - If `waiting_approval` is observed for 2 consecutive polls, exits `2` early (`completed: false, reason: "waiting_approval"`) so the host can intervene.
+2. The controller appends `[Completion Contract]` to the prompt, instructing the subagent to write a concise JSON/text summary only after all builds, tests, and background processes finish, and best-effort run `subagent_ctl.py notify --block <block_id> --event done --file <done_file>` to wake the watcher daemon immediately.
+3. Run `await --conv --json` in the background (or pass `--await` to `spawn`/`send`/`approve`):
+   - Returns immediately if unacked events are already queued, or blocks until the next event (`completed`, `waiting_approval`, `exited`, `stalled`) or `all_done`.
    - Without `--done-file`, falls back to debounced idle detection (`status == "idle"`, no active child processes unless `--ignore-children`, stable tail for `--debounce` seconds).

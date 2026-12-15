@@ -15,12 +15,12 @@ packages/rex-superagent-skill/
 ├── scripts/
 │   └── subagent_ctl.py           # Python >= 3.7 控制器（零第三方依赖）
 ├── tests/
-│   └── test_subagent_ctl.py      # Python unittest（16 个用例）
+│   └── test_subagent_ctl.py      # Python unittest（24 个用例）
 ├── README.md
 └── README.zh-CN.md
 ```
 
-运行测试与校验（包含语法检查、`--help` 校验及 16 个 `unittest` 用例）：
+运行测试与校验（包含语法检查、`--help` 校验及 24 个 `unittest` 用例）：
 
 ```sh
 # 在仓库根目录
@@ -32,7 +32,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` 共 16 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件，以及 `conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）。
+`tests/test_subagent_ctl.py` 共 24 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件、`conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`），以及持久化事件总线（`await`/`ack`/`events`）、`send`/`approve --await` 合一操作、僵死检测和真实 Unix Socket Watcher Daemon 的 `notify`/`--callback-cmd`/空闲自动退出链路。
 
 ## Agent 分工与参数外置配置
 
@@ -113,33 +113,44 @@ python3 -m py_compile scripts/subagent_ctl.py \
 | `init-config` | 初始化用户 Agent 配置文件，默认不覆盖已有文件 | `--path <path>`（默认 `$REX_SUPERAGENT_CONFIG` 或 `~/.rex-superagent/agents.json`）、`--force`（显式重置为默认模板）、`--json`（返回 `created` 或 `skipped`） |
 | `list` | 列出受控子代理及状态（`idle` / `busy` / `waiting_approval` / `error` / `exited`） | `--session`、`--cwd`、`--agent`、`--lines`（默认 12）；默认排除非代理、自身 `$REX_BLOCK`、`antigravity` 和非受控 Tab，可用 `--include-unmanaged` / `--include-antigravity` / `--include-self` 放开 |
 | `inspect <block_id>` | 查看指定块的进程、子进程 PID、工作目录与尾部输出 | `--session`、`--lines`（默认 40） |
-| `spawn` | 创建受控子代理并可选下发首个任务 | 必填 `--agent`；常用 `--cwd`、`--topic` / `--label`、`--model`（优先级：`--model` > 配置 `default_model` > 默认）、`--yolo`（仅支持配置了 `yolo_cli` 的 Agent，默认仅 `codex`）、`--allow-disabled`（放行任意禁用 Agent，兼容 `--allow-dsh` / `--allow-antigravity`）、`--conv-id`、`--wait-ready`（`--ready-timeout` 默认 30s）、`--task` / `--task-file`、`--auto-done` / `--done-file`、`--wait`（`--timeout` 默认 180s）。布局默认在当前 Rex 桌面打开可见 Tab（等价于 `--window`）；仅当明确希望后台隐藏运行不改动桌面布局时显式传 `--detached`（`--cols` 120，`--rows` 36，不可与 `--window`/`--split` 混用）；也可用 `--split right\|left\|above\|below --target-block <id>` 分屏 |
-| `send <block_id>` | 向已有的 `idle` 受控子代理追加任务 | `--task` / `--task-file`、`--auto-done` / `--done-file`、`--conv-id`、`--force`（跳过忙碌状态检查）、`--wait`（`--timeout` 默认 180s）、`--allow-unmanaged` |
+| `spawn` | 创建受控子代理并可选下发首个任务 | 必填 `--agent`；常用 `--cwd`、`--topic` / `--label`、`--model`（优先级：`--model` > 配置 `default_model` > 默认）、`--yolo`（仅支持配置了 `yolo_cli` 的 Agent，默认仅 `codex`）、`--allow-disabled`（放行任意禁用 Agent，兼容 `--allow-dsh` / `--allow-antigravity`）、`--conv-id`、`--wait-ready`（`--ready-timeout` 默认 30s）、`--task` / `--task-file`、`--auto-done` / `--done-file`、`--await`（`--watch`）、`--wait`（`--timeout` 默认 180s）。布局默认在当前 Rex 桌面打开可见 Tab（等价于 `--window`）；仅当明确希望后台隐藏运行不改动桌面布局时显式传 `--detached`（`--cols` 120，`--rows` 36，不可与 `--window`/`--split` 混用）；也可用 `--split right\|left\|above\|below --target-block <id>` 分屏 |
+| `send <block_id>` | 向已有的 `idle` 受控子代理追加任务 | `--task` / `--task-file`、`--auto-done` / `--done-file`、`--conv-id`、`--force`（跳过忙碌状态检查）、`--await`（`--watch`）、`--wait`（`--timeout` 默认 180s）、`--allow-unmanaged` |
 | `wait <block_id>` | 同步轮询短任务直到 `idle` 或 `exited`（不检查完成标记文件） | `--timeout`（默认 180s）、`--interval`（默认 2s）、`--lines`（默认 40） |
-| `watch <block_id>` | 监听子代理真实完成，供主代理放后台实现异步唤醒 | `--done-file`（推荐）、`--timeout`（默认 600s）、`--interval`（默认 2s）、`--debounce`（默认 6s，无 `--done-file` 时的空闲稳定窗口）、`--ignore-children`、`--lines`（默认 40）。完成返回退出码 `0`，超时/异常/等待审批返回 `2` |
-| `approve <block_id>` | 放行 `waiting_approval` 权限或信任目录弹窗 | `--text`（按键前先输入的文本，如 `y`）、`--key`（默认 `enter`）、`--allow-unmanaged` |
+| `await` | 基于按会话事件总线阻塞等待下一个回调事件或全部完成（推荐） | `--conv`（默认开启）、`--block <id>`（可多次指定）、`--conv-id`、`--timeout`（默认 0 不限时）、`--stall-timeout`（默认 900s 僵死检测）、`--no-ack`、`--no-daemon`、`--callback-cmd`、`--lines`（40）。收到事件或 `all_done` 返回 `0`，显式 `--timeout` 超时返回 `2` |
+| `watch [block_id]` | 监听单个块（或传 `--conv` 聚合全会话）真实完成，接入持久化事件队列 | `--conv`、`--done-file`、`--timeout`（默认 0 不限时）、`--stall-timeout`（默认 900s）、`--interval`（默认 2s）、`--debounce`（默认 6s）、`--ignore-children`、`--no-daemon`、`--lines`（40）。完成返回 `0`，未完成/审批/异常返回 `2` |
+| `notify` | 从子代理或 Hook 主动推送回调事件到监听守护进程 | `--block <id>`（必填）、`--event done\|approval\|error\|progress`、`--file <path>`、`--message <text>`、`--conv-id`、`--callback-cmd` |
+| `events` | 查看持久化的事件队列与当前会话 `orchestration` 编排状态 | `--conv-id`、`--unacked`、`--limit`（默认 20） |
+| `ack` | 显式确认已消费的回调事件游标 | `--seq <N>`、`--block <id>`、`--conv-id` |
+| `daemon <action>` | 管理或查看按会话独立的后台 Watcher Daemon（`start\|stop\|status\|run`） | `--conv-id`、`--interval`、`--debounce`、`--stall-timeout`、`--idle-ttl`（120s）、`--callback-cmd` |
+| `approve <block_id>` | 放行 `waiting_approval` 权限或信任目录弹窗 | `--text`（按键前先输入的文本，如 `y`）、`--key`（默认 `enter`）、`--await`（`--watch`，放行后直接续等回调）、`--allow-unmanaged` |
 | `temp-dir` | 解析并创建工作区被 `.gitignore` 忽略的临时目录 | `--cwd`；按 `.tmp` > `.temp` > `logs` > `tmp` > `temp` 优先级检查。Git 仓库中 5 个均未被忽略时直接报错 |
 | `stop [block_ids...]` | 中断（发送 `Ctrl+C`）或关闭一个或多个受控块 | `--close`（关闭块而非发 Ctrl+C）、`--all`、`--agent`、`--idle-only`、`--session`、`--cwd`、`--allow-unmanaged` |
 
 长 Prompt 保护：当 `--task` / `--task-file` 文本包含换行或长度 `>= 200` 字符时，控制器会自动把正文写入 `<temp_dir>/rex-task-<ts>-<pid>.md`，再向终端发送一行读取指令，避免 TUI 多行粘贴丢字或提前回车（无法获取临时目录时回退到括号粘贴 `\x1b[200~...\x1b[201~`）。
 
-## `registry.json` 与 `done_file` 机制
+## `registry.json`、事件总线与 `done_file` 机制
 
 ### 1. 任务注册表（`registry.json`）
 
 - 默认路径：`~/.local/state/rex-superagent/registry.json`（可通过环境变量 `REX_SUPERAGENT_REGISTRY` 覆盖）。
 - 并发安全：写入时通过 `<registry>.lock` 加 `fcntl.flock` 排他锁，并经临时文件 `fsync` + `os.replace` 原子替换；单次更新失败仅向 stderr 打印警告，不中断主命令。
-- 触发时机：`spawn`、`send`、`watch`、`approve`、`stop`（`interrupt` / `close`）都会以增量合并方式更新对应 `block_id` 记录，不会在局部事件里覆盖早期写入的 `cwd`、`topic` 等身份信息。
-- 关键字段：`block_id`、`session_id`、`window_id`、`placement`、`label`、`topic`、`agent_type`、`cwd`、`model`、`conversation_id`（取 `--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）、`task_summary`（截断至 240 字符）、`done_file`、`done_detected`、`last_action`、`status_hint`、`created_at`、`updated_at`、`closed`。
+- 触发时机：`spawn`、`send`、`watch`、`await`、`notify`、`approve`、`stop`（`interrupt` / `close`）都会以增量合并方式更新对应 `block_id` 记录，不会在局部事件里覆盖早期写入的 `cwd`、`topic` 等身份信息。其中 `send` 会递增 `task_generation` 并清理上一轮遗留的 `done_file` 绑定；`approve` 会递增 `approval_epoch`。
+- 关键字段：`block_id`、`session_id`、`window_id`、`placement`、`label`、`topic`、`agent_type`、`cwd`、`model`、`conversation_id`（取 `--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）、`task_summary`（截断至 240 字符）、`task_generation`、`approval_epoch`、`done_file`、`done_detected`、`last_action`、`status_hint`、`created_at`、`updated_at`、`closed`。
 - 宿主 UI 看板直接读取这份文件，用来关联「当前对话」任务、展示任务摘要和判断完成标记是否落盘。
 
-### 2. 完成契约（`done_file`）
+### 2. 按会话 Watcher Daemon 与持久化事件队列
+
+- **零外部依赖事件总线**：事件队列存储在状态目录的 `watchers/<scope_hash>.events.json`（受 `.events.lock` 文件锁与原子写保护），并由按对话按需拉起、全部任务收口且超过 `--idle-ttl`（默认 120s）后自动退出的纯 Python stdlib 后台进程（经 `AF_UNIX` Unix Domain Socket 通信）持续维护。
+- **至少一次投递（At-Least-Once）**：状态跃迁（`completed`、`waiting_approval`、`exited`、`stalled`、`error`）先分配单调递增 `seq` 落盘，再唤醒等待端；在被 `await` 确认收妥或显式 `ack` 前始终处于 `unacked` 状态，即使发生上下文 Compact 或宿主强制终止了后台命令，事件也不会丢失。
+- **取消 600s 假超时**：`await` 与 `watch` 默认 `--timeout 0`（任务存活期间不设总时长上限），改用 `--stall-timeout`（默认 `900s`）仅在 `busy`、无子进程且终端无新输出时识别真僵死。
+- **外部回调扩展口**：支持通过 `--callback-cmd <cmd>` 或 `REX_SUPERAGENT_CALLBACK_CMD` 配置异步回调命令，在每次新事件入队时接收事件 JSON（`stdin` + `REX_SUPERAGENT_EVENT_*` 环境变量）。
+
+### 3. 完成契约（`done_file` + `notify`）
 
 子代理在跑测试或拉起后台任务时，终端表面可能短暂回到输入提示符（假空闲）。完成契约用来消除这种误判：
 
 1. 在 `spawn` 或 `send` 时传 `--auto-done`（或显式 `--done-file <path>`）。`--auto-done` 会在工作区被忽略的临时目录下生成 `rex-done-<agent>-<ts>-<pid>.json`，并清理同名旧文件。
-2. 控制器在 Prompt 末尾自动附加 `[Completion Contract]`，明确要求子代理只在所有任务、构建、测试和后台进程完全结束后写入简短 JSON 或文本摘要到该路径。
-3. 主代理用 `watch <block_id> --done-file <path> --json` 后台等待：
-   - 发现文件存在且字节数 `> 0` 时，等待 `0.5s` 读取内容（自动解析 JSON 或保留原文），返回 `completed: true, reason: "done_file"`，退出码 `0`。
-   - 若连续 2 次轮询检测到 `waiting_approval`，提前返回 `completed: false, reason: "waiting_approval"`，方便主代理介入审批。
+2. 控制器在 Prompt 末尾自动附加 `[Completion Contract]`，明确要求子代理只在所有任务、构建、测试和后台进程完全结束后写入简短 JSON 或文本摘要到该路径，并尽力执行一次 `subagent_ctl.py notify --block <block_id> --event done --file <done_file>` 实现毫秒级推送唤醒。
+3. 主代理用 `await --conv --json` 后台单路等待（或直接在 `spawn`/`send`/`approve` 时加 `--await` 一步完成）：
+   - 队列中有未确认事件时立即返回；无未确认事件时阻塞直到下一个真实事件或全部任务收口（`all_done`）。
    - 若未传 `--done-file`，退回到启发式判定：需同时满足 `status == "idle"`、无活跃子进程（除非 `--ignore-children`）且尾部输出连续稳定超过 `--debounce` 秒（`reason: "idle_debounced"`）。
