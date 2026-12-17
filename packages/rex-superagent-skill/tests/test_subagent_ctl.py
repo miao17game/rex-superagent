@@ -262,6 +262,57 @@ class AgentConfigTests(unittest.TestCase):
         self.assertIn("Warning:", warnings.getvalue())
         self.assertTrue(self.config_path.is_dir())
 
+    def test_agents_markdown_default_output_and_skill_guidance(self):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "agents"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stderr, "")
+        md = result.stdout
+        self.assertIn("# Effective Agents\n", md)
+        self.assertIn(f"- **Config**: `{self.config_path}` (missing; using bundled defaults)", md)
+        self.assertIn("- **Summary**: 4 enabled, 2 disabled (6 total)", md)
+        self.assertNotIn("## Overview", md)
+        self.assertIn("## Enabled Agents", md)
+        self.assertIn("## Disabled Agents", md)
+        self.assertIn("### codex (prefix: Cdx)", md)
+        self.assertIn("- **Model**: default (flag: `-m`)", md)
+        self.assertIn("- **YOLO**: `codex --yolo`", md)
+        enabled_pos = md.index("## Enabled Agents")
+        disabled_pos = md.index("## Disabled Agents")
+        self.assertLess(enabled_pos, md.index("### opencode (prefix: OC)"))
+        self.assertLess(md.index("### opencode (prefix: OC)"), disabled_pos)
+        self.assertLess(disabled_pos, md.index("### deepseek-harness (prefix: DSH)"))
+
+        self.write_config({
+            "codex": {
+                "default_model": "gpt-5.4",
+                "prefix": "Cdx+1",
+                "role": "Line1\nLine2",
+            },
+            "deepseek-harness": {"enabled": True},
+            "antigravity": {"enabled": True},
+        })
+        loaded = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "agents"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        loaded_md = loaded.stdout
+        self.assertIn(f"- **Config**: `{self.config_path}` (loaded)", loaded_md)
+        self.assertIn("- **Summary**: 6 enabled, 0 disabled (6 total)", loaded_md)
+        self.assertNotIn("## Disabled Agents", loaded_md)
+        self.assertIn("### codex (prefix: Cdx+1)", loaded_md)
+        self.assertIn("- **Model**: `gpt-5.4` (flag: `-m`)", loaded_md)
+        self.assertIn("- **Role**: Line1 Line2", loaded_md)
+
+        skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("agents --json", skill_text)
+        self.assertIn("run `agents`", skill_text)
+
     def test_record_block_event_conversation_id_precedence(self):
         reg_path = self.root / "state" / "registry.json"
         with mock.patch.dict(os.environ, {

@@ -110,7 +110,7 @@ As a safety guard, `install.mjs` refuses to operate if any resolved target path 
 
 ### Customizing Your Agent Cluster
 
-`SKILL.md` is config-driven: before dispatching tasks, the main agent runs `subagent_ctl.py agents --json`. Edit `~/.rex-superagent/agents.json` to customize any agent field-by-field (omitted fields inherit from `packages/rex-superagent-skill/config/agents.default.json`):
+`SKILL.md` is config-driven: before dispatching tasks, the main agent runs `subagent_ctl.py agents`. Edit `~/.rex-superagent/agents.json` to customize any agent field-by-field (omitted fields inherit from `packages/rex-superagent-skill/config/agents.default.json`):
 
 ```json
 {
@@ -248,7 +248,7 @@ This runs test suites across all 5 packages:
 
 ```sh
 python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py --help
-python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py agents --json
+python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py agents
 python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py list --json
 ```
 

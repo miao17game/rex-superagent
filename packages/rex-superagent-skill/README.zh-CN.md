@@ -32,11 +32,11 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` 共 24 个用例，覆盖默认配置加载与 `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件、`conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`），以及持久化事件总线（`await`/`ack`/`events`）、`send`/`approve --await` 合一操作、僵死检测和真实 Unix Socket Watcher Daemon 的 `notify`/`--callback-cmd`/空闲自动退出链路。
+`tests/test_subagent_ctl.py` 覆盖默认配置加载与 `agents` / `agents --json`、默认家目录路径与 `REX_SUPERAGENT_CONFIG` 覆盖、字段级部分覆盖合并与受控标签匹配、CLI/模型/`--yolo` 覆盖、禁用与 `--allow-disabled` / 旧参数放行、自定义 Agent、`spawn` 默认可见 Tab 与 `--detached`、`init-config` 保留与 `--force` 重置、非法或不可读配置告警回退且不修改原文件、`conversation_id` 环境变量优先级（`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`），以及持久化事件总线（`await`/`ack`/`events`）、`send`/`approve --await` 合一操作、僵死检测和真实 Unix Socket Watcher Daemon 的 `notify`/`--callback-cmd`/空闲自动退出链路。
 
 ## Agent 分工与参数外置配置
 
-`SKILL.md` 已改为配置驱动：主代理在派发任务前必须先运行 `subagent_ctl.py agents --json`，以返回的实时配置为准，不再依赖写死的固定表格。
+`SKILL.md` 已改为配置驱动：主代理在派发任务前必须先运行 `subagent_ctl.py agents`，以返回的实时配置为准，不再依赖写死的固定表格。
 
 - **默认配置模板**：内置于 `config/agents.default.json`（`version: 1`），定义 `opencode`、`codex`、`claude-code`、`pi`、`deepseek-harness`、`antigravity` 共 6 个 Agent 的 `enabled`、`prefix`、`role`、`avoid`、`cli`、`yolo_cli`（codex）、`model_flag`、`default_model`。
 - **用户配置文件路径**：默认 `~/.rex-superagent/agents.json`，可通过环境变量 `REX_SUPERAGENT_CONFIG` 覆盖（支持 `~/`）。
@@ -92,7 +92,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
 
 ### 受控命名规则
 
-受控子代理的标签必须符合 `<前缀> - <主题>`，前缀以当前生效配置（`agents --json`）为准。默认前缀如下：
+受控子代理的标签必须符合 `<前缀> - <主题>`，前缀以当前生效配置（`agents`）为准。默认前缀如下：
 
 - `claude-code` -> `CC`
 - `codex` -> `Cdx`
@@ -109,7 +109,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
 
 | 子命令 | 用途 | 关键参数与默认行为 |
 | :--- | :--- | :--- |
-| `agents` | 查询当前生效的 Agent 路由与启动参数配置（主代理派发前调用） | `--json`（输出 `version`、`config_path`、`config_exists` 与合并后的 `agents`） |
+| `agents` | 查询当前生效的 Agent 路由与启动参数配置（默认输出 Markdown，主代理派发前调用） | `--json`（输出 `version`、`config_path`、`config_exists` 与合并后的 `agents`） |
 | `init-config` | 初始化用户 Agent 配置文件，默认不覆盖已有文件 | `--path <path>`（默认 `$REX_SUPERAGENT_CONFIG` 或 `~/.rex-superagent/agents.json`）、`--force`（显式重置为默认模板）、`--json`（返回 `created` 或 `skipped`） |
 | `list` | 列出受控子代理及状态（`idle` / `busy` / `waiting_approval` / `error` / `exited`） | `--session`、`--cwd`、`--agent`、`--lines`（默认 12）；默认排除非代理、自身 `$REX_BLOCK`、`antigravity` 和非受控 Tab，可用 `--include-unmanaged` / `--include-antigravity` / `--include-self` 放开 |
 | `inspect <block_id>` | 查看指定块的进程、子进程 PID、工作目录与尾部输出 | `--session`、`--lines`（默认 40） |

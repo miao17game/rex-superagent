@@ -90,7 +90,7 @@ DSH Desktop 宿主插件：在输入框下方提供 `Rex Subagents` 状态胶囊
 
 ### 1. 配置驱动的角色路由
 
-主代理在派发前必须先查询 `subagent_ctl.py agents --json`，以实时生效的配置为准。默认模板位于 [`agents.default.json`](packages/rex-superagent-skill/config/agents.default.json)，加载时会与 `~/.rex-superagent/agents.json`（或 `$REX_SUPERAGENT_CONFIG`）做字段级合并：
+主代理在派发前必须先查询 `subagent_ctl.py agents`，以实时生效的配置为准。默认模板位于 [`agents.default.json`](packages/rex-superagent-skill/config/agents.default.json)，加载时会与 `~/.rex-superagent/agents.json`（或 `$REX_SUPERAGENT_CONFIG`）做字段级合并：
 
 | Agent | 标签前缀 | 默认启用 | 擅长任务 | 避免指派 |
 | :--- | :---: | :---: | :--- | :--- |
@@ -218,7 +218,7 @@ pnpm dev:ui
 CTL=~/.agents/skills/rex-superagent/scripts/subagent_ctl.py
 
 # 查询当前生效的 Agent 路由配置与受控子代理列表
-python3 "$CTL" agents --json
+python3 "$CTL" agents
 python3 "$CTL" list --json
 
 # 启动后台受控子代理并附加完成契约（宿主 UI 插件模式下推荐 --detached）

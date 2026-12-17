@@ -14,9 +14,9 @@ As **Superagent**, use `python3 <SkillRoot>/scripts/subagent_ctl.py` to discover
 
 ## Orchestration Principles
 
-1. **Inspect Before Dispatching**: Before routing any work, run `agents --json` to read live enabled states, role boundaries, and managed prefixes (never dispatch disabled agents unless explicitly permitted), then run `list --json` to inspect existing managed subagents.
+1. **Inspect Before Dispatching**: Before routing any work, run `agents` to read live enabled states, role boundaries, and managed prefixes (never dispatch disabled agents unless explicitly permitted), then run `list --json` to inspect existing managed subagents.
 2. **Specialize & Avoid File Conflicts**:
-   - Assign simple tasks directly to a single matching subagent (or handle them yourself); decompose complex tasks along clear ownership boundaries in parallel or sequence, strictly following `role` and `avoid` from `agents --json`.
+   - Assign simple tasks directly to a single matching subagent (or handle them yourself); decompose complex tasks along clear ownership boundaries in parallel or sequence, strictly following `role` and `avoid` from `agents`.
    - Never allow two subagents to edit the same file concurrently.
 3. **Reuse First & Isolate Boundaries**:
    - Prefer reusing an existing `idle` managed subagent with matching `agent_type`, `cwd`, and continuous context via `send`; use `spawn` when parallelism or a fresh context is required (`spawn` opens a visible tab by default; pass `--detached` for background execution without altering Rex desktop layout, or follow host UI rules when active).

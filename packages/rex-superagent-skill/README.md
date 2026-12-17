@@ -32,11 +32,11 @@ python3 -m py_compile scripts/subagent_ctl.py \
   && python3 -m unittest tests/test_subagent_ctl.py
 ```
 
-`tests/test_subagent_ctl.py` runs 24 unit and integration tests covering default config loading & `agents --json`, home path & `REX_SUPERAGENT_CONFIG` overrides, field-level partial merges & managed label matching, CLI/model/`--yolo` overrides, disabled agents & `--allow-disabled` / legacy flags, custom agents, `spawn` visible-tab default vs `--detached`, `init-config` preservation & `--force` reset, invalid/unreadable config fallback without overwriting user bytes, `conversation_id` precedence (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), persistent event bus (`await`/`ack`/`events`), `send`/`approve --await` combos, stall detection, and live Unix-socket watcher daemon `notify`/`--callback-cmd`/auto-exit flows.
+`tests/test_subagent_ctl.py` runs 24 unit and integration tests covering default config loading & `agents` / `agents --json`, home path & `REX_SUPERAGENT_CONFIG` overrides, field-level partial merges & managed label matching, CLI/model/`--yolo` overrides, disabled agents & `--allow-disabled` / legacy flags, custom agents, `spawn` visible-tab default vs `--detached`, `init-config` preservation & `--force` reset, invalid/unreadable config fallback without overwriting user bytes, `conversation_id` precedence (`--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`), persistent event bus (`await`/`ack`/`events`), `send`/`approve --await` combos, stall detection, and live Unix-socket watcher daemon `notify`/`--callback-cmd`/auto-exit flows.
 
 ## Externalized Agent Cluster Config
 
-`SKILL.md` is config-driven: before dispatching tasks, the main agent runs `subagent_ctl.py agents --json` and uses the live effective roster rather than hardcoded tables.
+`SKILL.md` is config-driven: before dispatching tasks, the main agent runs `subagent_ctl.py agents` and uses the live effective roster rather than hardcoded tables.
 
 - **Default Template**: `config/agents.default.json` (`version: 1`) defines `opencode`, `codex`, `claude-code`, `pi`, `deepseek-harness`, and `antigravity` with `enabled`, `prefix`, `role`, `avoid`, `cli`, `yolo_cli` (`codex`), `model_flag`, and `default_model`.
 - **User Config Path**: Defaults to `~/.rex-superagent/agents.json` (overridable via `REX_SUPERAGENT_CONFIG`, supports `~/`).
@@ -92,7 +92,7 @@ Single-block commands (`inspect`, `send`, `wait`, `watch`, `approve`, `stop <blo
 
 ### Managed Naming Rules
 
-Managed subagent labels follow `<Prefix> - <Topic>`, using prefixes from the active config (`agents --json`). Defaults:
+Managed subagent labels follow `<Prefix> - <Topic>`, using prefixes from the active config (`agents`). Defaults:
 
 - `claude-code` -> `CC`
 - `codex` -> `Cdx`
@@ -109,7 +109,7 @@ Every subcommand supports `--json` and `<subcommand> --help`.
 
 | Subcommand | Purpose | Key Flags & Defaults |
 | :--- | :--- | :--- |
-| `agents` | Return active merged agent cluster config | `--json` (`version`, `config_path`, `config_exists`, `agents`) |
+| `agents` | Return active merged agent cluster config (Markdown by default) | `--json` (`version`, `config_path`, `config_exists`, `agents`) |
 | `init-config` | Initialize user agent config without overwriting existing files | `--path <path>`, `--force` (reset to template), `--json` |
 | `list` | List managed subagents and status (`idle` / `busy` / `waiting_approval` / `error` / `exited`) | `--session`, `--cwd`, `--agent`, `--lines` (default 12), `--include-unmanaged`, `--include-antigravity`, `--include-self` |
 | `inspect <block_id>` | Inspect process tree, child PIDs, cwd, and tail output | `--session`, `--lines` (default 40) |

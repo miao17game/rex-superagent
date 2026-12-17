@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -85,6 +86,84 @@ def load_agent_specs() -> dict[str, dict[str, Any]]:
         return copy.deepcopy(DEFAULT_AGENT_SPECS)
 
 
+def _md_inline_code(value: str) -> str:
+    """Wrap text in CommonMark inline code, escaping embedded backticks safely."""
+    longest_run = max((len(m.group(0)) for m in re.finditer(r"`+", value)), default=0)
+    fence = "`" * (longest_run + 1)
+    if value.startswith("`") or value.endswith("`") or (longest_run and (value.startswith(" ") or value.endswith(" "))):
+        return f"{fence} {value} {fence}"
+    return f"{fence}{value}{fence}"
+
+
+def _md_escape_text(value: str) -> str:
+    """Normalize multi-line text for single-line Markdown bullets."""
+    return " ".join(value.splitlines()).strip()
+
+
+def _format_cli_parts(parts: list[str]) -> str:
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def format_agents_markdown(
+    config_path: str,
+    config_exists: bool,
+    specs: dict[str, dict[str, Any]],
+) -> str:
+    """Render effective agent routing configuration as clean, terminal-friendly Markdown."""
+    enabled_items = [(name, spec) for name, spec in specs.items() if spec.get("enabled")]
+    disabled_items = [(name, spec) for name, spec in specs.items() if not spec.get("enabled")]
+
+    config_state = "loaded" if config_exists else "missing; using bundled defaults"
+    lines: list[str] = [
+        "# Effective Agents",
+        "",
+        f"- **Config**: {_md_inline_code(config_path)} ({config_state})",
+        f"- **Summary**: {len(enabled_items)} enabled, {len(disabled_items)} disabled ({len(specs)} total)",
+    ]
+
+    standard_fields = {
+        "enabled",
+        "prefix",
+        "role",
+        "avoid",
+        "cli",
+        "yolo_cli",
+        "model_flag",
+        "default_model",
+    }
+
+    def append_section(title: str, items: list[tuple[str, dict[str, Any]]]) -> None:
+        lines.extend(["", f"## {title}"])
+        if not items:
+            lines.extend(["", "None."])
+            return
+        for agent, spec in items:
+            default_model = spec.get("default_model")
+            model_display = _md_inline_code(default_model) if default_model else "default"
+            cli_cmd = _format_cli_parts(spec["cli"])
+            prefix = _md_escape_text(str(spec["prefix"]))
+            lines.extend([
+                "",
+                f"### {_md_escape_text(agent)} (prefix: {prefix})",
+                f"- **Role**: {_md_escape_text(str(spec['role']))}",
+                f"- **Avoid**: {_md_escape_text(str(spec['avoid']))}",
+                f"- **Command**: {_md_inline_code(cli_cmd)}",
+                f"- **Model**: {model_display} (flag: {_md_inline_code(str(spec['model_flag']))})",
+            ])
+            yolo_cli = spec.get("yolo_cli")
+            if yolo_cli:
+                lines.append(f"- **YOLO**: {_md_inline_code(_format_cli_parts(yolo_cli))}")
+            extra = {k: v for k, v in spec.items() if k not in standard_fields}
+            if extra:
+                lines.append(f"- **Extra**: {_md_inline_code(json.dumps(extra, ensure_ascii=False))}")
+
+    append_section("Enabled Agents", enabled_items)
+    if disabled_items:
+        append_section("Disabled Agents", disabled_items)
+
+    return "\n".join(lines)
+
+
 def cmd_agents(args: argparse.Namespace) -> int:
     specs = load_agent_specs()
     config_path = agent_config_path()
@@ -97,11 +176,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"Config: {config_path} (exists={result['config_exists']})")
-        for agent, spec in specs.items():
-            print(f"\n{agent}: enabled={spec['enabled']}, prefix={spec['prefix']}, default_model={spec['default_model']}")
-            print(f"  role: {spec['role']}\n  avoid: {spec['avoid']}")
-            print(f"  spec: {json.dumps(spec, ensure_ascii=False)}")
+        print(format_agents_markdown(config_path, result["config_exists"], specs))
     return 0
 
 
@@ -2090,8 +2165,6 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 
 def shlex_quote(value: str) -> str:
     """Quote a shell argument safely."""
-    import shlex
-
     return shlex.quote(value)
 
 
@@ -4263,7 +4336,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Rex Superagent Subagent Controller.\n\n"
             "Agent routing config: $REX_SUPERAGENT_CONFIG or ~/.rex-superagent/agents.json.\n"
             "Missing/invalid user config falls back to the bundled config/agents.default.json.\n"
-            "Use agents --json before dispatch; init-config creates defaults without overwriting existing files.\n\n"
+            "Use agents before dispatch; init-config creates defaults without overwriting existing files.\n\n"
             "Rex CLI lookup order:\n"
             "  REX_BIN -> PATH -> macOS RexServer/Versions/{Current,*} -> ~/.local/bin -> system bin dirs\n\n"
             "Session resolution order (list/spawn/stop --all):\n"
@@ -4279,7 +4352,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Examples:\n"
-            "  subagent_ctl.py agents --json\n"
+            "  subagent_ctl.py agents\n"
             "  subagent_ctl.py init-config --json\n"
             "  subagent_ctl.py list --json\n"
             "  subagent_ctl.py temp-dir --cwd /path/to/repo --json\n"
@@ -4296,8 +4369,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_agents = sub.add_parser("agents", help="Show effective agent configuration and routing roles")
-    p_agents.add_argument("--json", action="store_true", help="Output JSON including config_path and config_exists")
+    p_agents = sub.add_parser("agents", help="Show effective agent configuration and routing roles (Markdown by default)")
+    p_agents.add_argument("--json", action="store_true", help="Output JSON including version, config_path, and config_exists")
     p_agents.set_defaults(func=cmd_agents)
 
     p_config = sub.add_parser("init-config", help="Initialize agent config; preserve existing files unless --force")

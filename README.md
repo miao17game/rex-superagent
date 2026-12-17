@@ -90,7 +90,7 @@ This repository is structured as a `pnpm` monorepo with five focused packages:
 
 ### 1. Config-Driven Specialist Routing
 
-Before dispatching work, the main agent queries `subagent_ctl.py agents --json` rather than relying on hardcoded prompts. Defaults live in [`agents.default.json`](packages/rex-superagent-skill/config/agents.default.json) and merge field-by-field with `~/.rex-superagent/agents.json` (or `$REX_SUPERAGENT_CONFIG`):
+Before dispatching work, the main agent queries `subagent_ctl.py agents` rather than relying on hardcoded prompts. Defaults live in [`agents.default.json`](packages/rex-superagent-skill/config/agents.default.json) and merge field-by-field with `~/.rex-superagent/agents.json` (or `$REX_SUPERAGENT_CONFIG`):
 
 | Agent | Prefix | Enabled | Default Specialty | Avoid |
 | :--- | :---: | :---: | :--- | :--- |
@@ -218,7 +218,7 @@ Default installation paths:
 CTL=~/.agents/skills/rex-superagent/scripts/subagent_ctl.py
 
 # Check live agent routing config & active managed subagents
-python3 "$CTL" agents --json
+python3 "$CTL" agents
 python3 "$CTL" list --json
 
 # Spawn a detached background subagent with Completion Contract (recommended for desktop UI hosts)

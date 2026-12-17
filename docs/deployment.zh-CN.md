@@ -110,7 +110,7 @@ node ./scripts/install.mjs --only=skill --force --reset-config
 
 ### 自定义 Agent 集群分工与模型配置
 
-`SKILL.md` 已改为配置驱动，主代理派发前以 `subagent_ctl.py agents --json` 为准。直接编辑 `~/.rex-superagent/agents.json` 即可按 Agent 维度做字段级覆盖（未写的字段自动继承技能内置的 `config/agents.default.json`）：
+`SKILL.md` 已改为配置驱动，主代理派发前以 `subagent_ctl.py agents` 为准。直接编辑 `~/.rex-superagent/agents.json` 即可按 Agent 维度做字段级覆盖（未写的字段自动继承技能内置的 `config/agents.default.json`）：
 
 ```json
 {
@@ -248,7 +248,7 @@ pnpm test
 
 ```sh
 python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py --help
-python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py agents --json
+python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py agents
 python3 ~/.agents/skills/rex-superagent/scripts/subagent_ctl.py list --json
 ```
 
