@@ -1248,6 +1248,9 @@ function applyHostContext(payload: HostContext | undefined) {
 
 function applyThemeChange(payload: HostThemePayload | undefined) {
   state.hostThemeManaged = true;
+  // The embed host injects a one-off inline background color on load; point it at the live
+  // theme variable instead so later light/dark switches repaint the root canvas too.
+  document.documentElement.style.backgroundColor = 'var(--rx-bg)';
   const scheme = payload?.scheme ?? payload?.themeType;
   if (scheme === 'light' || scheme === 'dark') {
     state.hostScheme = scheme;
@@ -1263,6 +1266,18 @@ window.__rexApplyHostContext = (hostPayload, themePayload) => {
   if (themePayload) applyThemeChange(themePayload);
   if (hostPayload) applyHostContext(hostPayload);
 };
+
+window.addEventListener('opencode:message', (event: Event) => {
+  const detail = (event as CustomEvent<{ type?: string; host?: HostContext | null; theme?: HostThemePayload | null; payload?: unknown } | null>).detail;
+  if (!detail || typeof detail !== 'object') return;
+  if (detail.type === 'rex-sync') {
+    window.__rexApplyHostContext?.(detail.host ?? null, detail.theme ?? null);
+  } else if (detail.type === 'theme-change') {
+    applyThemeChange(detail.payload as HostThemePayload | undefined);
+  } else if (detail.type === 'rex-host-context') {
+    applyHostContext(detail.payload as HostContext | undefined);
+  }
+});
 
 window.addEventListener('message', (event: MessageEvent<HostMessage | null>) => {
   if (event.data?.type === 'theme-change') {

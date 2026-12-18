@@ -9,7 +9,7 @@ This is a `pnpm` monorepo (`Node >= 20`, `pnpm >= 9`, `Python >= 3.7` stdlib onl
 - `packages/rex-superagent-skill` — Configuration-driven skill (`SKILL.md`), default agent cluster template (`config/agents.default.json`), and zero-dependency Python CLI controller (`scripts/subagent_ctl.py`).
 - `packages/rex-superagent-board` — Shared board engine: HTTP/API backend (`src/backend.ts`), Rex Unix-socket RPC client (`src/rex_rpc.ts`), and `ghostty-web` browser UI (`src/web/app.ts`, `web/index.html`, `web/styles.css`).
 - `packages/rex-superagent-ui-antigravity` — Self-contained Antigravity Sidecar plugin (`src/main.ts` -> `sidecars/rex_board/main.mjs`, `plugin.json`, `rules/AGENTS.md`).
-- `packages/rex-superagent-ui-opencode` — OpenCode Desktop V2 plugin (`src/server.ts`, `src/rpc.ts`, `src/gui.tsx`, `src/gui/*` -> `dist/`).
+- `packages/rex-superagent-ui-opencode` — OpenCode Desktop V2 plugin (`src/server.ts`, `src/rpc.ts`, `src/gui/init.ts` -> `dist/{server.js,rpc.js,plugin.toml,init.js}`).
 - `packages/rex-superagent-ui-dsh` — DeepSeek Harness Desktop plugin (`src/index.ts`, `src/client.ts`, `src/board-server.ts`, `src/host-integration.ts` -> `dist/`).
 
 Dependency direction: `rex-superagent-board` is the single shared UI/backend source consumed by all three host plugins (`ui-antigravity`, `ui-opencode`, `ui-dsh`). Do not duplicate board logic inside host packages.
@@ -60,7 +60,7 @@ When modifying build scripts, package exports, or `.gitignore` rules, verify fro
 Use the root installer to deploy locally (`pnpm install:local` for copy mode, `pnpm install:link` for symlink dev mode; pass `-- --force` to overwrite existing installations):
 
 - **Antigravity**: copied/linked to `~/.gemini/config/plugins/rex-superagent-ui` (directory name must remain `rex-superagent-ui` for `sidecar://rex-superagent-ui/rex_board/`).
-- **OpenCode Desktop**: built and copied/linked (`package.json` + `dist/`) to `~/.config/opencode/plugins/rex-superagent-ui`.
+- **OpenCode Desktop**: built and copied/linked (`dist/{server.js,rpc.js,plugin.toml,init.js}`) to `~/.config/opencode/plugins/rex-superagent-ui`.
 - **DeepSeek Harness Desktop (DSH)**: DSH manages its own profile (`~/.dsh/profiles/<profile>/package.json`). `scripts/install.mjs` only builds `dist/` and syncs `vendor/` inside `packages/rex-superagent-ui-dsh` and must never mutate `~/.dsh/profiles/*`.
 - **User Agent Config**: `~/.rex-superagent/agents.json` is user-owned. Never overwrite or delete it unless `--reset-config` is explicitly requested.
 

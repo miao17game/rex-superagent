@@ -59,29 +59,38 @@ export const WEB_ASSETS: Record<string, EmbeddedAsset> = ${JSON.stringify(record
   log(`generated ${path.relative(PKG_ROOT, outPath)} (${Object.keys(records).length} routes)`);
 }
 
+function renderGuiManifest(version) {
+  return [
+    'id = "rex-superagent-ui"',
+    'name = "Rex Subagents"',
+    `version = ${JSON.stringify(version)}`,
+    'contract = "1.20"',
+    'description = "Live terminal board and composer status for rex-superagent CLI subagents."',
+    'entry = "init.js"',
+    'capabilities = ["embeds", "server-write"]',
+    '',
+  ].join('\n');
+}
+
 async function buildGui(isQuiet = quietArg) {
   const log = createLog(isQuiet);
-  const { build } = await import('vite');
-  const { gui } = await import('@opencode/plugin/gui/vite');
+  const esbuild = await import('esbuild');
+  const pkgJson = JSON.parse(await readFile(path.join(PKG_ROOT, 'package.json'), 'utf8'));
 
-  await build({
-    root: PKG_ROOT,
+  await mkdir(DIST_DIR, { recursive: true });
+  await esbuild.build({
+    entryPoints: [path.join(PKG_ROOT, 'src', 'gui', 'init.ts')],
+    outfile: path.join(DIST_DIR, 'init.js'),
+    bundle: true,
+    format: 'cjs',
+    platform: 'neutral',
+    target: 'es2022',
+    mainFields: ['main', 'module'],
+    external: ['@opencode/plugin', '@opencode/ui', '@rune/ui', '@rune/signal'],
     logLevel: isQuiet ? 'silent' : 'info',
-    plugins: [
-      gui({
-        entry: path.join(PKG_ROOT, 'src', 'gui.tsx'),
-        outFile: path.join(DIST_DIR, 'gui-experimental.cjs'),
-      }),
-    ],
-    build: {
-      minify: false,
-      sourcemap: false,
-      rollupOptions: {
-        external: ['sidecar_sdk'],
-      },
-    },
   });
-  log('built dist/gui-experimental.cjs');
+  await writeFile(path.join(DIST_DIR, 'plugin.toml'), renderGuiManifest(pkgJson.version), 'utf8');
+  log('built dist/plugin.toml & dist/init.js');
 }
 
 async function buildServerAndRpc(isQuiet = quietArg) {

@@ -1,5 +1,13 @@
+import { existsSync } from "node:fs";
+import type { Server } from "node:http";
+import path from "node:path";
 import { Plugin } from "@opencode/plugin";
-import { createBackend } from "@bigmogician/rex-superagent-board/backend";
+import {
+  createBackend,
+  startStandaloneServer,
+  type BoardBackend,
+} from "@bigmogician/rex-superagent-board/backend";
+import { WEB_ASSETS } from "./generated/web-assets.ts";
 import { RexSubagentsRpc } from "./rpc.ts";
 
 const SYSTEM_TAG = "rex-superagent-ui-integration";
@@ -139,11 +147,119 @@ export function injectConversationEnv(
   return true;
 }
 
+export function buildBoardUrl(baseUrl: string, route?: string, locale?: string): string {
+  const normalizedRoute = route && route.startsWith("/") ? route : "/";
+  const url = new URL(`${baseUrl}${normalizedRoute}`);
+  const trimmedLocale = typeof locale === "string" ? locale.trim() : "";
+  if (trimmedLocale) {
+    url.searchParams.set("hostLocale", trimmedLocale);
+  }
+  return url.toString();
+}
+
+export function resolveHostFontDir(execPath = process.execPath): string | null {
+  try {
+    const execDir = path.dirname(execPath);
+    const candidates = [
+      path.join(execDir, "fonts"),
+      path.join(path.dirname(execDir), "Resources", "fonts"),
+      path.join(path.dirname(execDir), "resources", "fonts"),
+    ];
+    for (const dir of candidates) {
+      if (existsSync(path.join(dir, "OpenMono-Regular.ttf")) && existsSync(path.join(dir, "InterVariable.ttf"))) {
+        return dir;
+      }
+    }
+  } catch {
+    // ignore inaccessible host paths
+  }
+  return null;
+}
+
+function decodeWebAssets(): Map<string, { body: string | Buffer; contentType: string }> {
+  const map = new Map<string, { body: string | Buffer; contentType: string }>();
+  for (const [pathname, asset] of Object.entries(WEB_ASSETS)) {
+    const buf = Buffer.from(asset.base64, "base64");
+    const body = asset.encoding === "binary" ? buf : buf.toString("utf8");
+    map.set(pathname, { body, contentType: asset.contentType });
+  }
+  return map;
+}
+
+interface SharedBoardHost {
+  readonly backend: BoardBackend;
+  readonly server: Server;
+  readonly port: number;
+  readonly baseUrl: string;
+}
+
+interface SharedBoardHostState {
+  promise: Promise<SharedBoardHost> | null;
+  activeSetups: number;
+}
+
+const SHARED_BOARD_HOST_KEY = Symbol.for("rex-superagent-ui.board-host.v2");
+
+function sharedBoardState(): SharedBoardHostState {
+  const holder = globalThis as unknown as Record<symbol, SharedBoardHostState | undefined>;
+  let state = holder[SHARED_BOARD_HOST_KEY];
+  if (!state) {
+    state = { promise: null, activeSetups: 0 };
+    holder[SHARED_BOARD_HOST_KEY] = state;
+  }
+  return state;
+}
+
+function getOrStartSharedBoardHost(): Promise<SharedBoardHost> {
+  const state = sharedBoardState();
+  if (!state.promise) {
+    state.promise = (async () => {
+      const staticAssets = decodeWebAssets();
+      const backend = await createBackend({
+        rexBin: undefined,
+        staticAssets,
+        fontDir: resolveHostFontDir,
+      });
+      const server = await startStandaloneServer({ port: 0, backend });
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      if (!port) {
+        server.close();
+        backend.close?.();
+        throw new Error("Failed to bind loopback port for rex-superagent board server");
+      }
+      return {
+        backend,
+        server,
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+      };
+    })().catch((err) => {
+      state.promise = null;
+      throw err;
+    });
+  }
+  return state.promise;
+}
+
+async function stopSharedBoardHost(): Promise<void> {
+  const state = sharedBoardState();
+  const current = state.promise;
+  state.promise = null;
+  if (!current) return;
+  const host = await current.catch(() => null);
+  if (!host) return;
+  host.server.closeIdleConnections?.();
+  await new Promise<void>((resolve) => host.server.close(() => resolve()));
+  host.backend.close?.();
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
-    let backendPromise: ReturnType<typeof createBackend> | null = null;
-    const getBackend = () => (backendPromise ??= createBackend({ rexBin: undefined }));
+    const boardState = sharedBoardState();
+    boardState.activeSetups += 1;
+    let disposed = false;
     const desktopRegistry = createDesktopSessionRegistry();
 
     const regContext = await ctx.session.hook("context", async (input) => {
@@ -164,14 +280,46 @@ export default Plugin.define({
         return { ok: true, activeCount };
       },
 
+      async boardEndpoint(input) {
+        try {
+          const host = await getOrStartSharedBoardHost();
+          let rexAvailable = false;
+          try {
+            const healthRes = await host.backend.handle("GET", "/api/health");
+            const health = JSON.parse(String(healthRes.body || "{}")) as { rexAvailable?: boolean };
+            rexAvailable = Boolean(health.rexAvailable);
+          } catch {
+            rexAvailable = false;
+          }
+          return {
+            ok: true,
+            port: host.port,
+            baseUrl: host.baseUrl,
+            url: buildBoardUrl(host.baseUrl, input.route, input.locale),
+            rexAvailable,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            port: 0,
+            baseUrl: "",
+            url: "",
+            rexAvailable: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
+
       async boardSummary(input) {
         try {
-          const backend = await getBackend();
-          const res = await backend.handle("GET", "/api/board", {
+          const host = await getOrStartSharedBoardHost();
+          const res = await host.backend.handle("GET", "/api/board", {
             scope: input.scope ?? "conv",
             conversationId: input.conversationId ?? "",
           });
           const data = JSON.parse(String(res.body || "{}")) as {
+            etag?: string;
+            rexAvailable?: boolean;
             counts?: { conv?: number; managed?: number; all?: number };
             agents?: Array<Record<string, unknown>>;
             conversationId?: string;
@@ -190,10 +338,14 @@ export default Plugin.define({
                 alive: Boolean(a.alive),
                 managed: Boolean(a.managed),
                 conversationId: String(a.conversationId ?? ""),
+                doneDetected: Boolean(a.doneDetected),
+                snapshotAvailable: Boolean(a.snapshotAvailable),
               }))
             : [];
           return {
             ok: true,
+            rexAvailable: data.rexAvailable !== false,
+            etag: String(data.etag ?? ""),
             conversationId: String(data.conversationId ?? input.conversationId ?? ""),
             counts: {
               conv: Number(data.counts?.conv) || 0,
@@ -205,6 +357,8 @@ export default Plugin.define({
         } catch {
           return {
             ok: false,
+            rexAvailable: false,
+            etag: "",
             conversationId: input.conversationId ?? "",
             counts: { conv: 0, managed: 0, all: 0 },
             agents: [],
@@ -214,11 +368,13 @@ export default Plugin.define({
     });
 
     return async () => {
+      if (disposed) return;
+      disposed = true;
       desktopRegistry.clear();
       await Promise.allSettled([regContext.dispose(), regShell.dispose(), regRpc.dispose()]);
-      if (backendPromise) {
-        const b = await backendPromise.catch(() => null);
-        b?.close?.();
+      boardState.activeSetups = Math.max(0, boardState.activeSetups - 1);
+      if (boardState.activeSetups === 0) {
+        await stopSharedBoardHost();
       }
     };
   },

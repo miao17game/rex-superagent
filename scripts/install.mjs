@@ -21,7 +21,7 @@ const execFileAsync = promisify(execFile);
 const SKILL_NAME = 'rex-superagent';
 const UI_NAME = 'rex-superagent-ui';
 const UI_ENTRIES = ['plugin.json', 'assets', 'rules', 'sidecars'];
-const OPENCODE_UI_ENTRIES = ['package.json', 'dist'];
+const OPENCODE_UI_DIST_ENTRIES = ['server.js', 'rpc.js', 'plugin.toml', 'init.js'];
 const COPY_EXCLUDES = new Set(['node_modules', 'tests', '.tmp', '.temp', '.git', '.DS_Store', 'package-lock.json']);
 
 const HELP = `Usage: node scripts/install.mjs [options]
@@ -203,7 +203,7 @@ async function ensureAntigravityBuild(options) {
 
 async function ensureOpenCodeBuild(options) {
   if (options.dryRun) {
-    plan(options, 'Will build OpenCode plugin bundles dist/server.js, dist/rpc.js, dist/gui-experimental.cjs');
+    plan(options, 'Will build OpenCode plugin bundles dist/server.js, dist/rpc.js, dist/plugin.toml, dist/init.js');
     return;
   }
   await buildOpenCodePlugin({ quiet: true });
@@ -273,11 +273,11 @@ async function copyUi(options, target) {
 }
 
 async function copyOpenCodeUi(options, target) {
-  plan(options, `Copy OpenCode plugin ${path.relative(REPO_ROOT, OPENCODE_UI_SOURCE)} -> ${target} (package.json and dist/)`);
+  plan(options, `Copy OpenCode plugin ${path.relative(REPO_ROOT, path.join(OPENCODE_UI_SOURCE, 'dist'))} -> ${target} (${OPENCODE_UI_DIST_ENTRIES.join(', ')})`);
   if (options.dryRun) return;
   await mkdir(target, { recursive: true });
-  for (const entry of OPENCODE_UI_ENTRIES) {
-    await cp(path.join(OPENCODE_UI_SOURCE, entry), path.join(target, entry), { recursive: true });
+  for (const entry of OPENCODE_UI_DIST_ENTRIES) {
+    await cp(path.join(OPENCODE_UI_SOURCE, 'dist', entry), path.join(target, entry), { recursive: true });
   }
 }
 
@@ -315,14 +315,15 @@ async function installUi(options, target) {
 }
 
 async function installOpenCodeUi(options, target) {
+  const distSource = path.join(OPENCODE_UI_SOURCE, 'dist');
   if (options.mode === 'link') {
-    const prepared = await prepareTarget(options, 'OpenCode plugin', target, OPENCODE_UI_SOURCE, 'link');
+    const prepared = await prepareTarget(options, 'OpenCode plugin', target, distSource, 'link');
     if (prepared.action === 'skip') return;
     if (prepared.action !== 'create' && !options.dryRun) await removeTarget(target);
-    await linkPackage(options, 'OpenCode plugin', target, OPENCODE_UI_SOURCE);
+    await linkPackage(options, 'OpenCode plugin', target, distSource);
     return;
   }
-  const prepared = await prepareTarget(options, 'OpenCode plugin', target, OPENCODE_UI_SOURCE, 'copy');
+  const prepared = await prepareTarget(options, 'OpenCode plugin', target, distSource, 'copy');
   if (prepared.action === 'replace' && !options.dryRun) await removeTarget(target);
   await copyOpenCodeUi(options, target);
 }

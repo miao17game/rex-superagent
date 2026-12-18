@@ -252,6 +252,41 @@ async function runTests() {
     );
   });
 
+  await test('Host font directory injects @font-face and serves allowlisted font files', async () => {
+    const plain = await createBackend({ rexBin: null, conversationId: 'empty-conv', loadRegistry: async () => ({ blocks: {} }) });
+    await withServer(plain, async base => {
+      const css = await fetch(`${base}/styles.css`).then(r => r.text());
+      assert.doesNotMatch(css, /@font-face/);
+    });
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'rex-host-fonts-'));
+    try {
+      await writeFile(path.join(dir, 'OpenMono-Regular.ttf'), Buffer.from('openmono-bytes'));
+      await writeFile(path.join(dir, 'InterVariable.ttf'), Buffer.from('inter-bytes'));
+      const backend = await createBackend({
+        rexBin: null,
+        conversationId: 'empty-conv',
+        loadRegistry: async () => ({ blocks: {} }),
+        fontDir: dir,
+      });
+      await withServer(backend, async base => {
+        const css = await fetch(`${base}/styles.css`).then(r => r.text());
+        assert.match(css, /@font-face \{ font-family: "Inter"; src: url\("\/fonts\/InterVariable\.ttf"\)/);
+        assert.match(css, /@font-face \{ font-family: "OpenMono"; src: url\("\/fonts\/OpenMono-Regular\.ttf"\)/);
+        assert.doesNotMatch(css, /OpenMono-Bold/);
+        const regular = await fetch(`${base}/fonts/OpenMono-Regular.ttf`);
+        assert.equal(regular.status, 200);
+        assert.equal(regular.headers.get('content-type'), 'font/ttf');
+        assert.equal(Buffer.from(await regular.arrayBuffer()).toString(), 'openmono-bytes');
+        const missing = await fetch(`${base}/fonts/OpenMono-Bold.ttf`);
+        assert.equal(missing.status, 404);
+        const traversal = await fetch(`${base}/fonts/..%2Fsecret.txt`);
+        assert.equal(traversal.status, 404);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   await test('Rex override validation and empty HTTP board/etag', async () => {
     const previous = process.env.REX_BIN;
     try {

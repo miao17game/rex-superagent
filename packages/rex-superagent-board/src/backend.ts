@@ -48,6 +48,7 @@ export interface BackendOptions {
   rpc?: BackendRpc | null;
   webDir?: string;
   vendorDir?: string;
+  fontDir?: string | (() => string | null | undefined);
   staticAssets?: Map<string, StaticAsset> | Record<string, StaticAsset>;
 }
 
@@ -606,7 +607,7 @@ async function persistHostThemeSnapshot(themePath: string, { host = '', conversa
   return true;
 }
 
-export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, staticAssets }: BackendOptions = {}): Promise<BoardBackend> {
+export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, fontDir, staticAssets }: BackendOptions = {}): Promise<BoardBackend> {
   const resolvedThemePath = themePath !== undefined ? themePath : (execute === executeFile ? THEME_CACHE_PATH : null);
   let themeWriteChain: Promise<void | boolean> = Promise.resolve();
   const saveHostTheme = (entry: HostThemeEntry) => {
@@ -1202,6 +1203,40 @@ export async function createBackend({ conversationId, getConversationId = () => 
     '/vendor/ghostty-vt.wasm': [resolveAssetDir, 'ghostty-vt.wasm', 'application/wasm'],
   };
 
+  const resolveFontDir = () => {
+    const dir = typeof fontDir === 'function' ? fontDir() : fontDir;
+    return dir && existsSync(dir) ? dir : null;
+  };
+
+  const hostFontRoutes: Record<string, string> = {
+    '/fonts/InterVariable.ttf': 'font/ttf',
+    '/fonts/OpenMono-Regular.ttf': 'font/ttf',
+    '/fonts/OpenMono-Bold.ttf': 'font/ttf',
+    '/fonts/OpenMono-Italic.ttf': 'font/ttf',
+  };
+
+  let cachedFontCss: { dir: string; css: string } | null = null;
+  function hostFontCss(): string {
+    const dir = resolveFontDir();
+    if (!dir) return '';
+    if (cachedFontCss?.dir === dir) return cachedFontCss.css;
+    const has = (file: string) => existsSync(path.join(dir, file));
+    const face = (family: string, file: string, descriptors: string) =>
+      has(file)
+        ? `@font-face { font-family: "${family}"; src: url("/fonts/${file}") format("truetype"); ${descriptors}; font-display: block; }`
+        : '';
+    const css = [
+      face('Inter', 'InterVariable.ttf', 'font-weight: 100 900; font-style: normal'),
+      face('OpenMono', 'OpenMono-Regular.ttf', 'font-weight: 400; font-style: normal'),
+      face('OpenMono', 'OpenMono-Bold.ttf', 'font-weight: 700; font-style: normal'),
+      face('OpenMono', 'OpenMono-Italic.ttf', 'font-weight: 400; font-style: italic'),
+    ]
+      .filter(Boolean)
+      .join('\n');
+    cachedFontCss = { dir, css };
+    return css;
+  }
+
   function readInMemoryAsset(pathname: string, filename: string) {
     if (!staticAssets) return undefined;
     const lookup = (key: string) => (staticAssets instanceof Map ? staticAssets.get(key) : Object.hasOwn(staticAssets, key) ? staticAssets[key] : undefined);
@@ -1221,6 +1256,16 @@ export async function createBackend({ conversationId, getConversationId = () => 
     try {
       if (method === 'GET' && pathname === '/preload.js') {
         response = { status: 200, contentType: 'application/javascript; charset=utf-8', body: '' };
+      } else if (method === 'GET' && Object.hasOwn(hostFontRoutes, pathname)) {
+        const dir = resolveFontDir();
+        if (!dir) throw new HttpError(404, 'Not Found');
+        try {
+          const filename = pathname.slice('/fonts/'.length);
+          response = { status: 200, contentType: hostFontRoutes[pathname], body: await readFile(path.join(dir, filename)) };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404, 'Not Found');
+          throw error;
+        }
       } else if (Object.hasOwn(routes, pathname)) {
         if (method !== 'GET') throw new HttpError(405, 'Method Not Allowed');
         const [baseDir, filename, contentType] = routes[pathname];
@@ -1240,6 +1285,10 @@ export async function createBackend({ conversationId, getConversationId = () => 
               ? { status: 200, contentType, body: '<!doctype html><html><head><meta charset="utf-8"><title>Rex Subagents</title></head><body><h1>Rex Subagents</h1><p>The board UI is not installed yet. The backend is ready at /api/health.</p></body></html>' }
               : { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Static resource is not installed yet.' };
           }
+        }
+        if (filename === 'styles.css' && typeof response.body === 'string') {
+          const fontCss = hostFontCss();
+          if (fontCss) response = { ...response, body: `${fontCss}\n${response.body}` };
         }
         if (filename === 'index.html' && typeof response.body === 'string') {
           const hostLocale = await currentHostLocale();

@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "types": [],
+    "paths": {
+      "@opencode/plugin": ["./node_modules/@opencode/plugin/gui-experimental/types/plugin.d.ts"],
+      "@opencode/ui": ["./node_modules/@opencode/plugin/gui-experimental/types/ui.d.ts"],
+      "@rune/ui": ["./node_modules/@opencode/plugin/gui-experimental/types/ui.d.ts"]
+    }
+  },
+  "files": ["./node_modules/@opencode/plugin/gui-experimental/opencode.d.ts"],
+  "include": ["src/gui/**/*.ts"]
+}

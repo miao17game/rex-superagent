@@ -78,7 +78,7 @@ This repository is structured as a `pnpm` monorepo with five focused packages:
 | [`packages/rex-superagent-ui-opencode`](packages/rex-superagent-ui-opencode/package.json) | **OpenCode Desktop V2 Plugin** — Embedded desktop side panel, status pills, and session hooks | `@opencode/plugin`, SolidJS, Electron `WebContentsView`, `ComposerPill`, `Command`, `LinkHandler` |
 | [`packages/rex-superagent-ui-dsh`](packages/rex-superagent-ui-dsh/README.md) | **DeepSeek Harness Desktop Plugin** — Status pill, `/rex-board` command, shortcut, prompt injection, and a dedicated right-sidebar board tab | DSH bundle (Host + Client), dedicated loopback board server, `client.js`, `sync-vendor.mjs` |
 
-> **Self-contained deployment**: When installed via `pnpm install:local`, the skill runs on pure Python 3 stdlib, the Antigravity plugin bundles `ghostty-web` vendor assets without needing `node_modules`, and the OpenCode plugin compiles into `dist/server.js`, `dist/rpc.js`, and `dist/gui-experimental.cjs`. The DSH plugin is installed as a local directory through DSH Desktop's **Plugins > Add plugin**, with its `vendor/` assets synced by `pnpm build` (or `pnpm install:local`).
+> **Self-contained deployment**: When installed via `pnpm install:local`, the skill runs on pure Python 3 stdlib, the Antigravity plugin bundles `ghostty-web` vendor assets without needing `node_modules`, and the OpenCode plugin compiles into `dist/server.js`, `dist/rpc.js`, `dist/plugin.toml`, and `dist/init.js`. The DSH plugin is installed as a local directory through DSH Desktop's **Plugins > Add plugin**, with its `vendor/` assets synced by `pnpm build` (or `pnpm install:local`).
 
 ---
 

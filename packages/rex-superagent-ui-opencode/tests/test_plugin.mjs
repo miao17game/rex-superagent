@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,32 +9,88 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(TEST_DIR, '..');
 const DIST_DIR = path.join(PKG_ROOT, 'dist');
-const require = createRequire(import.meta.url);
 
-function createInertProxy(name) {
-  const proxy = new Proxy(function () {}, {
-    get: (_target, prop) => {
-      if (prop === 'then') return undefined;
-      if (prop === Symbol.toPrimitive || prop === 'toString') return () => `[inert ${name}]`;
-      if (prop === Symbol.hasInstance) return () => false;
-      return proxy;
+function createSignalMock() {
+  const listeners = new Set();
+  let version = 0;
+  return {
+    Connect(cb) {
+      listeners.add(cb);
+      return {
+        Connected: true,
+        Disconnect() {
+          listeners.delete(cb);
+        },
+      };
     },
-    set: () => true,
-    defineProperty: () => true,
-    deleteProperty: () => true,
-    apply: () => proxy,
-    construct: () => proxy,
-  });
-  return proxy;
+    Once(cb) {
+      const wrapped = (...args) => {
+        listeners.delete(wrapped);
+        cb(...args);
+      };
+      listeners.add(wrapped);
+      return {
+        Connected: true,
+        Disconnect() {
+          listeners.delete(wrapped);
+        },
+      };
+    },
+    Wait() {
+      return new Promise((resolve) => {
+        this.Once((...args) => resolve(args.length <= 1 ? args[0] : args));
+      });
+    },
+    Fire(...args) {
+      version += 1;
+      for (const cb of [...listeners]) cb(...args);
+    },
+    Version() {
+      return version;
+    },
+  };
 }
 
-async function testBuildArtifactsExist() {
-  for (const rel of ['server.js', 'rpc.js', 'gui-experimental.cjs']) {
+function createFakeUi() {
+  const node = (type, props, children) => ({ __type: type, props, children });
+  return {
+    col: (props, children) => node('col', props, children),
+    row: (props, children) => node('row', props, children),
+    box: (props, children) => node('box', props, children),
+    text: (content, props) => node('text', { content, ...props }),
+    icon: (name, props) => node('icon', { name, ...props }),
+    button: (props) => node('button', props),
+    loader: (props) => node('loader', props),
+    embed: (props) => node('embed', props),
+    hex: (c) => c,
+  };
+}
+
+async function testBuildArtifactsAndManifest() {
+  for (const rel of ['server.js', 'rpc.js', 'plugin.toml', 'init.js']) {
     const target = path.join(DIST_DIR, rel);
     assert.equal(existsSync(target), true, `missing dist/${rel}`);
     const info = await stat(target);
     assert.ok(info.size > 0, `empty dist/${rel}`);
   }
+
+  const pkgJson = JSON.parse(await readFile(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkgJson.exports['./gui-experimental'], './dist/plugin.toml');
+
+  const manifest = await readFile(path.join(DIST_DIR, 'plugin.toml'), 'utf8');
+  assert.match(manifest, /^id = "rex-superagent-ui"$/m);
+  assert.match(manifest, /^name = "Rex Subagents"$/m);
+  assert.match(manifest, new RegExp(`^version = "${pkgJson.version.replace(/\./g, '\\.')}"$`, 'm'));
+  assert.match(manifest, /^contract = "1\.\d+"$/m);
+  assert.match(manifest, /^entry = "init\.js"$/m);
+  assert.match(manifest, /"embeds"/);
+  assert.match(manifest, /"server-write"/);
+
+  const guiCode = await readFile(path.join(DIST_DIR, 'init.js'), 'utf8');
+  assert.match(guiCode, /require\(["']@opencode\/plugin["']\)/);
+  assert.match(guiCode, /require\(["']@opencode\/ui["']\)/);
+  assert.doesNotMatch(guiCode, /require\(["']electron["']\)/);
+  assert.doesNotMatch(guiCode, /require\(["']node:/);
 }
 
 async function testServerAndRpcBundleExportsAndHooks() {
@@ -45,6 +100,8 @@ async function testServerAndRpcBundleExportsAndHooks() {
     injectConversationEnv,
     createDesktopSessionRegistry,
     isDesktopSession,
+    buildBoardUrl,
+    resolveHostFontDir,
   } = serverMod;
 
   // 1) context guide injection & idempotency
@@ -69,7 +126,27 @@ async function testServerAndRpcBundleExportsAndHooks() {
   assert.equal(injectConversationEnv(explicit), false);
   assert.equal(explicit.env.REX_SUPERAGENT_CONVERSATION_ID, 'explicit_id');
 
-  // 3) desktop session registry: dedup, multi-window isolation, empty unregister, TTL expiry
+  // 3) buildBoardUrl helper + host font directory resolution beside the desktop CLI binary
+  assert.equal(buildBoardUrl('http://127.0.0.1:4321', '', 'zh-CN'), 'http://127.0.0.1:4321/?hostLocale=zh-CN');
+  assert.equal(buildBoardUrl('http://127.0.0.1:4321', '/full', 'en'), 'http://127.0.0.1:4321/full?hostLocale=en');
+  assert.equal(buildBoardUrl('http://127.0.0.1:4321', '/'), 'http://127.0.0.1:4321/');
+  const fakeRoot = await mkdtemp(path.join(os.tmpdir(), 'rex-font-root-'));
+  try {
+    const resourcesDir = path.join(fakeRoot, 'Contents', 'Resources');
+    const fontsDir = path.join(resourcesDir, 'fonts');
+    const fs = await import('node:fs/promises');
+    await fs.mkdir(fontsDir, { recursive: true });
+    await fs.writeFile(path.join(fontsDir, 'OpenMono-Regular.ttf'), 'mono');
+    await fs.writeFile(path.join(fontsDir, 'InterVariable.ttf'), 'ui');
+    assert.equal(resolveHostFontDir(path.join(fakeRoot, 'Contents', 'MacOS', 'OpenCode')), fontsDir);
+    assert.equal(resolveHostFontDir(path.join(resourcesDir, 'opencode-cli')), fontsDir);
+    await fs.rm(path.join(fontsDir, 'InterVariable.ttf'));
+    assert.equal(resolveHostFontDir(path.join(resourcesDir, 'opencode-cli')), null);
+  } finally {
+    await rm(fakeRoot, { recursive: true, force: true });
+  }
+
+  // 4) desktop session registry: dedup, multi-window isolation, empty unregister, TTL expiry
   const reg = createDesktopSessionRegistry(45_000);
   assert.equal(reg.has('ses_a', 1_000), false);
   assert.equal(reg.sync('win-1', ['ses_a', 'ses_a', ' ', 'ses_b'], 10_000, 1_000), 2);
@@ -77,19 +154,17 @@ async function testServerAndRpcBundleExportsAndHooks() {
   assert.equal(reg.has('ses_b', 1_000), true);
   assert.equal(reg.has('ses_tui', 1_000), false);
 
-  // second window coexists with first window and shares ses_b
   assert.equal(reg.sync('win-2', ['ses_b', 'ses_c'], 20_000, 2_000), 3);
   assert.equal(reg.sync('win-1', [], 10_000, 3_000), 2);
   assert.equal(reg.has('ses_a', 3_000), false);
   assert.equal(reg.has('ses_b', 3_000), true);
   assert.equal(reg.has('ses_c', 3_000), true);
 
-  // TTL expires win-2 at t = 22_000
   assert.equal(reg.has('ses_b', 21_999), true);
   assert.equal(reg.has('ses_b', 22_000), false);
   assert.equal(reg.has('ses_c', 22_000), false);
 
-  // 4) isDesktopSession: direct hit, parentID chain inheritance, cycle protection, TUI miss
+  // 5) isDesktopSession: direct hit, parentID chain inheritance, cycle protection, TUI miss
   reg.sync('win-1', ['ses_root'], 30_000, 10_000);
   const sessionsMap = new Map([
     ['ses_root', {}],
@@ -100,7 +175,7 @@ async function testServerAndRpcBundleExportsAndHooks() {
     ['ses_cycle_a', { parentID: 'ses_cycle_b' }],
     ['ses_cycle_b', { parentID: 'ses_cycle_a' }],
   ]);
-  const getSession = async id => sessionsMap.get(id);
+  const getSession = async (id) => sessionsMap.get(id);
   assert.equal(await isDesktopSession('ses_root', reg, getSession, 10_000), true);
   assert.equal(await isDesktopSession('ses_child', reg, getSession, 10_000), true);
   assert.equal(await isDesktopSession('ses_grandchild', reg, getSession, 10_000), true);
@@ -109,31 +184,39 @@ async function testServerAndRpcBundleExportsAndHooks() {
   assert.equal(await isDesktopSession('ses_cycle_a', reg, getSession, 10_000), false);
   assert.equal(await isDesktopSession('', reg, getSession, 10_000), false);
 
-  // 5) end-to-end server plugin setup: TUI skips injection, Desktop + child inject, unregister stops injection
+  // 6) end-to-end server plugin setup: TUI skips injection, Desktop + child inject, unregister stops injection,
+  //    plus boardEndpoint serves all in-memory static assets on loopback
   const serverPlugin = serverMod.default;
   let contextHook = null;
   let rpcHandlers = null;
-  const cleanup = await serverPlugin.setup({
-    session: {
-      hook: async (name, fn) => {
-        if (name === 'context') contextHook = fn;
-        return { dispose: async () => {} };
-      },
-      get: async ({ sessionID }) => sessionsMap.get(sessionID),
-    },
-    shell: {
-      hook: async () => ({ dispose: async () => {} }),
-    },
-    rpc: {
-      register: async (_def, handlers) => {
-        rpcHandlers = handlers;
-        return { dispose: async () => {} };
-      },
-    },
-  });
+  const prevCwd = process.cwd();
+  const emptyDir = await mkdtemp(path.join(os.tmpdir(), 'rex-opencode-server-'));
+  let cleanup;
   try {
+    process.chdir(emptyDir);
+    cleanup = await serverPlugin.setup({
+      session: {
+        hook: async (name, fn) => {
+          if (name === 'context') contextHook = fn;
+          return { dispose: async () => {} };
+        },
+        get: async ({ sessionID }) => sessionsMap.get(sessionID),
+      },
+      shell: {
+        hook: async () => ({ dispose: async () => {} }),
+      },
+      rpc: {
+        register: async (_def, handlers) => {
+          rpcHandlers = handlers;
+          return { dispose: async () => {} };
+        },
+      },
+    });
+
     assert.equal(typeof contextHook, 'function');
     assert.equal(typeof rpcHandlers?.syncDesktopSessions, 'function');
+    assert.equal(typeof rpcHandlers?.boardEndpoint, 'function');
+    assert.equal(typeof rpcHandlers?.boardSummary, 'function');
 
     // Before Desktop registration, no session gets --detached
     const tuiSys = [];
@@ -178,220 +261,14 @@ async function testServerAndRpcBundleExportsAndHooks() {
     const afterClearSys = [];
     await contextHook({ sessionID: 'ses_root', system: afterClearSys });
     assert.equal(afterClearSys.length, 0);
-  } finally {
-    await cleanup?.();
-  }
 
-  // 6) verify compiled dist/server.js & dist/rpc.js contain new contract and hooks
-  const serverCode = await readFile(path.join(DIST_DIR, 'server.js'), 'utf8');
-  assert.ok(serverCode.includes('rex-superagent-ui'), 'dist/server.js should contain plugin id');
-  assert.ok(serverCode.includes('syncDesktopSessions'), 'dist/server.js should handle syncDesktopSessions');
-  assert.ok(serverCode.includes('session.hook') || serverCode.includes('.hook("context"') || serverCode.includes('rex-superagent-ui-integration'));
+    // boardEndpoint starts loopback server and serves all embedded web assets from memory
+    const ep = await rpcHandlers.boardEndpoint({ route: '/', locale: 'zh-CN' });
+    assert.equal(ep.ok, true);
+    assert.ok(ep.port > 0);
+    assert.equal(ep.baseUrl, `http://127.0.0.1:${ep.port}`);
+    assert.equal(ep.url, `http://127.0.0.1:${ep.port}/?hostLocale=zh-CN`);
 
-  const rpcCode = await readFile(path.join(DIST_DIR, 'rpc.js'), 'utf8');
-  assert.ok(rpcCode.includes('boardSummary'), 'dist/rpc.js should export boardSummary contract');
-  assert.ok(rpcCode.includes('syncDesktopSessions'), 'dist/rpc.js should export syncDesktopSessions contract');
-}
-
-async function testGuiBundleSandboxLoadInMainAndWindow() {
-  const code = await readFile(path.join(DIST_DIR, 'gui-experimental.cjs'), 'utf8');
-  const effectMod = await import(path.join(PKG_ROOT, 'node_modules/effect/dist/index.js'));
-
-  const makeHostSdk = () => ({
-    Plugin: { define: def => def },
-    Ipc: { define: spec => spec },
-    Command: { id: 'command' },
-    MenuItem: { id: 'menu-item' },
-    Panel: { id: 'panel' },
-    ComposerPill: { id: 'composer-pill' },
-    LinkHandler: { id: 'link-handler' },
-    createKeyed: () => {},
-    usePanel: () => ({ visible: () => true, placement: () => 'side' }),
-  });
-
-  // Simulate OpenCode Main process Function('require','module','exports', code) without __dirname/__filename
-  {
-    const mod = { exports: {} };
-    const req = id => {
-      if (id === '@opencode/plugin/gui' || id === '@opencode/plugin/gui/main') return makeHostSdk();
-      if (id === '@opencode/plugin/rpc') return { Rpc: { define: spec => spec } };
-      if (id === 'effect') return effectMod;
-      if (id === 'solid-js' || id === 'solid-js/web') return createInertProxy(id);
-      if (id === 'electron') {
-        return {
-          WebContentsView: class MockWebContentsView {
-            constructor() {
-              this.webContents = {
-                isDestroyed: () => false,
-                close: () => {},
-                loadURL: async () => {},
-                executeJavaScript: async () => {},
-                setWindowOpenHandler: () => {},
-                on: () => {},
-              };
-            }
-          },
-        };
-      }
-      if (id.startsWith('node:') || id === 'url') return require(id);
-      throw new Error(`Unexpected main require: ${id}`);
-    };
-    Function('require', 'module', 'exports', code)(req, mod, mod.exports);
-    const plugin = mod.exports.default ?? mod.exports;
-    assert.equal(typeof plugin.main, 'function');
-    assert.equal(typeof plugin.setup, 'function');
-  }
-
-  // Simulate OpenCode Window process (node builtins & electron are inert proxies, and `process` is undefined!)
-  {
-    const prevProcess = globalThis.process;
-    const prevWindow = globalThis.window;
-    const prevDocument = globalThis.document;
-    globalThis.window = {};
-    globalThis.document = {};
-    const mod = { exports: {} };
-    const req = id => {
-      if (id === '@opencode/plugin/gui' || id === '@opencode/plugin/gui/main') return makeHostSdk();
-      if (id === '@opencode/plugin/rpc') return { Rpc: { define: spec => spec } };
-      if (id === 'effect') return effectMod;
-      if (id === 'solid-js' || id === 'solid-js/web') return createInertProxy(id);
-      if (id === 'electron' || id.startsWith('node:') || id === 'url') return createInertProxy(id);
-      throw new Error(`Unexpected window require: ${id}`);
-    };
-    try {
-      // Shadow `process` with undefined to match Chromium renderer without nodeIntegration
-      Function('require', 'module', 'exports', 'process', code)(req, mod, mod.exports, undefined);
-    } finally {
-      if (prevWindow === undefined) delete globalThis.window;
-      else globalThis.window = prevWindow;
-      if (prevDocument === undefined) delete globalThis.document;
-      else globalThis.document = prevDocument;
-      void prevProcess;
-    }
-    const plugin = mod.exports.default ?? mod.exports;
-    assert.equal(typeof plugin.setup, 'function');
-  }
-}
-
-async function testMainLifecycleAndInMemoryBoardServer() {
-  const code = await readFile(path.join(PKG_ROOT, 'dist', 'gui-experimental.cjs'), 'utf8');
-  const effectMod = await import(path.join(PKG_ROOT, 'node_modules/effect/dist/index.js'));
-
-  const executedScripts = [];
-  const appliedContexts = [];
-  let loadedUrl = '';
-  let loadCount = 0;
-  let embedShown = false;
-  let embedDisposed = false;
-  let ipcProviderImpl = null;
-  let closeHandler = null;
-  let pollDesktop;
-  let hostDocumentLang = '';
-
-  class FakeWebContentsView {
-    constructor() {
-      this._listeners = new Map();
-      this.webContents = {
-        isDestroyed: () => false,
-        close: () => {},
-        loadURL: async url => {
-          loadedUrl = url;
-          loadCount += 1;
-          for (const fn of this._listeners.get('did-finish-load') || []) fn();
-        },
-        executeJavaScript: async script => {
-          executedScripts.push(script);
-          Function('window', script)({ __rexApplyHostContext: payload => appliedContexts.push(payload) });
-        },
-        setWindowOpenHandler: () => {},
-        on: (event, fn) => {
-          if (!this._listeners.has(event)) this._listeners.set(event, []);
-          this._listeners.get(event).push(fn);
-        },
-      };
-    }
-  }
-
-  const fakeWin = {
-    id: 42,
-    isDestroyed: () => false,
-    webContents: {
-      isDestroyed: () => false,
-      isLoadingMainFrame: () => false,
-      executeJavaScript: async script => Function('document', `return (${script})`)({
-        documentElement: { lang: hostDocumentLang },
-      }),
-    },
-  };
-  const fakeCtx = {
-    signal: new AbortController().signal,
-    log: { write: () => {} },
-    windows: {
-      get: id => (id === 42 ? fakeWin : undefined),
-      list: () => [fakeWin],
-      on: (event, fn) => {
-        if (event === 'close') closeHandler = fn;
-        return () => {};
-      },
-    },
-    embeds: {
-      create: (_view, _win) => ({
-        id: 'embed-42',
-        show: visible => { embedShown = visible; },
-        on: () => () => {},
-        capture: async () => undefined,
-        dispose: () => { embedDisposed = true; },
-      }),
-    },
-    provide: (_token, impl) => {
-      ipcProviderImpl = impl;
-      return { changed: () => {}, emit: () => {}, dispose: () => {} };
-    },
-  };
-
-  const mod = { exports: {} };
-  const req = id => {
-    if (id === '@opencode/plugin/gui' || id === '@opencode/plugin/gui/main') {
-      return {
-        Plugin: { define: def => def },
-        Ipc: { define: spec => spec },
-        Command: {},
-        MenuItem: {},
-        Panel: {},
-        ComposerPill: {},
-        LinkHandler: {},
-        createKeyed: () => {},
-        usePanel: () => ({}),
-      };
-    }
-    if (id === '@opencode/plugin/rpc') return { Rpc: { define: spec => spec } };
-    if (id === 'effect') return effectMod;
-    if (id === 'solid-js' || id === 'solid-js/web') return createInertProxy(id);
-    if (id === 'electron') return { WebContentsView: FakeWebContentsView };
-    if (id.startsWith('node:') || id === 'url') return require(id);
-    throw new Error(`Unexpected require: ${id}`);
-  };
-
-  // Run in isolated cwd with no board files on disk to verify 100% in-memory serving
-  const prevCwd = process.cwd();
-  const emptyDir = await mkdtemp(path.join(os.tmpdir(), 'rex-opencode-empty-'));
-  let cleanup;
-  try {
-    process.chdir(emptyDir);
-    Function('require', 'module', 'exports', 'setInterval', code)(req, mod, mod.exports, callback => {
-      pollDesktop = callback;
-    });
-    const plugin = mod.exports.default;
-    cleanup = await plugin.main(fakeCtx);
-    assert.ok(ipcProviderImpl, 'main should provide RexBoardIpc');
-
-    const caller = { window: 42, signal: new AbortController().signal };
-    const embedRes = await ipcProviderImpl.ensureEmbed({ route: '', locale: 'en' }, caller);
-    assert.equal(embedRes.embedId, 'embed-42');
-    assert.ok(embedRes.port > 0);
-    assert.equal(loadedUrl, `http://127.0.0.1:${embedRes.port}/?hostLocale=en`);
-
-    // Verify all web & vendor routes are served directly from memory
     for (const [route, expectedType] of [
       ['/', 'text/html; charset=utf-8'],
       ['/full', 'text/html; charset=utf-8'],
@@ -400,7 +277,7 @@ async function testMainLifecycleAndInMemoryBoardServer() {
       ['/vendor/ghostty-web.umd.cjs', 'application/javascript; charset=utf-8'],
       ['/vendor/ghostty-vt.wasm', 'application/wasm'],
     ]) {
-      const res = await fetch(`http://127.0.0.1:${embedRes.port}${route}`);
+      const res = await fetch(`${ep.baseUrl}${route}`);
       assert.equal(res.status, 200, route);
       assert.equal(res.headers.get('content-type'), expectedType, route);
       const buf = Buffer.from(await res.arrayBuffer());
@@ -410,340 +287,730 @@ async function testMainLifecycleAndInMemoryBoardServer() {
       }
     }
 
-    // Verify health & visible & context injection
-    const health = await fetch(`http://127.0.0.1:${embedRes.port}/api/health`).then(r => r.json());
+    const health = await fetch(`${ep.baseUrl}/api/health`).then((r) => r.json());
     assert.equal(health.ok, true);
 
-    ipcProviderImpl.setVisible({ visible: true }, caller);
-    assert.equal(embedShown, true);
-
-    await ipcProviderImpl.syncContext({
-      conversationId: 'ses_test_999',
-      scheme: 'dark',
-      cssVariables: { '--background': '#1a1b26', '--foreground': '#c0caf5' },
-      locale: 'zh-Hans',
-      blockId: 'block:focus-123',
-      scope: 'conv',
-    }, caller);
-
-    assert.ok(executedScripts.some(s => s.includes('theme-change') && s.includes('#1a1b26')));
-    assert.ok(executedScripts.some(s => s.includes('rex-host-context') && s.includes('ses_test_999') && s.includes('block:focus-123') && s.includes('zh-Hans')));
-    assert.ok(executedScripts.some(s => s.includes('__rexApplyHostContext')));
-
-    // Re-calling ensureEmbed on existing slot with updated locale pushes updated context
-    const updatedEmbedRes = await ipcProviderImpl.ensureEmbed({ route: '/', locale: 'en-US' }, caller);
-    assert.equal(updatedEmbedRes.url, `http://127.0.0.1:${embedRes.port}/?hostLocale=en-US`);
-    assert.ok(executedScripts.at(-1).includes('en-US'));
-
-    // Verify window close cleans up embed and syncContext reports { ok: false } for missing slot
-    assert.equal(typeof closeHandler, 'function');
-    closeHandler(fakeWin);
-    assert.equal(embedDisposed, true);
-    const missingSlotSync = await ipcProviderImpl.syncContext({
-      conversationId: 'ses_test_999',
-      scheme: 'dark',
-      cssVariables: {},
-      locale: 'en',
-    }, caller);
-    assert.equal(missingSlotSync.ok, false);
-
-    // 旧窗口插件没有给 ensureEmbed 传 locale，也不会在宿主切语言时发 IPC。
-    hostDocumentLang = 'zh-Hans';
-    const legacyEmbed = await ipcProviderImpl.ensureEmbed({ route: '/full' }, caller);
-    await new Promise(setImmediate);
-    assert.equal(new URL(legacyEmbed.url).searchParams.get('hostLocale'), 'zh-Hans');
-    assert.equal(appliedContexts.at(-1).locale, 'zh-Hans');
-    const loadsBeforeSwitch = loadCount;
-    hostDocumentLang = 'en';
-    pollDesktop();
-    await new Promise(setImmediate);
-    assert.equal(appliedContexts.at(-1).locale, 'en');
-    assert.equal(loadCount, loadsBeforeSwitch);
-
-    await ipcProviderImpl.syncContext({ conversationId: '', scheme: 'light', cssVariables: {}, locale: 'zh-Hans' }, caller);
-    assert.equal(appliedContexts.at(-1).locale, 'en');
+    // Second setup shares the same loopback server, and disposing the first keeps it alive
+    const cleanup2 = await serverPlugin.setup({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => undefined,
+      },
+      shell: {
+        hook: async () => ({ dispose: async () => {} }),
+      },
+      rpc: {
+        register: async (_def, handlers) => {
+          const ep2 = await handlers.boardEndpoint({ route: '/full' });
+          assert.equal(ep2.port, ep.port);
+          return { dispose: async () => {} };
+        },
+      },
+    });
+    await cleanup();
+    cleanup = cleanup2;
+    const stillAlive = await fetch(`${ep.baseUrl}/api/health`).then((r) => r.json());
+    assert.equal(stillAlive.ok, true);
   } finally {
     process.chdir(prevCwd);
     await cleanup?.();
     await rm(emptyDir, { recursive: true, force: true });
   }
+
+  // 7) verify compiled dist/server.js & dist/rpc.js contain contracts and hooks
+  const serverCode = await readFile(path.join(DIST_DIR, 'server.js'), 'utf8');
+  assert.ok(serverCode.includes('rex-superagent-ui'), 'dist/server.js should contain plugin id');
+  assert.ok(serverCode.includes('syncDesktopSessions'), 'dist/server.js should handle syncDesktopSessions');
+  assert.ok(serverCode.includes('boardEndpoint'), 'dist/server.js should handle boardEndpoint');
+
+  const rpcCode = await readFile(path.join(DIST_DIR, 'rpc.js'), 'utf8');
+  assert.ok(rpcCode.includes('boardSummary'), 'dist/rpc.js should export boardSummary contract');
+  assert.ok(rpcCode.includes('boardEndpoint'), 'dist/rpc.js should export boardEndpoint contract');
+  assert.ok(rpcCode.includes('syncDesktopSessions'), 'dist/rpc.js should export syncDesktopSessions contract');
 }
 
-async function testWindowDesktopSessionSyncLifecycle() {
-  const code = await readFile(path.join(DIST_DIR, 'gui-experimental.cjs'), 'utf8');
-  const effectMod = await import(path.join(PKG_ROOT, 'node_modules/effect/dist/index.js'));
+function createPsychoscriptHarness({
+  platform = 'macos',
+  locale = 'en-US',
+  dark = true,
+  embedsAvailable = true,
+  sessions = [],
+  routedSession = null,
+  rpcImpl,
+} = {}) {
+  let currentLocale = locale;
+  let isDark = dark;
+  let openSessions = [...sessions];
+  let routed = routedSession ?? sessions[0] ?? null;
 
-  const effects = [];
-  const cleanups = [];
-  const fakeSolid = {
-    Show: () => null,
-    createSignal: init => {
-      let val = init;
-      return [() => val, next => { val = typeof next === 'function' ? next(val) : next; return val; }];
-    },
-    createMemo: fn => fn,
-    createEffect: fn => {
-      effects.push(fn);
-      fn();
-    },
-    onCleanup: fn => {
-      cleanups.push(fn);
-    },
-    onMount: () => {},
+  const signals = {
+    disposing: createSignalMock(),
+    embedChanged: createSignalMock(),
+    embedMessage: createSignalMock(),
+    themeChanged: createSignalMock(),
+    localeChanged: createSignalMock(),
+    routedChanged: createSignalMock(),
+    sessionsChanged: createSignalMock(),
+    serverConnected: createSignalMock(),
   };
 
-  const rpcCalls = [];
-  const makeServer = (id, connected = true) => ({
-    id,
-    connected,
-    client: {
-      rpc: () => ({
-        syncDesktopSessions: async (payload, opts) => {
-          rpcCalls.push({ serverId: id, payload, opts });
-          return { ok: true, activeCount: payload.sessionIds.length };
-        },
-      }),
+  const contributions = {
+    panels: [],
+    menuItems: [],
+    commands: [],
+    pills: [],
+    linkHandlers: [],
+  };
+
+  const layoutCalls = [];
+  let popoverCloses = 0;
+  const embedStates = new Map();
+  const embedMessages = [];
+  const embedEvals = [];
+  let embedSeq = 0;
+  const panelStateBySession = new Map();
+
+  const services = {
+    Sessions: {
+      Get: (id) => openSessions.find((s) => s.id === id) || null,
+      List: () => openSessions,
+      Routed: () => routed,
+      Open: () => openSessions,
+      Changed: signals.sessionsChanged,
+      RoutedChanged: signals.routedChanged,
     },
+    Server: {
+      EncodeUri: (text) => encodeURIComponent(text),
+      RequestAsync: async (httpMethod, reqPath, body, opts) => {
+        if (!rpcImpl) return { ok: false, status: 500, text: '', error: 'unhandled' };
+        assert.equal(httpMethod, 'POST', 'RPC must use POST');
+        const url = new URL(reqPath, 'http://localhost');
+        const match = url.pathname.match(/^\/api\/rpc\/([^/]+)\/([^/]+)$/);
+        assert.ok(match, `unexpected RPC path: ${reqPath}`);
+        const [, rpcId, method] = match;
+        const directory = url.searchParams.get('location[directory]') || '';
+        assert.ok(
+          body && typeof body === 'object' && 'input' in body && body.input && typeof body.input === 'object',
+          `RPC request body must wrap payload in { input }: ${JSON.stringify(body)}`,
+        );
+        const res = await rpcImpl(rpcId, method, body.input, { ...opts, directory });
+        if (res?.ok && res.json && typeof res.json === 'object' && !('output' in res.json)) {
+          return { ...res, json: { output: res.json } };
+        }
+        return res;
+      },
+      Connected: signals.serverConnected,
+    },
+    Popover: {
+      Open() {},
+      Toggle() {},
+      Close() {
+        popoverCloses += 1;
+      },
+      IsOpen: () => false,
+    },
+    Layout: {
+      Narrow: () => false,
+      PanelState: (panelId, sessionId) => panelStateBySession.get(`${panelId}:${sessionId || routed?.id || ''}`) || 'closed',
+      OpenPanel: (panelId, opts) => {
+        layoutCalls.push({ op: 'open', panelId, opts });
+        panelStateBySession.set(`${panelId}:${opts?.sessionId || routed?.id || ''}`, 'visible');
+      },
+      HidePanel: (panelId, opts) => {
+        layoutCalls.push({ op: 'hide', panelId, opts });
+        panelStateBySession.set(`${panelId}:${opts?.sessionId || routed?.id || ''}`, 'selected');
+      },
+    },
+    Theme: {
+      Current: () => ({ id: isDark ? 'dark' : 'light', name: isDark ? 'Dark' : 'Light', scheme: isDark ? 'dark' : 'light' }),
+      IsDark: () => isDark,
+      Resolve: (token) => {
+        const map = isDark
+          ? { 'bg-base': '#1a1b26ff', 'text-base': '#c0caf5ff', 'surface-1': '#24283bff', 'border-base': '#3b4261ff', accent: '#7aa2f7ff' }
+          : { 'bg-base': '#fafafaff', 'text-base': '#1f2328ff', 'surface-1': '#ffffffff', 'border-base': '#d0d7deff', accent: '#0969daff' };
+        return map[token] || '#888888ff';
+      },
+      Font: (family) => (family === 'mono' ? 'JetBrains Mono' : 'Inter'),
+      Changed: signals.themeChanged,
+    },
+    App: {
+      Version: '2.6.3',
+      Channel: 'prod',
+      Platform: platform,
+      Locale: () => currentLocale,
+      LocaleChanged: signals.localeChanged,
+    },
+    System: {
+      RandomId: () => 'win-uuid-fixed',
+    },
+    Embeds: {
+      Available: () => embedsAvailable,
+      CreateAsync: async (opts) => {
+        embedSeq += 1;
+        const id = `embed-${embedSeq}`;
+        embedStates.set(id, {
+          status: 'loading',
+          url: opts?.url || '',
+          title: opts?.title || '',
+          loading: true,
+          canGoBack: false,
+          canGoForward: false,
+        });
+        return id;
+      },
+      State: (id) =>
+        embedStates.get(id) || {
+          status: 'closed',
+          url: '',
+          title: '',
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        },
+      Close: (id) => {
+        const prev = embedStates.get(id);
+        if (prev) embedStates.set(id, { ...prev, status: 'closed', loading: false });
+      },
+      PostMessage: (id, payload) => {
+        embedMessages.push({ id, payload });
+        return true;
+      },
+      EvalAsync: async (id, js) => {
+        embedEvals.push({ id, js });
+      },
+      Changed: signals.embedChanged,
+      Message: signals.embedMessage,
+    },
+  };
+
+  const makeContribution = () => ({
+    Withdraw() {},
+    Refresh() {},
   });
 
-  const serverA = makeServer('sidecar', true);
-  const serverOffline = makeServer('offline', false);
+  const ctx = {
+    id: 'rex-superagent-ui',
+    half: 'window',
+    contract: '1.21',
+    options: {},
+    services,
+    GetService: (name) => services[name],
+    CreateSignal: createSignalMock,
+    Disposing: signals.disposing,
+    AddPanel: (spec) => {
+      contributions.panels.push(spec);
+      return makeContribution();
+    },
+    AddMenuItem: (spec) => {
+      contributions.menuItems.push(spec);
+      return makeContribution();
+    },
+    AddCommand: (spec) => {
+      contributions.commands.push(spec);
+      return makeContribution();
+    },
+    AddComposerPill: (spec) => {
+      contributions.pills.push(spec);
+      return makeContribution();
+    },
+    AddLinkHandler: (spec) => {
+      contributions.linkHandlers.push(spec);
+      return makeContribution();
+    },
+  };
 
-  let sessions = [
-    { id: 'ses_a1', key: 'sidecar\nses_a1', server: serverA, location: { directory: '/proj/a' } },
-    { id: 'ses_a2', key: 'sidecar\nses_a2', server: serverA, location: { directory: '/proj/a' } },
-    { id: 'ses_b1', key: 'sidecar\nses_b1', server: serverA, location: { directory: '/proj/b' } },
-    { id: 'ses_off', key: 'offline\nses_off', server: serverOffline, location: { directory: '/proj/off' } },
+  const pendingTasks = [];
+  const taskGlobal = {
+    signal: new AbortController().signal,
+    spawn: (fn, ...args) => {
+      const p = Promise.resolve().then(() => fn(...args));
+      pendingTasks.push(p);
+      return { cancel() {} };
+    },
+    defer: (fn, ...args) => {
+      const p = Promise.resolve().then(() => fn(...args));
+      pendingTasks.push(p);
+      return { cancel() {} };
+    },
+    delay: (_s, fn, ...args) => {
+      const p = Promise.resolve().then(() => fn(...args));
+      pendingTasks.push(p);
+      return { cancel() {} };
+    },
+    wait: async () => 0,
+    cancel: () => {},
+  };
+
+  const drain = async () => {
+    for (let i = 0; i < 6; i++) {
+      const batch = pendingTasks.splice(0, pendingTasks.length);
+      if (batch.length) await Promise.allSettled(batch);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  return {
+    ctx,
+    taskGlobal,
+    signals,
+    contributions,
+    layoutCalls,
+    popoverCloseCount: () => popoverCloses,
+    embedStates,
+    embedMessages,
+    embedEvals,
+    drain,
+    setLocale(next) {
+      currentLocale = next;
+      signals.localeChanged.Fire(next);
+    },
+    setDark(next) {
+      isDark = next;
+      signals.themeChanged.Fire(services.Theme.Current());
+    },
+    setSessions(next, nextRouted) {
+      openSessions = [...next];
+      if (nextRouted !== undefined) routed = nextRouted;
+      signals.sessionsChanged.Fire(routed);
+    },
+    setEmbedReady(id) {
+      const prev = embedStates.get(id);
+      if (prev) {
+        embedStates.set(id, { ...prev, status: 'ready', loading: false });
+        signals.embedChanged.Fire(id);
+      }
+    },
+  };
+}
+
+async function loadGuiWindowHalf(code, harness) {
+  let setupFn = null;
+  const fakePluginLib = {
+    contract: '1.21',
+    defineWindow: (setup) => {
+      setupFn = setup;
+      return { __half: 'window', setup };
+    },
+    defineApp: (setup) => ({ __half: 'app', setup }),
+  };
+  const fakeUi = createFakeUi();
+  const mod = { exports: {} };
+  const req = (id) => {
+    if (id === '@opencode/plugin') return fakePluginLib;
+    if (id === '@opencode/ui') return fakeUi;
+    throw new Error(`Unexpected Psychoscript require: ${id}`);
+  };
+
+  // Psychoscript runs without Node globals (`process` is undefined)
+  const timers = new Set();
+  const wrappedSetInterval = (fn, ms) => {
+    const id = setInterval(fn, ms);
+    timers.add(id);
+    return id;
+  };
+  const wrappedClearInterval = (id) => {
+    timers.delete(id);
+    clearInterval(id);
+  };
+
+  Function(
+    'require',
+    'module',
+    'exports',
+    'task',
+    'setTimeout',
+    'clearTimeout',
+    'setInterval',
+    'clearInterval',
+    'process',
+    code,
+  )(
+    req,
+    mod,
+    mod.exports,
+    harness.taskGlobal,
+    setTimeout,
+    clearTimeout,
+    wrappedSetInterval,
+    wrappedClearInterval,
+    undefined,
+  );
+
+  assert.equal(typeof setupFn, 'function', 'init.js must export plugin.defineWindow(...)');
+  setupFn(harness.ctx);
+  return {
+    cleanupTimers() {
+      for (const id of timers) clearInterval(id);
+      timers.clear();
+    },
+  };
+}
+
+async function testGuiDesktopSessionSyncLifecycle() {
+  const code = await readFile(path.join(DIST_DIR, 'init.js'), 'utf8');
+  const rpcCalls = [];
+
+  const sessions = [
+    { id: 'ses_a1', serverId: 'local', directory: '/proj/a' },
+    { id: 'ses_a2', serverId: 'local', directory: '/proj/a' },
+    { id: 'ses_b1', serverId: 'local', directory: '/proj/b' },
   ];
 
-  const runWindowSetup = async ({ isDesktop }) => {
-    effects.length = 0;
-    cleanups.length = 0;
-    rpcCalls.length = 0;
-
-    const mod = { exports: {} };
-    const req = id => {
-      if (id === '@opencode/plugin/gui' || id === '@opencode/plugin/gui/main') {
-        return {
-          Plugin: { define: def => def },
-          Ipc: { define: spec => spec },
-          Command: { id: 'command' },
-          MenuItem: { id: 'menu-item' },
-          Panel: { id: 'panel' },
-          ComposerPill: { id: 'composer-pill' },
-          LinkHandler: { id: 'link-handler' },
-          createKeyed: () => {},
-          usePanel: () => ({ visible: () => true, placement: () => 'side' }),
-        };
-      }
-      if (id === '@opencode/plugin/rpc') return { Rpc: { define: spec => spec } };
-      if (id === 'effect') return effectMod;
-      if (id === 'solid-js') return fakeSolid;
-      if (id === 'solid-js/web') return createInertProxy(id);
-      if (id === 'electron' || id.startsWith('node:') || id === 'url') return createInertProxy(id);
-      throw new Error(`Unexpected window require: ${id}`);
-    };
-    Function('require', 'module', 'exports', 'process', code)(req, mod, mod.exports, undefined);
-    const plugin = mod.exports.default;
-
-    const abortController = new AbortController();
-    const fakeCtx = {
-      id: 'rex-superagent-ui',
-      signal: abortController.signal,
-      desktop: isDesktop ? {} : undefined,
-      main: () => ({
-        on: () => () => {},
-        ensureEmbed: async () => ({ embedId: 'e1', url: 'http://127.0.0.1:1/full', port: 1, pageReady: true }),
-        getBoard: async () => ({ counts: { conv: 0, managed: 0, all: 0 }, agents: [] }),
-        syncContext: async () => {},
-        setVisible: async () => {},
-      }),
-      sessions: {
-        list: () => sessions,
-        current: () => sessions[0],
+  // 1) Web platform must NOT call syncDesktopSessions
+  {
+    const webHarness = createPsychoscriptHarness({
+      platform: 'web',
+      sessions,
+      rpcImpl: async (rpcId, method, input, opts) => {
+        rpcCalls.push({ rpcId, method, input, opts });
+        return { ok: true, status: 200, text: '{}', json: { ok: true, activeCount: 0 } };
       },
-      appearance: {
-        mode: () => 'dark',
-        font: () => 'monospace',
-      },
-      layout: {
-        narrow: () => false,
-        state: () => 'closed',
-        open: () => {},
-        hide: () => {},
-      },
-      add: () => {},
-    };
-
-    plugin.setup(fakeCtx);
-    await new Promise(r => setTimeout(r, 10));
-    return { abortController };
-  };
-
-  // 1) Web window (ctx.desktop undefined) must NOT sync desktop sessions
-  await runWindowSetup({ isDesktop: false });
-  assert.equal(rpcCalls.length, 0, 'web window must not call syncDesktopSessions');
-  for (const fn of cleanups) fn();
-
-  // 2) Desktop window syncs grouped targets by (server.id, directory), skipping disconnected servers
-  const { abortController } = await runWindowSetup({ isDesktop: true });
-  assert.equal(rpcCalls.length, 2, 'should sync two connected directory targets');
-  const byDir = new Map(rpcCalls.map(c => [c.opts.location.directory, c.payload]));
-  assert.deepEqual(byDir.get('/proj/a')?.sessionIds, ['ses_a1', 'ses_a2']);
-  assert.deepEqual(byDir.get('/proj/b')?.sessionIds, ['ses_b1']);
-  const clientId = byDir.get('/proj/a')?.clientId;
-  assert.ok(clientId && clientId === byDir.get('/proj/b')?.clientId);
-
-  // 3) Closing all tabs in /proj/b sends explicit empty sessionIds to /proj/b
-  rpcCalls.length = 0;
-  sessions = [sessions[0]];
-  for (const eff of effects) eff();
-  await new Promise(r => setTimeout(r, 10));
-  const afterClose = new Map(rpcCalls.map(c => [c.opts.location.directory, c.payload]));
-  assert.deepEqual(afterClose.get('/proj/a')?.sessionIds, ['ses_a1']);
-  assert.deepEqual(afterClose.get('/proj/b')?.sessionIds, []);
-
-  // 4) Cleanup after ctx.signal aborts still sends empty sessionIds using standalone timeout signal
-  rpcCalls.length = 0;
-  abortController.abort();
-  for (const fn of cleanups) fn();
-  await new Promise(r => setTimeout(r, 10));
-  assert.equal(rpcCalls.length, 1);
-  assert.equal(rpcCalls[0].opts.location.directory, '/proj/a');
-  assert.deepEqual(rpcCalls[0].payload.sessionIds, []);
-  assert.equal(rpcCalls[0].opts.signal?.aborted, false);
-}
-
-async function testWindowLocaleFollowsHostApp() {
-  const code = await readFile(path.join(DIST_DIR, 'gui-experimental.cjs'), 'utf8');
-  const effectMod = require(require.resolve('effect'));
-  const contributions = [];
-  const syncContexts = [];
-  const effects = [];
-  const cleanups = [];
-  let currentLocale = 'en-US';
-
-  const fakeSolid = {
-    Show: () => null,
-    createMemo: fn => () => fn(),
-    createEffect: fn => { effects.push(fn); fn(); },
-    createSignal: init => {
-      let val = init;
-      return [() => val, next => { val = typeof next === 'function' ? next(val) : next; return val; }];
-    },
-    onCleanup: fn => { cleanups.push(fn); },
-    onMount: () => {},
-  };
-
-  const mod = { exports: {} };
-  const req = id => {
-    if (id === '@opencode/plugin/gui' || id === '@opencode/plugin/gui/main') {
-      return {
-        Plugin: { define: def => def },
-        Ipc: { define: spec => spec },
-        Command: { id: 'command' },
-        MenuItem: { id: 'menu-item' },
-        Panel: { id: 'panel' },
-        ComposerPill: { id: 'composer-pill' },
-        LinkHandler: { id: 'link-handler' },
-        createKeyed: () => {},
-        usePanel: () => ({ visible: () => true, placement: () => 'side' }),
-      };
-    }
-    if (id === '@opencode/plugin/rpc') return { Rpc: { define: spec => spec } };
-    if (id === 'effect') return effectMod;
-    if (id === 'solid-js') return fakeSolid;
-    if (id === 'solid-js/web') return createInertProxy(id);
-    if (id === 'electron' || id.startsWith('node:') || id === 'url') return createInertProxy(id);
-    throw new Error(`Unexpected window require: ${id}`);
-  };
-  Function('require', 'module', 'exports', 'process', code)(req, mod, mod.exports, undefined);
-  const plugin = mod.exports.default;
-
-  const embedCalls = [];
-  const abortController = new AbortController();
-  const fakeCtx = {
-    id: 'rex-superagent-ui',
-    signal: abortController.signal,
-    desktop: {},
-    locale: { locale: () => currentLocale },
-    main: () => ({
-      on: () => () => {},
-      ensureEmbed: async input => {
-        embedCalls.push(input);
-        return { embedId: 'e1', url: `http://127.0.0.1:1${input?.route || '/'}`, port: 1, pageReady: true };
-      },
-      getBoard: async () => ({
-        ok: true,
-        rexAvailable: true,
-        etag: 'e',
-        conversationId: 'ses_1',
-        counts: { conv: 1, managed: 1, all: 1 },
-        agents: [{
-          blockId: 'blk_1', sessionId: 'ses_r', sessionLabel: '', windowId: '', windowLabel: '',
-          label: 'OC - Test', topic: 'Test', agentType: 'opencode', status: 'busy',
-          managed: true, cwd: '/tmp', title: '', taskSummary: '', conversationId: 'ses_1',
-          alive: true, doneDetected: false,
-        }],
-      }),
-      syncContext: async payload => { syncContexts.push(payload); },
-      setVisible: async () => {},
-    }),
-    sessions: { list: () => [], current: () => ({ id: 'ses_1', key: 'k1' }) },
-    appearance: { mode: () => 'dark', font: () => 'monospace' },
-    layout: { narrow: () => false, state: () => 'closed', open: () => {}, hide: () => {} },
-    add: (kind, entry) => { contributions.push({ kind: kind.id, entry }); },
-  };
-
-  plugin.setup(fakeCtx);
-  await new Promise(r => setTimeout(r, 80));
-
-  assert.equal(embedCalls[0]?.route, '/');
-
-  const toggleCmd = contributions.find(c => c.kind === 'command');
-  const pill = contributions.find(c => c.kind === 'composer-pill');
-  assert.equal(toggleCmd.entry().title, 'Toggle Rex Subagents Panel');
-  assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 subagent running');
-  assert.equal(syncContexts.at(-1)?.locale, 'en-US');
-
-  currentLocale = 'ja-JP';
-  assert.equal(toggleCmd.entry().title, 'Toggle Rex Subagents Panel');
-  assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 subagent running');
-
-  currentLocale = 'zh-CN';
-  for (const eff of effects) eff();
-  await new Promise(r => setTimeout(r, 80));
-  assert.equal(toggleCmd.entry().title, '切换 Rex Subagents 面板');
-  assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 个子代理运行中');
-  assert.equal(syncContexts.at(-1)?.locale, 'zh-CN');
-
-  // When host SDK locale and documentElement.lang are both unset, ignore navigator.language ('zh-CN')
-  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  Object.defineProperty(globalThis, 'navigator', {
-    configurable: true,
-    value: { language: 'zh-CN', platform: 'MacIntel' },
-  });
-  try {
-    currentLocale = '';
-    assert.equal(toggleCmd.entry().title, 'Toggle Rex Subagents Panel');
-    assert.equal(pill.entry.show({ session: { id: 'ses_1' } }).label, '1 subagent running');
-  } finally {
-    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
-    else delete globalThis.navigator;
+    });
+    const { cleanupTimers } = await loadGuiWindowHalf(code, webHarness);
+    await webHarness.drain();
+    assert.equal(
+      rpcCalls.filter((c) => c.method === 'syncDesktopSessions').length,
+      0,
+      'web platform must not call syncDesktopSessions',
+    );
+    webHarness.signals.disposing.Fire('window-close');
+    cleanupTimers();
   }
 
-  abortController.abort();
-  for (const fn of cleanups) fn();
+  // 2) Desktop platform syncs grouped (server, directory) targets, clears closed directory, and cleans up on dispose
+  rpcCalls.length = 0;
+  const harness = createPsychoscriptHarness({
+    platform: 'macos',
+    sessions,
+    rpcImpl: async (rpcId, method, input, opts) => {
+      rpcCalls.push({ rpcId, method, input, opts });
+      if (method === 'syncDesktopSessions') {
+        return { ok: true, status: 200, text: '{}', json: { ok: true, activeCount: input.sessionIds.length } };
+      }
+      if (method === 'boardSummary') {
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: { ok: true, etag: 'e1', conversationId: input.conversationId, counts: { conv: 0, managed: 0, all: 0 }, agents: [] },
+        };
+      }
+      return { ok: false, status: 404, text: '' };
+    },
+  });
+  const { cleanupTimers } = await loadGuiWindowHalf(code, harness);
+  try {
+    await harness.drain();
+    const syncCalls = rpcCalls.filter((c) => c.method === 'syncDesktopSessions');
+    assert.equal(syncCalls.length, 2, 'should sync two directory targets');
+    const byDir = new Map(syncCalls.map((c) => [c.opts.directory, c.input]));
+    assert.deepEqual(byDir.get('/proj/a')?.sessionIds, ['ses_a1', 'ses_a2']);
+    assert.deepEqual(byDir.get('/proj/b')?.sessionIds, ['ses_b1']);
+    assert.equal(byDir.get('/proj/a')?.clientId, 'win-uuid-fixed');
+
+    // Closing /proj/b sends explicit empty sessionIds to /proj/b
+    rpcCalls.length = 0;
+    harness.setSessions([sessions[0]], sessions[0]);
+    await harness.drain();
+    const afterClose = new Map(
+      rpcCalls.filter((c) => c.method === 'syncDesktopSessions').map((c) => [c.opts.directory, c.input]),
+    );
+    assert.deepEqual(afterClose.get('/proj/a')?.sessionIds, ['ses_a1']);
+    assert.deepEqual(afterClose.get('/proj/b')?.sessionIds, []);
+
+    // Disposing clears remaining targets
+    rpcCalls.length = 0;
+    harness.signals.disposing.Fire('window-close');
+    await harness.drain();
+    const disposeCalls = rpcCalls.filter((c) => c.method === 'syncDesktopSessions');
+    assert.equal(disposeCalls.length, 1);
+    assert.equal(disposeCalls[0].opts.directory, '/proj/a');
+    assert.deepEqual(disposeCalls[0].input.sessionIds, []);
+  } finally {
+    cleanupTimers();
+  }
+}
+
+async function testGuiPanelEmbedLocaleThemeAndContributions() {
+  const code = await readFile(path.join(DIST_DIR, 'init.js'), 'utf8');
+  const sessions = [{ id: 'ses_1', serverId: 'local', directory: '/proj/demo' }];
+
+  const harness = createPsychoscriptHarness({
+    platform: 'macos',
+    locale: 'en-US',
+    dark: true,
+    sessions,
+    rpcImpl: async (_rpcId, method, input) => {
+      if (method === 'syncDesktopSessions') {
+        return { ok: true, status: 200, text: '{}', json: { ok: true, activeCount: 1 } };
+      }
+      if (method === 'boardEndpoint') {
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            port: 55123,
+            baseUrl: 'http://127.0.0.1:55123',
+            url: `http://127.0.0.1:55123/?hostLocale=${input.locale || ''}`,
+            rexAvailable: true,
+          },
+        };
+      }
+      if (method === 'boardSummary') {
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            rexAvailable: true,
+            etag: 'etag-1',
+            conversationId: 'ses_1',
+            counts: { conv: 1, managed: 1, all: 1 },
+            agents: [
+              {
+                blockId: 'block:b1',
+                sessionId: 'session:s1',
+                agentType: 'opencode',
+                status: 'busy',
+                label: 'OC - Demo',
+                topic: 'Demo',
+                taskSummary: '',
+                cwd: '/proj/demo',
+                title: '',
+                alive: true,
+                managed: true,
+                conversationId: 'ses_1',
+                doneDetected: false,
+                snapshotAvailable: false,
+              },
+            ],
+          },
+        };
+      }
+      return { ok: false, status: 404, text: '' };
+    },
+  });
+
+  const { cleanupTimers } = await loadGuiWindowHalf(code, harness);
+  try {
+    await harness.drain();
+
+    assert.equal(harness.contributions.panels.length, 1);
+    assert.equal(harness.contributions.menuItems.length, 1);
+    assert.equal(harness.contributions.commands.length, 2);
+    assert.equal(harness.contributions.pills.length, 1);
+    assert.equal(harness.contributions.linkHandlers.length, 1);
+
+    const panel = harness.contributions.panels[0];
+    const pill = harness.contributions.pills[0];
+    const linkHandler = harness.contributions.linkHandlers[0];
+
+    // Composer pill reflects live board summary and follows host locale
+    assert.equal(pill.show({ sessionId: 'ses_1', directory: '/proj/demo' }).label, '1 subagent running');
+    harness.setLocale('zh-CN');
+    assert.equal(pill.show({ sessionId: 'ses_1', directory: '/proj/demo' }).label, '1 个子代理运行中');
+
+    // Link handler matches rex-superagent.local and opens panel with focus target
+    assert.equal(linkHandler.match({ href: 'https://rex-superagent.local/board?blockId=block:b1&scope=managed' }), true);
+    assert.equal(linkHandler.match({ href: 'https://example.com' }), false);
+    linkHandler.open({ href: 'https://rex-superagent.local/board?blockId=block:b1&scope=managed', sessionId: 'ses_1' });
+    await harness.drain();
+
+    assert.equal(harness.layoutCalls.length, 1);
+    assert.equal(harness.layoutCalls[0].op, 'open');
+    assert.equal(harness.layoutCalls[0].panelId, 'board');
+
+    // Render while embed is still loading -> mounts ui.embed immediately inside a full-size col
+    // so the host browser engine tracks the live surface and lays out its viewport. The panel
+    // render must not wrap `ui.embed` in `view.Memo` (a memo hit skips the host embed builder and
+    // causes the host to drop the surface from its mounted-embed registry).
+    const fakeView = {
+      dark: true,
+      reducedMotion: false,
+      Handler: (cb) => cb,
+    };
+    const loadingTree = panel.render(fakeView, {
+      sessionId: 'ses_1',
+      directory: '/proj/demo',
+      active: true,
+      placement: 'side',
+      width: 680,
+      height: 800,
+    });
+    assert.equal(loadingTree.__type, 'col');
+    assert.equal(loadingTree.props.key, 'rex-embed-root');
+    assert.equal(loadingTree.children?.[0]?.__type, 'embed');
+    assert.equal(loadingTree.children?.[0]?.props.embed, 'embed-1');
+
+    // Transition embed to ready -> pushes rex-sync message (host context + theme + focus) and keeps ui.embed mounted
+    harness.setEmbedReady('embed-1');
+    await harness.drain();
+
+    const readyTree = panel.render(fakeView, {
+      sessionId: 'ses_1',
+      directory: '/proj/demo',
+      active: true,
+      placement: 'side',
+      width: 680,
+      height: 800,
+    });
+    assert.equal(readyTree.__type, 'col');
+    assert.equal(readyTree.children?.[0]?.__type, 'embed');
+    assert.equal(readyTree.children?.[0]?.props.embed, 'embed-1');
+    assert.equal(readyTree.children?.[0]?.props.radius, 10);
+
+    const syncMsg = harness.embedMessages.at(-1);
+    assert.ok(syncMsg, 'should push rex-sync message to embed when ready');
+    assert.equal(syncMsg.payload.type, 'rex-sync');
+    assert.equal(syncMsg.payload.host.host, 'opencode');
+    assert.equal(syncMsg.payload.host.conversationId, 'ses_1');
+    assert.equal(syncMsg.payload.host.locale, 'zh-CN');
+    assert.equal(syncMsg.payload.host.blockId, 'block:b1');
+    assert.equal(syncMsg.payload.host.scope, 'managed');
+    assert.equal(syncMsg.payload.theme.scheme, 'dark');
+    assert.equal(syncMsg.payload.theme.cssVariables['--background'], '#1a1b26');
+    assert.ok(syncMsg.payload.theme.cssVariables['--font-family'].startsWith('Inter, '));
+    assert.ok(syncMsg.payload.theme.cssVariables['--terminal-font-family'].startsWith('"JetBrains Mono", '));
+    assert.ok(syncMsg.payload.theme.cssVariables['--terminal-font-family'].includes('monospace'));
+
+    // Theme change pushes updated light palette to embed immediately (no timer debounce)
+    harness.setDark(false);
+    await harness.drain();
+    const lightMsg = harness.embedMessages.at(-1);
+    assert.equal(lightMsg.payload.theme.scheme, 'light');
+    assert.equal(lightMsg.payload.theme.cssVariables['--background'], '#fafafa');
+
+    // Subsequent renders keep returning the live embed node (mounted registry stays populated)
+    const afterThemeTree = panel.render(fakeView, {
+      sessionId: 'ses_1',
+      directory: '/proj/demo',
+      active: true,
+      placement: 'side',
+      width: 680,
+      height: 800,
+    });
+    assert.equal(afterThemeTree.children?.[0]?.__type, 'embed');
+    assert.equal(afterThemeTree.children?.[0]?.props.embed, 'embed-1');
+
+    // Dispose closes embed
+    harness.signals.disposing.Fire('window-close');
+    assert.equal(harness.embedStates.get('embed-1')?.status, 'closed');
+  } finally {
+    cleanupTimers();
+  }
+}
+
+async function testComposerPillMenu() {
+  const code = await readFile(path.join(DIST_DIR, 'init.js'), 'utf8');
+  const sessions = [{ id: 'ses_1', serverId: 'local', directory: '/proj/demo' }];
+
+  const harness = createPsychoscriptHarness({
+    platform: 'macos',
+    locale: 'zh-CN',
+    sessions,
+    rpcImpl: async (_rpcId, method) => {
+      if (method === 'syncDesktopSessions') {
+        return { ok: true, status: 200, text: '{}', json: { ok: true, activeCount: 1 } };
+      }
+      if (method === 'boardSummary') {
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            rexAvailable: true,
+            etag: 'etag-pill',
+            conversationId: 'ses_1',
+            counts: { conv: 1, managed: 1, all: 1 },
+            agents: [
+              {
+                blockId: 'block:b1',
+                sessionId: 'session:s1',
+                agentType: 'opencode',
+                status: 'busy',
+                label: 'OC - Demo',
+                topic: 'Demo',
+                taskSummary: '',
+                cwd: '/proj/demo',
+                title: '',
+                alive: true,
+                managed: true,
+                conversationId: 'ses_1',
+                doneDetected: false,
+                snapshotAvailable: false,
+              },
+            ],
+          },
+        };
+      }
+      return { ok: false, status: 404, text: '' };
+    },
+  });
+
+  const { cleanupTimers } = await loadGuiWindowHalf(code, harness);
+  try {
+    await harness.drain();
+    const pill = harness.contributions.pills[0];
+    assert.equal(typeof pill.renderMenu, 'function', 'host 2.6.3 requires renderMenu to open a composer pill menu');
+
+    const view = { Handler: (cb) => cb };
+    const props = { sessionId: 'ses_1', directory: '/proj/demo' };
+    const menu = pill.renderMenu(view, props);
+    assert.equal(menu?.__type, 'col');
+    assert.equal(menu.props.w, 'full');
+    assert.equal(menu.props.gap, 0);
+    assert.equal(menu.children?.length, 3);
+
+    const divider = menu.children[1];
+    assert.equal(divider.__type, 'col');
+    assert.equal(divider.props.key, 'rex-pill-divider');
+
+    const agentRow = menu.children[0];
+    assert.equal(agentRow.__type, 'row');
+    assert.equal(agentRow.props.key, 'rex-pill-agent-block:b1');
+    assert.equal(agentRow.props.w, 'full');
+    assert.equal(agentRow.props.align, 'center');
+    assert.equal(agentRow.props.hover, 'surface-hover');
+    assert.equal(agentRow.children?.[0]?.__type, 'icon');
+    assert.equal(agentRow.children?.[0]?.props.name, 'console');
+    assert.equal(agentRow.children?.[1]?.props.content, 'OC - Demo');
+    assert.match(agentRow.children?.[2]?.props.content || '', /opencode · 运行中/);
+
+    const openRow = menu.children[2];
+    assert.equal(openRow.__type, 'row');
+    assert.equal(openRow.props.key, 'rex-pill-open-board');
+    assert.equal(openRow.props.h, 28);
+    assert.equal(openRow.props.radius, 4);
+    assert.equal(openRow.children?.length, 2);
+    assert.equal(typeof openRow.props.onPress, 'function');
+
+    // Pressing an agent row closes the host popover and opens the board focused on that block
+    agentRow.props.onPress();
+    await harness.drain();
+    assert.equal(harness.popoverCloseCount(), 1);
+    assert.ok(
+      harness.layoutCalls.some((c) => c.op === 'open' && c.panelId === 'board' && c.opts?.sessionId === 'ses_1'),
+      'agent row should open the Rex Subagents panel',
+    );
+
+    // A session with no matching agents hides the menu
+    assert.equal(pill.renderMenu(view, { sessionId: 'ses_other', directory: '/proj/other' }), null);
+  } finally {
+    cleanupTimers();
+  }
 }
 
 async function run() {
   const tests = [
-    ['build artifacts exist', testBuildArtifactsExist],
-    ['server & rpc hooks and exports', testServerAndRpcBundleExportsAndHooks],
-    ['gui bundle loads in main & window sandboxes', testGuiBundleSandboxLoadInMainAndWindow],
-    ['window desktop session sync lifecycle', testWindowDesktopSessionSyncLifecycle],
-    ['window locale follows host app', testWindowLocaleFollowsHostApp],
-    ['main lifecycle & in-memory board routes', testMainLifecycleAndInMemoryBoardServer],
+    ['build artifacts & plugin.toml manifest', testBuildArtifactsAndManifest],
+    ['server & rpc hooks, boardEndpoint, and in-memory assets', testServerAndRpcBundleExportsAndHooks],
+    ['gui desktop session sync lifecycle', testGuiDesktopSessionSyncLifecycle],
+    ['gui panel embed, locale, theme, pill & link handler', testGuiPanelEmbedLocaleThemeAndContributions],
+    ['composer pill renderMenu opens agents and closes popover', testComposerPillMenu],
   ];
   for (const [name, fn] of tests) {
     await fn();
@@ -752,7 +1019,7 @@ async function run() {
   console.log(`ALL ${tests.length} OPENCODE PLUGIN TESTS PASSED`);
 }
 
-run().catch(err => {
+run().catch((err) => {
   console.error(err?.stack || err);
   process.exitCode = 1;
 });

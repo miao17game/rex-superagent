@@ -14,6 +14,8 @@ export const AgentItem = Schema.Struct({
   alive: Schema.Boolean,
   managed: Schema.Boolean,
   conversationId: Schema.String,
+  doneDetected: Schema.optional(Schema.Boolean),
+  snapshotAvailable: Schema.optional(Schema.Boolean),
 });
 
 export const BoardSummaryInput = Schema.toStandardSchemaV1(
@@ -26,6 +28,8 @@ export const BoardSummaryInput = Schema.toStandardSchemaV1(
 export const BoardSummaryOutput = Schema.toStandardSchemaV1(
   Schema.Struct({
     ok: Schema.Boolean,
+    rexAvailable: Schema.optional(Schema.Boolean),
+    etag: Schema.optional(Schema.String),
     conversationId: Schema.String,
     counts: Schema.Struct({
       conv: Schema.Number,
@@ -33,6 +37,24 @@ export const BoardSummaryOutput = Schema.toStandardSchemaV1(
       all: Schema.Number,
     }),
     agents: Schema.Array(AgentItem),
+  }),
+);
+
+export const BoardEndpointInput = Schema.toStandardSchemaV1(
+  Schema.Struct({
+    route: Schema.optional(Schema.String),
+    locale: Schema.optional(Schema.String),
+  }),
+);
+
+export const BoardEndpointOutput = Schema.toStandardSchemaV1(
+  Schema.Struct({
+    ok: Schema.Boolean,
+    port: Schema.Number,
+    baseUrl: Schema.String,
+    url: Schema.String,
+    rexAvailable: Schema.Boolean,
+    error: Schema.optional(Schema.String),
   }),
 );
 
@@ -58,6 +80,10 @@ export const RexSubagentsRpc = Rpc.define({
       input: BoardSummaryInput,
       output: BoardSummaryOutput,
     },
+    boardEndpoint: {
+      input: BoardEndpointInput,
+      output: BoardEndpointOutput,
+    },
     syncDesktopSessions: {
       input: DesktopSyncInput,
       output: DesktopSyncOutput,
@@ -65,4 +91,3 @@ export const RexSubagentsRpc = Rpc.define({
   },
   events: {},
 });
-

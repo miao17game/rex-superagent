@@ -78,7 +78,7 @@ DSH Desktop 宿主插件：在输入框下方提供 `Rex Subagents` 状态胶囊
 | [`packages/rex-superagent-ui-opencode`](packages/rex-superagent-ui-opencode/package.json) | **OpenCode Desktop V2 插件** —— 内嵌侧边看板、状态胶囊、快捷键与会话上下文注入 | `@opencode/plugin`、SolidJS、Electron `WebContentsView`、`ComposerPill`、`Command`、`LinkHandler` |
 | [`packages/rex-superagent-ui-dsh`](packages/rex-superagent-ui-dsh/README.zh-CN.md) | **DeepSeek Harness Desktop 插件** —— 状态胶囊、`/rex-board` 命令、快捷键、提示注入与右侧栏独立看板标签 | DSH bundle（Host + Client）、独立 loopback 看板服务、`client.js`、`sync-vendor.mjs` |
 
-> **部署自包含**：执行 `pnpm install:local` 后，Skill 仅靠 Python 3 标准库运行；Antigravity 插件将 `ghostty-web` 静态产物打入 `web/vendor/`，脱离仓库和 `node_modules` 即可独立运行；OpenCode 插件编译产出自包含的 `dist/server.js`、`dist/rpc.js` 与 `dist/gui-experimental.cjs`。DSH 插件通过 DSH Desktop 的 **Plugins > Add plugin** 以本地目录方式安装，其 `vendor/` 由 `pnpm build`（或 `pnpm install:local`）同步生成。
+> **部署自包含**：执行 `pnpm install:local` 后，Skill 仅靠 Python 3 标准库运行；Antigravity 插件将 `ghostty-web` 静态产物打入 `web/vendor/`，脱离仓库和 `node_modules` 即可独立运行；OpenCode 插件编译产出自包含的 `dist/server.js`、`dist/rpc.js`、`dist/plugin.toml` 与 `dist/init.js`。DSH 插件通过 DSH Desktop 的 **Plugins > Add plugin** 以本地目录方式安装，其 `vendor/` 由 `pnpm build`（或 `pnpm install:local`）同步生成。
 
 ---
 

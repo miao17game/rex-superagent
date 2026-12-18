@@ -8,24 +8,21 @@
     ".": "./dist/server.js",
     "./server": "./dist/server.js",
     "./rpc": "./dist/rpc.js",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./dist/plugin.toml"
   },
   "scripts": {
     "build": "node ./scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.gui.json",
     "test": "node ./scripts/build.mjs --quiet && node ./tests/test_plugin.mjs"
   },
   "dependencies": {
     "@bigmogician/rex-superagent-board": "workspace:*"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.5.0",
+    "@opencode/plugin": "2.6.3",
     "@types/node": "^22.15.0",
     "effect": "4.1.0",
     "esbuild": "^0.25.0",
-    "solid-js": "^1.9.17",
-    "typescript": "^5.8.3",
-    "vite": "^7.3.7",
-    "vite-plugin-solid": "^2.11.10"
+    "typescript": "^5.8.3"
   }
 }

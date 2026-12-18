@@ -48,7 +48,7 @@ pnpm install
 | **技能安装行为** | 复制 `SKILL.md`、`scripts/subagent_ctl.py`（赋 `0755` 权限）与 `config/agents.default.json` | 创建软链指向 `packages/rex-superagent-skill` |
 | **Agent 配置行为** | 安装包含 skill 时自动执行 `init-config` 初始化 `~/.rex-superagent/agents.json`；已存在则保留跳过 | 同复制模式；已有配置不受 `--force` 影响 |
 | **Antigravity 插件** | 复制 `plugin.json`、`assets`、`rules`、`sidecars`（含已同步的 `web/vendor/`）到 `~/.gemini/config/plugins/rex-superagent-ui`（自动排除 `node_modules`、`tests`、`.tmp` 等） | 创建软链 `~/.gemini/config/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-antigravity` |
-| **OpenCode 插件** | 构建并复制 `package.json` 与 `dist/`（`server.js`、`rpc.js`、`gui-experimental.cjs`）到 `~/.config/opencode/plugins/rex-superagent-ui` | 构建 `dist/` 后创建软链 `~/.config/opencode/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-opencode` |
+| **OpenCode 插件** | 构建并复制 `dist/` 产物（`server.js`、`rpc.js`、`plugin.toml`、`init.js`）到 `~/.config/opencode/plugins/rex-superagent-ui` | 构建 `dist/` 后创建软链 `~/.config/opencode/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-opencode/dist` |
 | **DSH 插件** | 仅同步 `packages/rex-superagent-ui-dsh/vendor/` 资源；插件在 DSH Desktop **Plugins > Add plugin** 选择 `packages/rex-superagent-ui-dsh` 安装（不修改 DSH profile） | 同复制模式；DSH 以本地目录链接方式指向本仓库包目录 |
 | **更新方式** | 仓库改代码后重新运行并加 `--force` 覆盖（不覆盖用户 `agents.json`） | 改代码即时生效（若修改了 `board` 前端或 OpenCode TS 源码，重跑 `pnpm build` 即可） |
 | **对仓库的依赖** | 部署后完全独立，删除或移动本仓库不影响运行 | 依赖仓库路径保持不变 |
