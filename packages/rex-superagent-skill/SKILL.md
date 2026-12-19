@@ -26,7 +26,7 @@ Handle directly in the main session:
 
 1. **Inspect Before Dispatching**: Before routing work, run `agents` for live enabled states, roles, and prefixes. Never dispatch disabled agents without explicit user permission. Run `list --json` to inspect existing managed subagents; if it returns `session_id: null` with `rex_available: true`, the workspace has no Rex session yet — proceed with `spawn` to create one automatically.
 2. **Specialize & Avoid Conflicts**: Route each task strictly by `role` and `avoid` from `agents`. Decompose complex work along clear ownership boundaries, and never let two subagents edit the same file concurrently.
-3. **Reuse First & Isolate Tabs**: Reuse an `idle` managed subagent via `send` when `agent_type`, `cwd`, and context match; otherwise use `spawn`. By default `spawn` opens a visible tab; pass `--detached` for background execution or follow active host UI rules. Only touch sessions matching `<Prefix> - <Topic>` — never reuse, approve, or close user-owned or manually renamed tabs.
+3. **Reuse First & Isolate Tabs**: Reuse an `idle` managed subagent via `send` when `agent_type`, `cwd`, and context match; otherwise use `spawn`. Check context usage in `tail_preview` before reusing: avoid reuse above 30% except for small related edits, and never reuse above 40%. By default `spawn` opens a visible tab; pass `--detached` for background execution or follow active host UI rules. Only touch sessions matching `<Prefix> - <Topic>` — never reuse, approve, or close user-owned or manually renamed tabs.
 4. **Diagnose Before Closing**: On `spawn` timeout or readiness failure, run `inspect` first. Run `stop <id> --close` only after confirming the session is broken and ready to replace.
 
 ## Runtime Safeguards
