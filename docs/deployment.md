@@ -50,7 +50,7 @@ The root installer [`scripts/install.mjs`](../scripts/install.mjs) handles the s
 | **Antigravity Plugin** | Copies `plugin.json`, `assets`, `rules`, and `sidecars` (with `web/vendor/`) to `~/.gemini/config/plugins/rex-superagent-ui` (excludes `node_modules`, `tests`, `.tmp`, etc.) | Creates a symlink `~/.gemini/config/plugins/rex-superagent-ui` -> `packages/rex-superagent-ui-antigravity` |
 | **OpenCode Plugin** | Builds and copies `dist/` artifacts (`server.js`, `rpc.js`, `plugin.toml`, `init.js`) to `~/.config/opencode/plugins/rex-superagent-ui` | Builds `dist/` and creates a symlink `~/.config/opencode/plugins/rex-superagent-ui` -> `packages/rex-superagent-ui-opencode/dist` |
 | **DSH Plugin** | Only syncs `packages/rex-superagent-ui-dsh/vendor/` assets; install the plugin from DSH Desktop **Plugins > Add plugin** by selecting `packages/rex-superagent-ui-dsh` (the DSH profile is not modified) | Same asset sync; DSH links the local directory to this package |
-| **Updating** | Re-run with `--force` after pulling/editing (preserves `~/.rex-superagent/agents.json`) | Code edits take effect immediately (re-run `pnpm build` when `board` web assets or OpenCode TS sources change) |
+| **Updating** | Re-run with `--force` after pulling/editing (preserves `~/.rex-superagent/agents.json`); for OpenCode, run `opencode service restart` if toggling the plugin does not pick up the new build | Code edits take effect immediately (re-run `pnpm build` when `board` web assets or OpenCode TS sources change; run `opencode service restart` if the OpenCode background server keeps running cached `server.js`) |
 | **Repo Dependency** | Fully self-contained; moving or deleting the repo does not affect installed instances | Depends on the repository path staying intact |
 
 ### Standard Copy Install (Recommended for Daily Use)
@@ -349,3 +349,8 @@ node packages/rex-superagent-ui-antigravity/sidecars/rex_board/main.mjs --standa
 
 - The board generates a new random token on every plugin activation, so old direct links expire; reopen from the status pill, `/rex-board`, the shortcut, or the current shell's `$DSH_REX_BOARD_URL`.
 - Pages need `?token=<hex48>` and API calls need the `x-rex-board-token` header; the board's `app.js` adds it automatically, but manual `curl` calls must include it explicitly.
+
+### 9. OpenCode still behaves like the old build after updating the plugin
+
+- `packages/rex-superagent-ui-opencode` bundles the board UI (`web/app.js`, etc.) inside `server.js`, and the background `opencode-cli serve --service` process may keep the previously loaded module cached across plugin disable/enable toggles.
+- Run `opencode service restart`, then reopen or reload the **Rex Subagents** panel in OpenCode Desktop so both the backend and embedded frontend load from disk. (Restarting briefly disconnects sessions attached to that background server.)

@@ -50,7 +50,7 @@ pnpm install
 | **Antigravity 插件** | 复制 `plugin.json`、`assets`、`rules`、`sidecars`（含已同步的 `web/vendor/`）到 `~/.gemini/config/plugins/rex-superagent-ui`（自动排除 `node_modules`、`tests`、`.tmp` 等） | 创建软链 `~/.gemini/config/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-antigravity` |
 | **OpenCode 插件** | 构建并复制 `dist/` 产物（`server.js`、`rpc.js`、`plugin.toml`、`init.js`）到 `~/.config/opencode/plugins/rex-superagent-ui` | 构建 `dist/` 后创建软链 `~/.config/opencode/plugins/rex-superagent-ui` 指向 `packages/rex-superagent-ui-opencode/dist` |
 | **DSH 插件** | 仅同步 `packages/rex-superagent-ui-dsh/vendor/` 资源；插件在 DSH Desktop **Plugins > Add plugin** 选择 `packages/rex-superagent-ui-dsh` 安装（不修改 DSH profile） | 同复制模式；DSH 以本地目录链接方式指向本仓库包目录 |
-| **更新方式** | 仓库改代码后重新运行并加 `--force` 覆盖（不覆盖用户 `agents.json`） | 改代码即时生效（若修改了 `board` 前端或 OpenCode TS 源码，重跑 `pnpm build` 即可） |
+| **更新方式** | 仓库改代码后重新运行并加 `--force` 覆盖（不覆盖用户 `agents.json`）；OpenCode 若仅禁用/启用插件未生效，需执行 `opencode service restart` | 改代码即时生效（若修改了 `board` 前端或 OpenCode TS 源码，重跑 `pnpm build` 即可；OpenCode 后台服务仍缓存旧 `server.js` 时执行 `opencode service restart`） |
 | **对仓库的依赖** | 部署后完全独立，删除或移动本仓库不影响运行 | 依赖仓库路径保持不变 |
 
 ### 标准复制部署（推荐日常使用）
@@ -349,3 +349,8 @@ node packages/rex-superagent-ui-antigravity/sidecars/rex_board/main.mjs --standa
 
 - 看板每次插件激活都会生成新的随机 token，旧直链会失效；请从状态胶囊、`/rex-board`、快捷键或当前 shell 的 `$DSH_REX_BOARD_URL` 重新打开。
 - 页面必须带 `?token=<hex48>`，API 请求必须带 `x-rex-board-token` 请求头；页面自带的 `app.js` 会自动补头，手动 `curl` 时需要显式加上。
+
+### 9. OpenCode 更新插件后仍表现得像旧版本
+
+- `packages/rex-superagent-ui-opencode` 会把看板前端资源（`web/app.js` 等）内嵌打包进 `server.js`；后台 `opencode-cli serve --service` 进程可能缓存已加载的模块，仅禁用/启用插件不一定重新读取磁盘上的新产物。
+- 执行 `opencode service restart`，再在 OpenCode 桌面端重新打开或重载一次 **Rex Subagents** 面板即可加载新构建。（重启会短暂断开挂在该后台服务上的会话。）
