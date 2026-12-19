@@ -9,7 +9,8 @@ As **Superagent**, use `python3 <SkillRoot>/scripts/subagent_ctl.py` to discover
 
 > [!IMPORTANT]
 > - **Replace All Built-in Subagents**: Once this skill is loaded, never invoke host built-in subagent tools such as `invoke_subagent`, `Task`, `Agent`, `delegate`, or any equivalent delegation tool. Route all subagent work through `subagent_ctl.py` for the entire task, including quick research, exploration, and parallel subtasks.
-> - **No Silent Fallback**: If `subagent_ctl.py` cannot reach an active Rex session or cannot fulfill a request, report the blocker and ask the user instead of falling back to built-in subagents.
+> - **Auto-Create Sessions**: If `list --json` returns `session_id: null` with `rex_available: true`, the workspace simply has no Rex session yet — proceed with `spawn`, which creates one automatically.
+- **No Silent Fallback**: Only when `rex_available` is `false`, `spawn` fails, or Rex cannot be reached, report the error and ask the user instead of falling back to built-in subagents.
 > - **Sandbox & CLI Reference**: Run with `BypassSandbox: true` when local Rex socket access is blocked. Treat `subagent_ctl.py --help` and `<subcommand> --help` as the source of truth for flags and examples.
 
 ## When to Use

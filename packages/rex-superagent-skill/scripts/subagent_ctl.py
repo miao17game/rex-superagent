@@ -1284,7 +1284,7 @@ def git_root_cache(path: str) -> bool:
     return _GIT_ROOT_CACHE[path]
 
 
-def find_session_by_cwd(target_cwd: str) -> dict[str, Any] | None:
+def find_session_by_cwd(target_cwd: str, *, raise_on_error: bool = False) -> dict[str, Any] | None:
     """Find an existing Rex session whose blocks match target_cwd.
 
     Exact realpath matches win over parent/child path relations. Within a tier,
@@ -1298,6 +1298,8 @@ def find_session_by_cwd(target_cwd: str) -> dict[str, Any] | None:
     try:
         sessions = run_rex_json(["ls", "--json"]).get("sessions") or []
     except RuntimeError:
+        if raise_on_error:
+            raise
         return None
 
     candidates: list[dict[str, Any]] = []
@@ -1435,23 +1437,26 @@ def resolve_or_create_session(
 
     target_cwd = normalize_path(cwd or os.getcwd()) or os.getcwd()
 
-    if prefer_cwd_match:
-        matched = find_session_by_cwd(target_cwd)
-        if matched:
-            return {
-                "session_id": matched["session_id"],
-                "label": matched["label"],
-                "source": "cwd_match",
-                "match": matched.get("match"),
-                "created": False,
-                "cwd": target_cwd,
-            }
+    try:
+        matched = find_session_by_cwd(target_cwd, raise_on_error=True) if prefer_cwd_match else None
+        if not matched:
+            current_sid = get_current_rex_session_id()
+            if current_sid:
+                return {"session_id": current_sid, "source": "current", "created": False, "rex_available": True}
+            if not prefer_cwd_match:
+                matched = find_session_by_cwd(target_cwd, raise_on_error=True)
+    except RuntimeError as exc:
+        if create_if_missing:
+            raise
+        return {
+            "session_id": None,
+            "source": "none",
+            "created": False,
+            "cwd": target_cwd,
+            "rex_available": False,
+            "rex_error": str(exc),
+        }
 
-    current_sid = get_current_rex_session_id()
-    if current_sid:
-        return {"session_id": current_sid, "source": "current", "created": False}
-
-    matched = find_session_by_cwd(target_cwd)
     if matched:
         return {
             "session_id": matched["session_id"],
@@ -1460,6 +1465,7 @@ def resolve_or_create_session(
             "match": matched.get("match"),
             "created": False,
             "cwd": target_cwd,
+            "rex_available": True,
         }
 
     if not create_if_missing:
@@ -1468,6 +1474,7 @@ def resolve_or_create_session(
             "source": "none",
             "created": False,
             "cwd": target_cwd,
+            "rex_available": True,
         }
 
     session_label = os.path.basename(target_cwd) or target_cwd
@@ -1629,25 +1636,26 @@ def cmd_list(args: argparse.Namespace) -> int:
     )
     resolved_sid = session_info.get("session_id")
     if not resolved_sid:
-        if args.json:
+        rex_available = session_info.get("rex_available") is not False
+        rex_error = str(session_info.get("rex_error") or "Rex is unavailable")
+        if not args.json:
+            if not rex_available:
+                raise RuntimeError(f"Failed to query Rex sessions: {rex_error}")
             print(
-                json.dumps(
-                    {
-                        "session_id": None,
-                        "session_source": "none",
-                        "cwd": session_info.get("cwd"),
-                        "subagents": [],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+                f"No active Rex session or pwd-matched session found for {session_info.get('cwd')} "
+                "(spawn will create one automatically)."
             )
             return 0
-        print(
-            f"No active Rex session or pwd-matched session found for {session_info.get('cwd')} "
-            "(spawn will create one automatically)."
-        )
-        return 0
+        payload: dict[str, Any] = {
+            "session_id": None,
+            "session_source": "none",
+            "rex_available": rex_available,
+            "cwd": session_info.get("cwd"),
+            "subagents": [],
+        }
+        payload["spawn_will_create_session" if rex_available else "rex_error"] = True if rex_available else rex_error
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if rex_available else 1
 
     session_id, blocks = iter_session_blocks(resolved_sid)
     subagents: list[dict[str, Any]] = []
@@ -1686,6 +1694,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 {
                     "session_id": session_id,
                     "session_source": session_info.get("source"),
+                    "rex_available": True,
                     "subagents": subagents,
                     "orchestration": build_orchestration_summary(None),
                 },

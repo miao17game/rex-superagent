@@ -1055,6 +1055,74 @@ class WatcherDaemonIntegrationTests(unittest.TestCase):
         self.assertFalse(os.path.exists(paths["socket_path"]))
         self.assertFalse(os.path.exists(paths["pid_path"]))
 
+    def test_find_session_and_list_distinguish_missing_session_from_rex_error(self):
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+
+        with mock.patch.object(controller, "run_rex_json", side_effect=RuntimeError("rex socket unavailable")):
+            self.assertIsNone(controller.find_session_by_cwd(str(self.root)))
+            with self.assertRaisesRegex(RuntimeError, "rex socket unavailable"):
+                controller.find_session_by_cwd(str(self.root), raise_on_error=True)
+
+        args = argparse.Namespace(
+            session=None,
+            cwd=str(self.root),
+            agent=None,
+            lines=12,
+            include_unmanaged=False,
+            include_antigravity=False,
+            include_self=False,
+            json=True,
+        )
+
+        # Case 1: Rex reachable, no matching session yet -> exit 0 with auto-create hint
+        with mock.patch.object(controller, "get_current_rex_session_id", return_value=None), \
+             mock.patch.object(controller, "run_rex_json", return_value={"sessions": []}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = controller.cmd_list(args)
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertIsNone(data["session_id"])
+            self.assertEqual(data["session_source"], "none")
+            self.assertTrue(data["rex_available"])
+            self.assertTrue(data["spawn_will_create_session"])
+            self.assertEqual(data["subagents"], [])
+
+        # Case 2: Rex unreachable -> exit 1 with rex_available=false and rex_error
+        with mock.patch.object(controller, "get_current_rex_session_id", return_value=None), \
+             mock.patch.object(controller, "run_rex_json", side_effect=RuntimeError("rex socket unavailable")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = controller.cmd_list(args)
+            self.assertEqual(rc, 1)
+            data = json.loads(buf.getvalue())
+            self.assertIsNone(data["session_id"])
+            self.assertEqual(data["session_source"], "none")
+            self.assertFalse(data["rex_available"])
+            self.assertIn("rex socket unavailable", data["rex_error"])
+            self.assertEqual(data["subagents"], [])
+
+        # Case 3: Text mode with Rex unreachable raises RuntimeError
+        text_args = argparse.Namespace(**{**vars(args), "json": False})
+        with mock.patch.object(controller, "get_current_rex_session_id", return_value=None), \
+             mock.patch.object(controller, "run_rex_json", side_effect=RuntimeError("rex socket unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "Failed to query Rex sessions"):
+                controller.cmd_list(text_args)
+
+        # Case 4: prefer_cwd_match=False also distinguishes Rex error
+        fallback_args = argparse.Namespace(**{**vars(args), "cwd": None})
+        with mock.patch.object(controller, "get_current_rex_session_id", return_value=None), \
+             mock.patch.object(controller, "run_rex_json", side_effect=RuntimeError("daemon down")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = controller.cmd_list(fallback_args)
+            self.assertEqual(rc, 1)
+            data = json.loads(buf.getvalue())
+            self.assertFalse(data["rex_available"])
+            self.assertIn("daemon down", data["rex_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
