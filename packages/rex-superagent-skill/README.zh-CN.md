@@ -9,7 +9,7 @@ Rex Superagent 编排技能包。通过一份配置驱动的主代理规则文�
 ```text
 packages/rex-superagent-skill/
 ├── package.json                  # 包元信息与 test 脚本
-├── SKILL.md                      # 技能声明（禁止自动加载）、配置驱动编排约束
+├── SKILL.md                      # 技能声明（禁止自动加载）、派发时机与全量 subagent 接管规则
 ├── config/
 │   └── agents.default.json       # 默认 Agent 分工、前缀、启用状态与 CLI 参数模板
 ├── scripts/
@@ -36,7 +36,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
 
 ## Agent 分工与参数外置配置
 
-`SKILL.md` 已改为配置驱动：主代理在派发任务前必须先运行 `subagent_ctl.py agents`，以返回的实时配置为准，不再依赖写死的固定表格。
+`SKILL.md` 为配置驱动，显式加载后接管宿主全部内置 subagent 调用：主代理在派发任务前必须先运行 `subagent_ctl.py agents`，以返回的实时配置为准，不再依赖写死的固定表格。
 
 - **默认配置模板**：内置于 `config/agents.default.json`（`version: 1`），定义 `opencode`、`codex`、`claude-code`、`pi`、`deepseek-harness`、`antigravity` 共 6 个 Agent 的 `enabled`、`prefix`、`role`、`avoid`、`cli`、`yolo_cli`（codex）、`model_flag`、`default_model`。
 - **用户配置文件路径**：默认 `~/.rex-superagent/agents.json`，可通过环境变量 `REX_SUPERAGENT_CONFIG` 覆盖（支持 `~/`）。

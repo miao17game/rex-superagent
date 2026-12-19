@@ -9,7 +9,7 @@ The Rex Superagent orchestration skill package. Combines config-driven orchestra
 ```text
 packages/rex-superagent-skill/
 ├── package.json                  # Package metadata & test script
-├── SKILL.md                      # Skill declaration (no auto-load) & config-driven rules
+├── SKILL.md                      # Skill declaration (no auto-load), routing & full subagent takeover rules
 ├── config/
 │   └── agents.default.json       # Default agent roles, prefixes, flags & enabled state
 ├── scripts/
@@ -36,7 +36,7 @@ python3 -m py_compile scripts/subagent_ctl.py \
 
 ## Externalized Agent Cluster Config
 
-`SKILL.md` is config-driven: before dispatching tasks, the main agent runs `subagent_ctl.py agents` and uses the live effective roster rather than hardcoded tables.
+`SKILL.md` is config-driven and replaces all host built-in subagent tools once explicitly loaded: before dispatching tasks, the main agent runs `subagent_ctl.py agents` and uses the live effective roster rather than hardcoded tables.
 
 - **Default Template**: `config/agents.default.json` (`version: 1`) defines `opencode`, `codex`, `claude-code`, `pi`, `deepseek-harness`, and `antigravity` with `enabled`, `prefix`, `role`, `avoid`, `cli`, `yolo_cli` (`codex`), `model_flag`, and `default_model`.
 - **User Config Path**: Defaults to `~/.rex-superagent/agents.json` (overridable via `REX_SUPERAGENT_CONFIG`, supports `~/`).
