@@ -16,6 +16,12 @@ export interface ThemePayload {
   palette?: string[];
 }
 
+export interface UiSettings {
+  fontSizeDelta: number;
+  lineHeightDelta: number;
+  showExited: boolean;
+}
+
 export interface HostThemePayload {
   scheme?: string;
   themeType?: string;
@@ -57,6 +63,7 @@ export type BoardPayload = { unchanged: true; etag: string } | {
   etag: string;
   conversationId: string;
   scope: BoardScope;
+  hostName?: string;
   hostLocale?: string;
   hostTheme?: HostThemePayload;
   homeDir?: string;

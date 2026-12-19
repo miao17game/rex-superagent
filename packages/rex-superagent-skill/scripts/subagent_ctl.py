@@ -623,13 +623,15 @@ def resolve_spawn_theme(conv_id: str | None = None) -> dict[str, Any] | None:
     if isinstance(hosts, dict):
         host_hint = ""
         if os.environ.get("DSH_SESSION_ID"):
-            host_hint = "deepseek-harness"
+            host_hint = "dsh"
         elif os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT"):
             host_hint = "antigravity"
         elif os.environ.get("OPENCODE_SESSION_ID"):
             host_hint = "opencode"
         if host_hint:
             theme = _sanitize_theme_entry(hosts.get(host_hint))
+            if not theme and host_hint == "dsh":
+                theme = _sanitize_theme_entry(hosts.get("deepseek-harness"))
             if theme:
                 return theme
 

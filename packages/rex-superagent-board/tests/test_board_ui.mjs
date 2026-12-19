@@ -48,6 +48,9 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
   const node = id => nodes.get(id);
   const requests = [];
   const actions = [];
+  const settingsReqs = [];
+  const themeReqs = [];
+  const timers = [];
   const prefs = new Map();
   const metaNode = metaHostLocale ? { getAttribute: attr => attr === 'content' ? metaHostLocale : null } : null;
   const document = Object.assign(new EventTarget(), {
@@ -76,6 +79,22 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
         actions.push({ url, options, body: JSON.parse(options.body || '{}'), resolve, reject });
         return;
       }
+      if (url === '/api/settings' || url.startsWith('/api/settings?')) {
+        settingsReqs.push({
+          url: new URL(url, 'http://localhost'),
+          method: options.method || 'GET',
+          body: options.body ? JSON.parse(options.body) : null,
+          resolve,
+          reject,
+        });
+        return;
+      }
+      if (url === '/api/theme') {
+        const body = options.body ? JSON.parse(options.body) : null;
+        themeReqs.push({ url, method: options.method || 'POST', body, resolve, reject });
+        resolve({ ok: true, status: 200, json: async () => ({ ok: true, saved: true, applied: false }) });
+        return;
+      }
       if (url.startsWith('/api/capture?')) {
         resolve({
           ok: true,
@@ -90,11 +109,26 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
     MutationObserver: Observer, ResizeObserver: Observer,
     matchMedia: () => new EventTarget(),
     getComputedStyle: element => element.style,
-    requestAnimationFrame() {}, setTimeout() {}, clearTimeout() {}, setInterval() {},
+    requestAnimationFrame() {},
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval() {},
   }, { filename: 'web/app.js' });
 
   return {
-    node, requests, actions, prefs, document,
+    node, requests, actions, settingsReqs, themeReqs, timers, prefs, document,
+    flushTimers() {
+      for (const fn of timers.splice(0)) fn();
+    },
+    async replySettings(index, { ok = true, status = 200, host = 'antigravity', settings = undefined, error = '' } = {}) {
+      assert.ok(settingsReqs[index], `缺少第 ${index + 1} 次 /api/settings 请求`);
+      settingsReqs[index].resolve({
+        ok,
+        status,
+        json: async () => (ok ? { ok: true, host, ...(settings !== undefined ? { settings } : {}) } : { ok: false, error }),
+      });
+      await setImmediate();
+    },
     i18nText: key => i18nNodes.find(item => item.getAttribute('data-i18n') === key)?.textContent ?? '',
     cards: () => node('cards').children.map(card => card.dataset.blockId),
     cardNode: blockId => node('cards').children.find(card => card.dataset.blockId === blockId) || null,
@@ -116,7 +150,7 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
       });
       await setImmediate();
     },
-    async reply(index, { agents = [], unchanged = false, hostLocale = undefined, homeDir = undefined } = {}) {
+    async reply(index, { agents = [], unchanged = false, hostName = undefined, hostLocale = undefined, hostTheme = undefined, homeDir = undefined } = {}) {
       assert.ok(requests[index], `缺少第 ${index + 1} 次看板请求`);
       const convAgents = agents.filter(agent => !agent.conversationId || agent.conversationId === 'conv-a');
       const activeConv = convAgents.filter(agent => agent.alive !== false && agent.status !== 'exited').length;
@@ -134,7 +168,9 @@ function makeBoard({ search = '?conversationId=conv-a', metaHostLocale = '', sid
             activeConv,
             activeManaged,
           },
+          ...(hostName !== undefined ? { hostName } : {}),
           ...(hostLocale !== undefined ? { hostLocale } : {}),
+          ...(hostTheme !== undefined ? { hostTheme } : {}),
           ...(homeDir !== undefined ? { homeDir } : {}),
         }),
       });
@@ -647,4 +683,77 @@ test('卡片对已知 subagent 类型使用内置图标替代胶囊，详情栏�
   assert.equal(detailAgent.classList.contains('agent-chip-with-icon'), true);
   assert.ok(findByClass(detailAgent, 'agent-icon-inline')?.classList.contains('agent-type-codex'));
   assert.equal(findByClass(detailAgent, 'agent-chip-label')?.textContent, 'codex');
+});
+
+test('启动从 /api/settings 回填偏好，调整与重置均持久化，迟到的旧读取不覆盖新修改', async () => {
+  const board = makeBoard({ sidecar: { conversationId: 'conv-a' } });
+  await board.reply(0, { agents: [exited] });
+  assert.equal(board.settingsReqs[0].method, 'GET');
+  assert.equal(board.settingsReqs[0].url.searchParams.get('host'), 'antigravity');
+
+  await board.replySettings(0, {
+    host: 'antigravity',
+    settings: { fontSizeDelta: 2, lineHeightDelta: 0.2, showExited: true },
+  });
+  assert.equal(board.prefs.get('rex_board_font_size_delta'), '2');
+  assert.equal(board.prefs.get('rex_board_line_height_delta'), '0.2');
+  assert.equal(board.prefs.get(SHOW_EXITED_KEY), '1');
+  assert.equal(board.node('show-exited').checked, true);
+  assert.deepEqual(board.cards(), [exited.blockId]);
+
+  // 触发一次新的 GET，并在它返回前本地调整 fontSizeDelta，确认迟到响应不会覆盖本地修改
+  board.resumePolling();
+  assert.equal(board.settingsReqs[1].method, 'GET');
+  board.node('font-inc').dispatchEvent(new Event('click'));
+  await board.replySettings(1, {
+    host: 'antigravity',
+    settings: { fontSizeDelta: -2, lineHeightDelta: -0.1, showExited: false },
+  });
+  assert.equal(board.prefs.get('rex_board_font_size_delta'), '3');
+  assert.equal(board.prefs.get('rex_board_line_height_delta'), '0.2');
+  assert.equal(board.node('show-exited').checked, true);
+
+  board.flushTimers();
+  const postReq = board.settingsReqs[2];
+  assert.equal(postReq.method, 'POST');
+  assert.equal(postReq.body.host, 'antigravity');
+  assert.deepEqual(postReq.body.settings, { fontSizeDelta: 3 });
+  await board.replySettings(2, { host: 'antigravity', settings: { fontSizeDelta: 3, lineHeightDelta: 0.2, showExited: true } });
+
+  // 重置时明确写回 0，防止下次启动回退到旧值
+  board.node('settings-reset-all').dispatchEvent(new Event('click'));
+  board.flushTimers();
+  const resetReq = board.settingsReqs[3];
+  assert.equal(resetReq.method, 'POST');
+  assert.deepEqual(resetReq.body.settings, { fontSizeDelta: 0, lineHeightDelta: 0 });
+  await board.replySettings(3, { host: 'antigravity', settings: { fontSizeDelta: 0, lineHeightDelta: 0, showExited: true } });
+  assert.equal(board.prefs.has('rex_board_font_size_delta'), false);
+  assert.equal(board.prefs.has('rex_board_line_height_delta'), false);
+});
+
+test('DSH 无 sidecar 时依据 /api/board hostName 识别宿主，避免设置与主题误写入 opencode', async () => {
+  const board = makeBoard({ metaHostLocale: 'zh-CN' });
+  await board.replySettings(0, { host: 'dsh', settings: { fontSizeDelta: 0, lineHeightDelta: 0, showExited: false } });
+  await board.reply(0, {
+    agents: [active],
+    hostName: 'dsh',
+    hostTheme: { scheme: 'light', cssVariables: { '--background': '#fafafa', '--foreground': '#1d1f21' } },
+  });
+
+  board.node('font-inc').dispatchEvent(new Event('click'));
+  board.flushTimers();
+  await setImmediate();
+
+  const postReq = board.settingsReqs.find(req => req.method === 'POST');
+  assert.ok(postReq, '应发送 POST /api/settings');
+  assert.equal(postReq.body.host, 'dsh');
+  assert.deepEqual(postReq.body.settings, { fontSizeDelta: 1 });
+
+  board.resumePolling();
+  const refreshReq = board.settingsReqs.filter(req => req.method === 'GET').at(-1);
+  assert.equal(refreshReq.url.searchParams.get('host'), 'dsh');
+
+  if (board.themeReqs.length) {
+    assert.equal(board.themeReqs[0].body.host, 'dsh');
+  }
 });

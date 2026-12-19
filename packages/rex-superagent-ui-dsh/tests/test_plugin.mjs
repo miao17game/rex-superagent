@@ -210,6 +210,7 @@ await test('token-protected board server', async () => {
       if (pathname === '/app.js') return { status: 200, contentType: 'application/javascript', body: 'console.log(1)' };
       if (pathname === '/api/board') return { status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, method, data }) };
       if (pathname === '/api/action') return { status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, method, data }) };
+      if (pathname === '/api/settings') return { status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, method, data }) };
       return { status: 404, contentType: 'application/json', body: '{}' };
     },
     close() {},
@@ -256,6 +257,27 @@ await test('token-protected board server', async () => {
     const action = await response.json();
     assert.equal(action.method, 'POST');
     assert.equal(action.data.action, 'approve');
+
+    response = await fetch(`${started.origin}/api/settings`);
+    assert.equal(response.status, 401);
+
+    response = await fetch(`${started.origin}/api/settings?host=dsh`, {
+      headers: { 'x-rex-board-token': 'token-123' },
+    });
+    assert.equal(response.status, 200);
+    const gotSettings = await response.json();
+    assert.equal(gotSettings.method, 'GET');
+    assert.equal(gotSettings.data.host, 'dsh');
+
+    response = await fetch(`${started.origin}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-rex-board-token': 'token-123' },
+      body: JSON.stringify({ host: 'dsh', settings: { fontSizeDelta: 2 } }),
+    });
+    assert.equal(response.status, 200);
+    const savedSettings = await response.json();
+    assert.equal(savedSettings.method, 'POST');
+    assert.deepEqual(savedSettings.data.settings, { fontSizeDelta: 2 });
 
     response = await fetch(`${started.origin}/nope`);
     assert.equal(response.status, 404);

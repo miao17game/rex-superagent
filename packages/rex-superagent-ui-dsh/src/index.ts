@@ -79,6 +79,7 @@ export function apply(ctx: HostContext) {
       getConversationId: () => state.conversationId || '',
       getHostLocale: () => state.locale || '',
       getHostTheme: () => state.theme,
+      hostName: 'dsh',
     });
     if (disposed) {
       backend.close?.();

@@ -54,6 +54,7 @@ async function main() {
       ...backendOpts,
       getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
       getHostLocale: resolveAntigravityHostLocale,
+      hostName: 'antigravity',
     });
     const adapter = async (method: string, pathname: string, data: Record<string, unknown>) => {
       const result = await backend.handle(method, pathname, data);
@@ -63,8 +64,8 @@ async function main() {
     for (const pathname of ['/styles.css', '/app.js', '/vendor/ghostty-web.umd.cjs', '/vendor/ghostty-vt.wasm']) {
       app.api(pathname, () => adapter('GET', pathname, {}), 'GET');
     }
-    for (const pathname of ['/api/health', '/api/board', '/api/capture', '/api/stream']) app.api(pathname, data => adapter('GET', pathname, data), 'GET');
-    for (const pathname of ['/api/action', '/api/input', '/api/resize', '/api/theme']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
+    for (const pathname of ['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/settings']) app.api(pathname, data => adapter('GET', pathname, data), 'GET');
+    for (const pathname of ['/api/action', '/api/input', '/api/resize', '/api/theme', '/api/settings']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
     server = await app.run();
     close = async () => { backend.close?.(); await app.close(); };
   } else {

@@ -19,5 +19,7 @@ declare module '*vendor/backend.mjs' {
     getConversationId(): string;
     getHostLocale(): string;
     getHostTheme(): import('../host-integration.js').HostTheme | null;
+    hostName?: string;
+    settingsPath?: string | null;
   }): Promise<Backend>;
 }

@@ -1,5 +1,5 @@
 import type { Ghostty as GhosttyEngine, ITerminalOptions, Terminal as GhosttyTerminal } from 'ghostty-web';
-import type { Agent, BoardCounts, BoardPayload, BoardScope, CapturePayload, HostThemePayload } from '../board_types.js';
+import type { Agent, BoardCounts, BoardPayload, BoardScope, CapturePayload, HostThemePayload, UiSettings } from '../board_types.js';
 
 type Locale = 'en' | 'zh';
 
@@ -123,6 +123,11 @@ interface BoardState {
   fontSizeDelta: number;
   lineHeightDelta: number;
   showExited: boolean;
+  settingsVersion: number;
+  settingsLoaded: boolean;
+  settingsHostKey: string;
+  settingsSaveTimer: number;
+  settingsPendingPatch: Partial<UiSettings>;
   settingsOpen: boolean;
   termWriting: boolean;
   termThemeSig: string;
@@ -320,6 +325,7 @@ const API = {
   input: '/api/input',
   resize: '/api/resize',
   theme: '/api/theme',
+  settings: '/api/settings',
 } as const;
 
 const BOARD_TOKEN = (() => {
@@ -386,6 +392,7 @@ const I18N = {
     appCurrentMeta: (base: string, cur: string) => `App ${base} · Current ${cur}`,
     appCurrentLineMeta: (base: string, cur: string, px: number) => `App ${base} · Current ${cur} (${px}px)`,
     inputFailed: (msg: string) => `Failed to send input: ${msg}`,
+    settingsSaveFailed: (msg: string) => (msg ? `Failed to save settings: ${msg}` : 'Failed to save settings'),
     terminalExited: 'This terminal has exited',
     desktopCols: (cols: number, src: number) => `${cols}c (Desktop ${src}c)`,
     liveWord: 'Live',
@@ -493,6 +500,7 @@ const I18N = {
     appCurrentMeta: (base: string, cur: string) => `App ${base} · 当前 ${cur}`,
     appCurrentLineMeta: (base: string, cur: string, px: number) => `App ${base} · 当前 ${cur} (${px}px)`,
     inputFailed: (msg: string) => `输入发送失败：${msg}`,
+    settingsSaveFailed: (msg: string) => (msg ? `保存设置失败：${msg}` : '保存设置失败'),
     terminalExited: '该终端已退出',
     desktopCols: (cols: number, src: number) => `${cols}c (桌面 ${src}c)`,
     liveWord: '实时',
@@ -667,6 +675,11 @@ const state: BoardState = {
   fontSizeDelta: loadDelta(FONT_SIZE_DELTA_KEY, 0),
   lineHeightDelta: loadDelta(LINE_HEIGHT_DELTA_KEY, 2),
   showExited: loadBool(SHOW_EXITED_KEY, false),
+  settingsVersion: 0,
+  settingsLoaded: false,
+  settingsHostKey: '',
+  settingsSaveTimer: 0,
+  settingsPendingPatch: {},
   settingsOpen: false,
   termWriting: false,
   termThemeSig: '',
@@ -697,10 +710,12 @@ const apiFetch = (path: string, options?: RequestInit & { headers?: Record<strin
   return (window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch)(path, requestOptions);
 };
 
+type SettingsApiResponse = { ok?: boolean; host?: string; settings?: Partial<UiSettings>; updatedAt?: number; error?: string };
 type GetOptions = { timeoutMs?: number; signal?: AbortSignal };
 async function getJson(path: `${typeof API.board}?${string}`, options?: GetOptions): Promise<BoardPayload | { unchanged: true } | null>;
 async function getJson(path: `${typeof API.stream}?${string}`, options?: GetOptions): Promise<StreamResult>;
 async function getJson(path: `${typeof API.capture}?${string}`, options?: GetOptions): Promise<CapturePayload | null>;
+async function getJson(path: typeof API.settings | `${typeof API.settings}?${string}`, options?: GetOptions): Promise<SettingsApiResponse | null>;
 async function getJson(path: string, { timeoutMs = 12000, signal: externalSignal }: GetOptions = {}): Promise<unknown> {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timedOut = false;
@@ -732,6 +747,7 @@ async function getJson(path: string, { timeoutMs = 12000, signal: externalSignal
 }
 
 async function postJson(path: typeof API.theme, payload: object): Promise<{ saved?: boolean; applied?: boolean }>;
+async function postJson(path: typeof API.settings, payload: object): Promise<SettingsApiResponse>;
 async function postJson(path: typeof API.resize, payload: object): Promise<ResizeResult>;
 async function postJson(path: typeof API.action, payload: object): Promise<{ result?: { block_id?: string; blockId?: string } }>;
 async function postJson(path: typeof API.input, payload: object): Promise<unknown>;
@@ -854,6 +870,7 @@ function hasResolvedHostTheme() {
 function getHostName() {
   if (state.hostName) return state.hostName;
   if (window.sidecar) return 'antigravity';
+  if (state.settingsHostKey && state.settingsHostKey !== 'default') return state.settingsHostKey;
   if (state.hostThemeManaged) return 'opencode';
   return 'standalone';
 }
@@ -1212,6 +1229,9 @@ function applyHostContext(payload: HostContext | undefined) {
   if (!payload || typeof payload !== 'object') return;
   if (typeof payload.host === 'string' && payload.host.trim()) {
     state.hostName = payload.host.trim();
+    if (state.settingsHostKey !== state.hostName && Object.keys(state.settingsPendingPatch).length === 0) {
+      void loadUiSettings();
+    }
   }
   state.hostThemeManaged = true;
   applyHostLocale(payload.locale);
@@ -1644,6 +1664,98 @@ function renderSettingsControls(typo = readTerminalTypography()) {
   $('line-reset').dataset.modified = String(lineChanged);
 }
 
+function normalizeClientHost(raw: string) {
+  const key = raw.trim().toLowerCase();
+  if (!key || key === 'standalone') return '';
+  return key;
+}
+
+function applyUiSettings(next: Partial<UiSettings>) {
+  let typographyChanged = false;
+  let showExitedChanged = false;
+  if (typeof next.fontSizeDelta === 'number' && Number.isFinite(next.fontSizeDelta)) {
+    const val = Math.round(next.fontSizeDelta);
+    const normalized = val === 0 ? 0 : val;
+    if (normalized !== state.fontSizeDelta) {
+      state.fontSizeDelta = normalized;
+      typographyChanged = true;
+    }
+    saveDelta(FONT_SIZE_DELTA_KEY, normalized);
+  }
+  if (typeof next.lineHeightDelta === 'number' && Number.isFinite(next.lineHeightDelta)) {
+    const rounded = Math.round(next.lineHeightDelta * 100) / 100;
+    const normalized = Math.abs(rounded) < 0.001 ? 0 : rounded;
+    if (normalized !== state.lineHeightDelta) {
+      state.lineHeightDelta = normalized;
+      typographyChanged = true;
+    }
+    saveDelta(LINE_HEIGHT_DELTA_KEY, normalized);
+  }
+  if (typeof next.showExited === 'boolean') {
+    if (next.showExited !== state.showExited) {
+      state.showExited = next.showExited;
+      showExitedChanged = true;
+    }
+    saveBool(SHOW_EXITED_KEY, next.showExited);
+    const toggle = $('show-exited');
+    if (toggle) toggle.checked = next.showExited;
+  }
+  if (typographyChanged) {
+    applyTerminalTheme();
+  }
+  if (showExitedChanged) {
+    renderTaskList();
+    syncSelection();
+  }
+}
+
+async function loadUiSettings() {
+  const reqVersion = state.settingsVersion;
+  const host = normalizeClientHost(getHostName());
+  const url: typeof API.settings | `${typeof API.settings}?${string}` = host ? `${API.settings}?host=${encodeURIComponent(host)}` : API.settings;
+  try {
+    const res = await getJson(url, { timeoutMs: 8000 });
+    if (reqVersion !== state.settingsVersion) return;
+    if (!res?.ok || !res.settings || typeof res.settings !== 'object') return;
+    state.settingsLoaded = true;
+    if (typeof res.host === 'string' && res.host) state.settingsHostKey = res.host;
+    applyUiSettings(res.settings);
+  } catch {
+    // 静默降级到 localStorage / 默认值，兼容旧版后端或离线初始化
+  }
+}
+
+function flushPendingSettings() {
+  if (state.settingsSaveTimer) {
+    clearTimeout(state.settingsSaveTimer);
+    state.settingsSaveTimer = 0;
+  }
+  const patch = state.settingsPendingPatch;
+  if (!Object.keys(patch).length) return;
+  state.settingsPendingPatch = {};
+  const host = normalizeClientHost(getHostName());
+  const body: { host?: string; settings: Partial<UiSettings> } = host
+    ? { host, settings: patch }
+    : { settings: patch };
+  void postJson(API.settings, body)
+    .then((res) => {
+      if (res && typeof res.host === 'string' && res.host) state.settingsHostKey = res.host;
+    })
+    .catch((err) => {
+      toast(t('settingsSaveFailed', String((err as Error | null)?.message || '').slice(0, 80)), 'error');
+    });
+}
+
+function queueSaveUiSettings(patch: Partial<UiSettings>) {
+  state.settingsVersion += 1;
+  state.settingsPendingPatch = { ...state.settingsPendingPatch, ...patch };
+  if (state.settingsSaveTimer) clearTimeout(state.settingsSaveTimer);
+  state.settingsSaveTimer = setTimeout(() => {
+    state.settingsSaveTimer = 0;
+    flushPendingSettings();
+  }, 120);
+}
+
 function adjustFontSize(step: number | null) {
   const typo = readTerminalTypography();
   if (step === null) {
@@ -1653,6 +1765,7 @@ function adjustFontSize(step: number | null) {
     state.fontSizeDelta = Math.round(state.fontSizeDelta + step);
   }
   saveDelta(FONT_SIZE_DELTA_KEY, state.fontSizeDelta);
+  queueSaveUiSettings({ fontSizeDelta: state.fontSizeDelta });
   applyTerminalTheme();
 }
 
@@ -1666,6 +1779,7 @@ function adjustLineHeight(step: number | null) {
     state.lineHeightDelta = Math.abs(next) < 0.001 ? 0 : next;
   }
   saveDelta(LINE_HEIGHT_DELTA_KEY, state.lineHeightDelta);
+  queueSaveUiSettings({ lineHeightDelta: state.lineHeightDelta });
   applyTerminalTheme();
 }
 
@@ -1674,6 +1788,7 @@ function resetAllSettings() {
   state.lineHeightDelta = 0;
   saveDelta(FONT_SIZE_DELTA_KEY, 0);
   saveDelta(LINE_HEIGHT_DELTA_KEY, 0);
+  queueSaveUiSettings({ fontSizeDelta: 0, lineHeightDelta: 0 });
   applyTerminalTheme();
 }
 
@@ -1961,6 +2076,9 @@ async function pollBoard(force = false) {
     if (typeof data.conversationId === 'string' && data.conversationId) {
       backendConversationId = data.conversationId;
     }
+    if (typeof data.hostName === 'string' && data.hostName.trim() && !state.hostName) {
+      state.hostName = data.hostName.trim();
+    }
     if (typeof data.hostLocale === 'string' && data.hostLocale.trim()) {
       applyHostLocale(data.hostLocale);
     }
@@ -2045,6 +2163,7 @@ function getExitedCount() {
 function setShowExited(show: boolean) {
   saveBool(SHOW_EXITED_KEY, show);
   state.showExited = show;
+  queueSaveUiSettings({ showExited: show });
   renderTaskList();
   syncSelection();
 }
@@ -2944,9 +3063,16 @@ function bind() {
   });
 
   window.addEventListener('focus', () => {
+    if (!document.hidden && Object.keys(state.settingsPendingPatch).length === 0) {
+      void loadUiSettings();
+    }
     if (state.selected && !document.hidden) {
       void reenterTerminalView({ force: true, restartStream: false });
     }
+  });
+
+  window.addEventListener('pagehide', () => {
+    flushPendingSettings();
   });
 
   window.addEventListener('pageshow', () => {
@@ -2958,8 +3084,12 @@ function bind() {
   document.addEventListener('visibilitychange', () => {
     renderLive();
     if (document.hidden) {
+      flushPendingSettings();
       stopStreamLoop();
     } else {
+      if (Object.keys(state.settingsPendingPatch).length === 0) {
+        void loadUiSettings();
+      }
       void pollBoard();
       if (state.selected) {
         void reenterTerminalView({ force: true, restartStream: true });
@@ -3000,6 +3130,7 @@ function boot() {
     void ensureGhostty().catch((err) => {
       toast(t('terminalLoadFailed', String(err?.message || err).slice(0, 80)), 'error');
     });
+    void loadUiSettings();
     void pollBoard();
   } catch (err) {
     state.lastError = (err as Error | null)?.message || String(err);

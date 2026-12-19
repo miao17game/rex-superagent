@@ -58,6 +58,8 @@ declare module '*/backend.mjs' {
     execute?: (file: string, args: string[], options: unknown) => Promise<unknown>;
     loadRegistry?: () => unknown;
     themePath?: string | null;
+    settingsPath?: string | null;
+    hostName?: string;
     cacheTtl?: number;
     staleWhileRevalidate?: boolean;
     rpc?: unknown;
@@ -116,6 +118,8 @@ declare module '@bigmogician/rex-superagent-board/backend' {
     execute?: (file: string, args: string[], options: unknown) => Promise<unknown>;
     loadRegistry?: () => unknown;
     themePath?: string | null;
+    settingsPath?: string | null;
+    hostName?: string;
     cacheTtl?: number;
     staleWhileRevalidate?: boolean;
     rpc?: unknown;

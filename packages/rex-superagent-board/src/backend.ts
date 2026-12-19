@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { access, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -9,9 +9,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createRexRpc, ensurePrefix, resolveRexSocketPath, type RexRpcClient, type RexStreamOptions, type RexTerminalSize } from './rex_rpc.js';
-import type { Agent, BoardPayload, BoardScope, CapturePayload, HostThemePayload, ThemePayload } from './board_types.js';
+import type { Agent, BoardPayload, BoardScope, CapturePayload, HostThemePayload, ThemePayload, UiSettings } from './board_types.js';
 
-export type { Agent, BoardPayload, BoardScope, CapturePayload, HostThemePayload, ThemePayload } from './board_types.js';
+export type { Agent, BoardPayload, BoardScope, CapturePayload, HostThemePayload, ThemePayload, UiSettings } from './board_types.js';
 
 type RequestData = Record<string, unknown>;
 type StaticAssetBody = string | Buffer;
@@ -43,6 +43,8 @@ export interface BackendOptions {
   execute?: Execute;
   loadRegistry?: () => Registry | Promise<Registry>;
   themePath?: string | null;
+  settingsPath?: string | null;
+  hostName?: string;
   cacheTtl?: number;
   staleWhileRevalidate?: boolean;
   rpc?: BackendRpc | null;
@@ -141,6 +143,15 @@ interface ThemeCache {
   conversations: Record<string, ThemeSnapshot>;
 }
 
+type UiSettingsPatch = Partial<UiSettings>;
+type UiSettingsSnapshot = UiSettingsPatch & { updated_at?: number };
+interface UiSettingsCache {
+  version: number;
+  default: UiSettingsSnapshot | null;
+  hosts: Record<string, UiSettingsSnapshot>;
+}
+type KnownHostKey = 'antigravity' | 'opencode' | 'dsh';
+
 interface CommandError extends Error {
   stderr?: string;
   status?: number;
@@ -213,6 +224,12 @@ export const BOARD_VERSION = typeof __REX_BOARD_VERSION__ === 'string' ? __REX_B
 export const SUBAGENT_CTL = safeEnv().REX_SUBAGENT_CTL || safePathJoin(os.homedir() || '', '.agents/skills/rex-superagent/scripts/subagent_ctl.py');
 export const REGISTRY_PATH = safeEnv().REX_SUPERAGENT_REGISTRY || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/registry.json');
 export const THEME_CACHE_PATH = safeEnv().REX_SUPERAGENT_THEME_PATH || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/host-theme.json');
+export const SETTINGS_CACHE_PATH = safeEnv().REX_SUPERAGENT_SETTINGS_PATH || safePathJoin(os.homedir() || '', '.local/state/rex-superagent/ui-settings.json');
+const DEFAULT_UI_SETTINGS: Readonly<UiSettings> = Object.freeze({ fontSizeDelta: 0, lineHeightDelta: 0, showExited: false });
+const MIN_FONT_SIZE_DELTA = -66;
+const MAX_FONT_SIZE_DELTA = 66;
+const MIN_LINE_HEIGHT_DELTA = -2.2;
+const MAX_LINE_HEIGHT_DELTA = 2.2;
 const CACHE_TTL = 3000;
 const MAX_BYTES = 256 * 1024;
 const MAX_LINES = 600;
@@ -569,52 +586,248 @@ export function normalizeThemePayload(raw: unknown): ThemePayload | null {
 
 async function persistHostThemeSnapshot(themePath: string, { host = '', conversationId = '', theme }: HostThemeEntry) {
   if (!themePath || !theme) return false;
-  let current: ThemeCache = { version: 1, default: null, hosts: {}, conversations: {} };
-  try {
-    const raw = JSON.parse(await readFile(expandHome(themePath), 'utf8'));
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      current = {
-        version: 1,
-        default: raw.default || null,
-        hosts: raw.hosts && typeof raw.hosts === 'object' && !Array.isArray(raw.hosts) ? raw.hosts : {},
-        conversations: raw.conversations && typeof raw.conversations === 'object' && !Array.isArray(raw.conversations) ? raw.conversations : {},
-      };
-    }
-  } catch {}
-
-  const entry = { ...theme, updated_at: Date.now() };
-  current.default = entry;
-  const normalizedHost = typeof host === 'string' ? host.trim().toLowerCase() : '';
-  if (normalizedHost === 'opencode' || normalizedHost === 'antigravity') {
-    current.hosts[normalizedHost] = entry;
-  }
-  const convId = typeof conversationId === 'string' ? conversationId.trim() : '';
-  if (convId) {
-    current.conversations[convId] = entry;
-    const convEntries = Object.entries(current.conversations);
-    if (convEntries.length > 64) {
-      convEntries.sort((a, b) => (Number(b[1]?.updated_at) || 0) - (Number(a[1]?.updated_at) || 0));
-      current.conversations = Object.fromEntries(convEntries.slice(0, 64));
-    }
-  }
-
   const resolved = expandHome(themePath);
-  const dir = path.dirname(resolved);
-  await mkdir(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.host-theme.${process.pid}.${Date.now()}.tmp`);
-  await writeFile(tmpPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
-  await rename(tmpPath, resolved);
-  return true;
+  return runQueuedFileWrite(resolved, async () => {
+    let current: ThemeCache = { version: 1, default: null, hosts: {}, conversations: {} };
+    try {
+      const raw = JSON.parse(await readFile(resolved, 'utf8'));
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        current = {
+          version: 1,
+          default: raw.default || null,
+          hosts: raw.hosts && typeof raw.hosts === 'object' && !Array.isArray(raw.hosts) ? raw.hosts : {},
+          conversations: raw.conversations && typeof raw.conversations === 'object' && !Array.isArray(raw.conversations) ? raw.conversations : {},
+        };
+      }
+    } catch {}
+
+    const now = Date.now();
+    const entry = { ...theme, updated_at: now };
+    current.default = entry;
+    const normalizedHost = normalizeHostKey(host);
+    if (normalizedHost) {
+      current.hosts[normalizedHost] = entry;
+    }
+    const convId = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (convId) {
+      current.conversations[convId] = entry;
+      const convEntries = Object.entries(current.conversations);
+      if (convEntries.length > 64) {
+        convEntries.sort((a, b) => (Number(b[1]?.updated_at) || 0) - (Number(a[1]?.updated_at) || 0));
+        current.conversations = Object.fromEntries(convEntries.slice(0, 64));
+      }
+    }
+
+    const dir = path.dirname(resolved);
+    await mkdir(dir, { recursive: true });
+    stateTmpSeq += 1;
+    const tmpPath = path.join(dir, `.host-theme.${process.pid}.${now}.${stateTmpSeq}.tmp`);
+    await writeFile(tmpPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
+    await rename(tmpPath, resolved);
+    return true;
+  });
 }
 
-export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, fontDir, staticAssets }: BackendOptions = {}): Promise<BoardBackend> {
+function normalizeHostKey(raw: unknown): KnownHostKey | '' {
+  if (typeof raw !== 'string') return '';
+  const key = raw.trim().toLowerCase();
+  if (key === 'antigravity' || key === 'agy') return 'antigravity';
+  if (key === 'opencode') return 'opencode';
+  if (key === 'dsh' || key === 'deepseek-harness' || key === 'deepseek_harness') return 'dsh';
+  return '';
+}
+
+function resolveHostKey(rawHost: unknown, defaultHostKey: KnownHostKey | ''): KnownHostKey | '' {
+  if (typeof rawHost === 'string') {
+    const trimmed = rawHost.trim().toLowerCase();
+    if (trimmed === 'default' || trimmed === 'standalone') return '';
+    const explicit = normalizeHostKey(trimmed);
+    if (explicit) return explicit;
+  }
+  return defaultHostKey;
+}
+
+function clampFontSizeDelta(value: number) {
+  const rounded = Math.round(value);
+  return Math.max(MIN_FONT_SIZE_DELTA, Math.min(MAX_FONT_SIZE_DELTA, rounded === 0 ? 0 : rounded));
+}
+
+function clampLineHeightDelta(value: number) {
+  const rounded = Math.round(value * 100) / 100;
+  const clamped = Math.max(MIN_LINE_HEIGHT_DELTA, Math.min(MAX_LINE_HEIGHT_DELTA, rounded));
+  return Math.abs(clamped) < 0.001 ? 0 : clamped;
+}
+
+export function normalizeSettingsPatch(raw: unknown): UiSettingsPatch | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const fields = raw as Record<string, unknown>;
+  const patch: UiSettingsPatch = {};
+  if (Object.hasOwn(fields, 'fontSizeDelta')) {
+    const val = fields.fontSizeDelta;
+    if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    patch.fontSizeDelta = clampFontSizeDelta(val);
+  }
+  if (Object.hasOwn(fields, 'lineHeightDelta')) {
+    const val = fields.lineHeightDelta;
+    if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    patch.lineHeightDelta = clampLineHeightDelta(val);
+  }
+  if (Object.hasOwn(fields, 'showExited')) {
+    if (typeof fields.showExited !== 'boolean') return null;
+    patch.showExited = fields.showExited;
+  }
+  return Object.keys(patch).length ? patch : null;
+}
+
+function sanitizeStoredSettings(raw: unknown): UiSettingsSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const fields = raw as Record<string, unknown>;
+  const entry: UiSettingsSnapshot = {};
+  if (typeof fields.fontSizeDelta === 'number' && Number.isFinite(fields.fontSizeDelta)) {
+    entry.fontSizeDelta = clampFontSizeDelta(fields.fontSizeDelta);
+  }
+  if (typeof fields.lineHeightDelta === 'number' && Number.isFinite(fields.lineHeightDelta)) {
+    entry.lineHeightDelta = clampLineHeightDelta(fields.lineHeightDelta);
+  }
+  if (typeof fields.showExited === 'boolean') {
+    entry.showExited = fields.showExited;
+  }
+  if (typeof fields.updated_at === 'number' && Number.isFinite(fields.updated_at)) {
+    entry.updated_at = fields.updated_at;
+  }
+  return Object.keys(entry).length ? entry : null;
+}
+
+async function readSettingsCache(settingsPath: string): Promise<UiSettingsCache> {
+  const empty: UiSettingsCache = { version: 1, default: null, hosts: {} };
+  if (!settingsPath) return empty;
+  try {
+    const raw = JSON.parse(await readFile(expandHome(settingsPath), 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return empty;
+    const hosts: Record<string, UiSettingsSnapshot> = {};
+    if (raw.hosts && typeof raw.hosts === 'object' && !Array.isArray(raw.hosts)) {
+      for (const [k, v] of Object.entries(raw.hosts)) {
+        const key = normalizeHostKey(k);
+        const sanitized = sanitizeStoredSettings(v);
+        if (key && sanitized) hosts[key] = sanitized;
+      }
+    }
+    return {
+      version: 1,
+      default: sanitizeStoredSettings(raw.default),
+      hosts,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function resolveEffectiveSettings(cache: UiSettingsCache, hostKey: KnownHostKey | ''): { settings: UiSettings; updatedAt: number } {
+  const hostEntry = hostKey ? cache.hosts[hostKey] : null;
+  const fallback = cache.default;
+  const settings: UiSettings = {
+    fontSizeDelta: hostEntry?.fontSizeDelta ?? fallback?.fontSizeDelta ?? DEFAULT_UI_SETTINGS.fontSizeDelta,
+    lineHeightDelta: hostEntry?.lineHeightDelta ?? fallback?.lineHeightDelta ?? DEFAULT_UI_SETTINGS.lineHeightDelta,
+    showExited: hostEntry?.showExited ?? fallback?.showExited ?? DEFAULT_UI_SETTINGS.showExited,
+  };
+  const updatedAt = Number(hostEntry?.updated_at ?? fallback?.updated_at ?? 0) || 0;
+  return { settings, updatedAt };
+}
+
+let stateTmpSeq = 0;
+const statePathQueues = new Map<string, Promise<unknown>>();
+
+async function withFileLock<T>(resolvedPath: string, fn: () => Promise<T>): Promise<T> {
+  const dir = path.dirname(resolvedPath);
+  await mkdir(dir, { recursive: true });
+  const lockPath = `${resolvedPath}.lock`;
+  const deadline = Date.now() + 3000;
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  while (!handle) {
+    try {
+      handle = await open(lockPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      try {
+        const st = await stat(lockPath);
+        if (Date.now() - st.mtimeMs > 5000) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for file lock: ${path.basename(resolvedPath)}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await handle.close().catch(() => {});
+    await unlink(lockPath).catch(() => {});
+  }
+}
+
+async function runQueuedFileWrite<T>(resolvedPath: string, fn: () => Promise<T>): Promise<T> {
+  const previous = statePathQueues.get(resolvedPath) || Promise.resolve();
+  const next = previous.then(() => withFileLock(resolvedPath, fn));
+  const chain = next.catch(() => undefined);
+  statePathQueues.set(resolvedPath, chain);
+  try {
+    return await next;
+  } finally {
+    if (statePathQueues.get(resolvedPath) === chain) statePathQueues.delete(resolvedPath);
+  }
+}
+
+async function persistUiSettingsPatch(settingsPath: string, hostKey: KnownHostKey | '', patch: UiSettingsPatch) {
+  const resolved = expandHome(settingsPath);
+  return runQueuedFileWrite(resolved, async () => {
+    const current = await readSettingsCache(resolved);
+    const now = Date.now();
+    if (hostKey) {
+      current.hosts[hostKey] = { ...(current.hosts[hostKey] || {}), ...patch, updated_at: now };
+    } else {
+      current.default = { ...(current.default || {}), ...patch, updated_at: now };
+    }
+    const dir = path.dirname(resolved);
+    await mkdir(dir, { recursive: true });
+    stateTmpSeq += 1;
+    const tmpPath = path.join(dir, `.ui-settings.${process.pid}.${now}.${stateTmpSeq}.tmp`);
+    await writeFile(tmpPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
+    await rename(tmpPath, resolved);
+    return resolveEffectiveSettings(current, hostKey);
+  });
+}
+
+export async function createBackend({ conversationId, getConversationId = () => conversationId ?? process.env.REX_SUPERAGENT_CONVERSATION_ID ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? process.env.OPENCODE_SESSION_ID ?? '', getHostLocale, getHostTheme, rexBin, execute = executeFile, loadRegistry = defaultRegistry, themePath, settingsPath, hostName, cacheTtl = CACHE_TTL, staleWhileRevalidate = true, rpc: injectedRpc, webDir = WEB_DIR, vendorDir, fontDir, staticAssets }: BackendOptions = {}): Promise<BoardBackend> {
   const resolvedThemePath = themePath !== undefined ? themePath : (execute === executeFile ? THEME_CACHE_PATH : null);
+  const resolvedSettingsPath = settingsPath !== undefined ? settingsPath : (execute === executeFile ? SETTINGS_CACHE_PATH : null);
+  const defaultHostKey = normalizeHostKey(hostName);
   let themeWriteChain: Promise<void | boolean> = Promise.resolve();
+  let settingsWriteChain: Promise<unknown> = Promise.resolve();
   const saveHostTheme = (entry: HostThemeEntry) => {
     if (!resolvedThemePath || !entry?.theme) return Promise.resolve(false);
     const next = themeWriteChain.then(() => persistHostThemeSnapshot(resolvedThemePath, entry).catch(() => false));
     themeWriteChain = next.catch(() => false);
     return next;
+  };
+  const readSettings = async (rawHost: unknown) => {
+    const hostKey = resolveHostKey(rawHost, defaultHostKey);
+    const cache = resolvedSettingsPath ? await readSettingsCache(resolvedSettingsPath) : { version: 1, default: null, hosts: {} };
+    const { settings, updatedAt } = resolveEffectiveSettings(cache, hostKey);
+    return { ok: true, host: hostKey || 'default', settings, updatedAt, persisted: !!resolvedSettingsPath };
+  };
+  const writeSettings = async (rawHost: unknown, patch: UiSettingsPatch) => {
+    const hostKey = resolveHostKey(rawHost, defaultHostKey);
+    if (!resolvedSettingsPath) {
+      return { ok: true, host: hostKey || 'default', saved: false, settings: { ...DEFAULT_UI_SETTINGS, ...patch }, updatedAt: 0, persisted: false };
+    }
+    const task = settingsWriteChain.then(() => persistUiSettingsPatch(resolvedSettingsPath, hostKey, patch));
+    settingsWriteChain = task.catch(() => undefined);
+    const { settings, updatedAt } = await task;
+    return { ok: true, host: hostKey || 'default', saved: true, settings, updatedAt, persisted: true };
   };
   const binary = rexBin === undefined ? await resolveRexBin() : rexBin;
   const currentHostLocale = async () => {
@@ -873,9 +1086,9 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const hostLocale = await currentHostLocale();
     const hostTheme = await currentHostTheme();
     const homeDir = os.homedir?.() || '';
-    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostLocale, hostTheme, homeDir, counts, agents: selected })).digest('hex').slice(0, 24);
+    const etag = createHash('sha256').update(JSON.stringify({ conversationId: currentConversation, scope, hostName: defaultHostKey, hostLocale, hostTheme, homeDir, counts, agents: selected })).digest('hex').slice(0, 24);
     if (data.etag === etag) return { unchanged: true, etag };
-    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(hostLocale ? { hostLocale } : {}), ...(hostTheme ? { hostTheme } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
+    return { unchanged: false, etag, conversationId: currentConversation, scope, ...(defaultHostKey ? { hostName: defaultHostKey } : {}), ...(hostLocale ? { hostLocale } : {}), ...(hostTheme ? { hostTheme } : {}), ...(homeDir ? { homeDir } : {}), counts, updatedAt: Date.now(), agents: selected };
   }
 
   async function readBlockSnapshot(blockId: string): Promise<BlockSnapshot | null> {
@@ -1058,7 +1271,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
     let themeApplied = false;
     if (themePayload) {
       themeSaved = await saveHostTheme({
-        host: data.host || '',
+        host: resolveHostKey(data.host, defaultHostKey),
         conversationId: data.conversationId || getConversationId() || '',
         theme: themePayload,
       });
@@ -1094,7 +1307,7 @@ export async function createBackend({ conversationId, getConversationId = () => 
     const themePayload = normalizeThemePayload(data.theme);
     if (!themePayload) throw new HttpError(400, 'theme must contain valid theme fields');
     const saved = await saveHostTheme({
-      host: data.host || '',
+      host: resolveHostKey(data.host, defaultHostKey),
       conversationId: data.conversationId || getConversationId() || '',
       theme: themePayload,
     });
@@ -1297,9 +1510,12 @@ export async function createBackend({ conversationId, getConversationId = () => 
           }
         }
       } else {
-        const expectedMethod = ['/api/action', '/api/input', '/api/resize', '/api/theme'].includes(pathname) ? 'POST' : 'GET';
-        if (!['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/action', '/api/input', '/api/resize', '/api/theme'].includes(pathname)) throw new HttpError(404, 'Not Found');
-        if (method !== expectedMethod) throw new HttpError(405, 'Method Not Allowed');
+        const apiPaths = ['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/action', '/api/input', '/api/resize', '/api/theme', '/api/settings'];
+        if (!apiPaths.includes(pathname)) throw new HttpError(404, 'Not Found');
+        const allowedMethods = pathname === '/api/settings'
+          ? ['GET', 'POST']
+          : ['/api/action', '/api/input', '/api/resize', '/api/theme'].includes(pathname) ? ['POST'] : ['GET'];
+        if (!allowedMethods.includes(method)) throw new HttpError(405, 'Method Not Allowed');
         let result;
         if (pathname === '/api/health') result = { ok: true, version: BOARD_VERSION, rexAvailable: !!binary, conversationId: getConversationId() || '' };
         if (pathname === '/api/board') result = await board(data);
@@ -1309,6 +1525,16 @@ export async function createBackend({ conversationId, getConversationId = () => 
         if (pathname === '/api/input') result = await input(data);
         if (pathname === '/api/resize') result = await resize(data);
         if (pathname === '/api/theme') result = await theme(data);
+        if (pathname === '/api/settings') {
+          if (method === 'GET') {
+            result = await readSettings(data.host);
+          } else {
+            const rawPatch = data.settings !== undefined ? data.settings : data;
+            const patch = normalizeSettingsPatch(rawPatch);
+            if (!patch) throw new HttpError(400, 'settings must contain valid preference fields');
+            result = await writeSettings(data.host, patch);
+          }
+        }
         const etag = (result as { etag?: string }).etag;
         const etagHeader: Record<string, string> = etag ? { ETag: `"${etag}"` } : {};
         const conditional = headers['if-none-match'];
@@ -1384,6 +1610,7 @@ async function main() {
     const backend = await createBackend({
       getConversationId: () => app.config?.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '',
       getHostLocale: resolveAntigravityHostLocale,
+      hostName: 'antigravity',
     });
     const adapter = async (method: string, pathname: string, data: RequestData) => {
       const result = await backend.handle(method, pathname, data);
@@ -1391,8 +1618,8 @@ async function main() {
     };
     for (const pathname of ['/', '/full']) app.page(pathname, () => adapter('GET', pathname, {}));
     for (const pathname of Object.keys(STATIC_ASSETS)) app.api(pathname, () => adapter('GET', pathname, {}), 'GET');
-    for (const pathname of ['/api/health', '/api/board', '/api/capture', '/api/stream']) app.api(pathname, data => adapter('GET', pathname, data), 'GET');
-    for (const pathname of ['/api/action', '/api/input', '/api/resize', '/api/theme']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
+    for (const pathname of ['/api/health', '/api/board', '/api/capture', '/api/stream', '/api/settings']) app.api(pathname, data => adapter('GET', pathname, data), 'GET');
+    for (const pathname of ['/api/action', '/api/input', '/api/resize', '/api/theme', '/api/settings']) app.api(pathname, data => adapter('POST', pathname, data), 'POST');
     server = await app.run();
     close = async () => { backend.close?.(); await app.close(); };
   } else {

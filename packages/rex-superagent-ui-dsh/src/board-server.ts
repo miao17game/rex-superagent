@@ -21,6 +21,7 @@ const API_PATHS = new Set([
   '/api/input',
   '/api/resize',
   '/api/theme',
+  '/api/settings',
 ]);
 const MAX_BODY_BYTES = 256 * 1024;
 

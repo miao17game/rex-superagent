@@ -51,7 +51,7 @@ packages/rex-superagent-ui-dsh/
 - Listens only on `127.0.0.1` on an ephemeral port; the Host header must be loopback (`127.0.0.1`, `localhost`, or `[::1]`, optionally with a port) to guard against DNS rebinding.
 - Pages: `GET /` or `/full?token=<hex48>&conversationId=<sessionId>&hostLocale=<lang>`. A missing or wrong token returns a `403` static notice; a valid token injects `window.__REX_BOARD_TOKEN__` into the backend HTML.
 - Static assets (`/app.js`, `/styles.css`, `/preload.js`, `/vendor/*`) need no token; `/api/*` requires the `x-rex-board-token` header and returns `401` otherwise. `apiFetch` in `app.js` adds that header automatically.
-- `GET /api/health`, `/api/board`, `/api/capture`, `/api/stream`, and `POST /api/action`, `/api/input`, `/api/resize`, `/api/theme` are forwarded to the shared backend after the token check; request bodies are capped at 256 KB.
+- `GET /api/health`, `/api/board`, `/api/capture`, `/api/stream`, `GET/POST /api/settings`, and `POST /api/action`, `/api/input`, `/api/resize`, `/api/theme` are forwarded to the shared backend after the token check; request bodies are capped at 256 KB.
 - A fresh random token (24 bytes hex) is generated on every plugin activation.
 
 ### Client (`dist/client.js`)

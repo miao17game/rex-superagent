@@ -660,6 +660,28 @@ async function runTests() {
       const invalidTheme = await themeBackend.handle('POST', '/api/theme', { theme: { palette: ['bad'] } });
       assert.equal(invalidTheme.status, 400);
 
+      // 三个宿主（含 dsh / deepseek-harness 别名与 defaultHostKey 兜底）并发写入 host-theme.json
+      const dshThemeBackend = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, themePath: testThemePath, hostName: 'dsh' });
+      const ocThemeBackend = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, themePath: testThemePath, hostName: 'opencode' });
+      const dshBoard = JSON.parse((await dshThemeBackend.handle('GET', '/api/board', { scope: 'managed' })).body);
+      assert.equal(dshBoard.hostName, 'dsh');
+      await Promise.all([
+        dshThemeBackend.handle('POST', '/api/theme', { conversationId: 'conv-dsh', theme: { ...themeSample, background: '#f5f6f7' } }),
+        ocThemeBackend.handle('POST', '/api/theme', { conversationId: 'conv-oc', theme: { ...themeSample, background: '#fbf1c7' } }),
+      ]);
+      await dshThemeBackend.handle('POST', '/api/theme', { host: 'standalone', conversationId: 'conv-raw', theme: { ...themeSample, background: '#111111' } });
+      const multiHostTheme = JSON.parse(await readFile(testThemePath, 'utf8'));
+      assert.equal(multiHostTheme.hosts.antigravity.background, '#f9f5d7');
+      assert.equal(multiHostTheme.hosts.dsh.background, '#f5f6f7');
+      assert.equal(multiHostTheme.hosts.opencode.background, '#fbf1c7');
+      assert.equal(multiHostTheme.default.background, '#111111');
+      assert.equal(multiHostTheme.conversations['conv-dsh'].background, '#f5f6f7');
+
+      await dshThemeBackend.handle('POST', '/api/theme', { host: 'deepseek-harness', theme: { ...themeSample, background: '#eef1f5' } });
+      const aliasHostTheme = JSON.parse(await readFile(testThemePath, 'utf8'));
+      assert.equal(aliasHostTheme.hosts.dsh.background, '#eef1f5');
+      assert.equal(aliasHostTheme.hosts['deepseek-harness'], undefined);
+
       const snapFilePath = path.join(testThemeDir, 'snap-gone.json');
       await writeFile(snapFilePath, JSON.stringify({
         version: 1,
@@ -884,6 +906,66 @@ async function runTests() {
       assert.equal(boardZh.hostLocale, 'zh-CN');
     } finally {
       await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  await test('ui settings persistence isolates hosts with default fallback and validates input', async () => {
+    const settingsDir = await mkdtemp(path.join(os.tmpdir(), 'rex-ui-settings-'));
+    const settingsFile = path.join(settingsDir, 'ui-settings.json');
+    try {
+      const mock = makeMock();
+      const agy = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, settingsPath: settingsFile, hostName: 'antigravity' });
+      const oc = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, settingsPath: settingsFile, hostName: 'opencode' });
+      const dsh = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, settingsPath: settingsFile, hostName: 'dsh' });
+
+      const initial = JSON.parse((await agy.handle('GET', '/api/settings')).body);
+      assert.equal(initial.ok, true);
+      assert.equal(initial.host, 'antigravity');
+      assert.deepEqual(initial.settings, { fontSizeDelta: 0, lineHeightDelta: 0, showExited: false });
+
+      assert.equal((await agy.handle('DELETE', '/api/settings')).status, 405);
+      assert.equal((await agy.handle('POST', '/api/settings', { settings: { fontSizeDelta: 'bad' } })).status, 400);
+      assert.equal((await agy.handle('POST', '/api/settings', { settings: {} })).status, 400);
+
+      // 写入 default 兜底
+      const defRes = JSON.parse((await agy.handle('POST', '/api/settings', {
+        host: 'standalone',
+        settings: { fontSizeDelta: 1, lineHeightDelta: 0.2, showExited: true },
+      })).body);
+      assert.equal(defRes.host, 'default');
+      assert.deepEqual(defRes.settings, { fontSizeDelta: 1, lineHeightDelta: 0.2, showExited: true });
+
+      // 三个宿主并行写入，验证串行化与按宿主隔离
+      await Promise.all([
+        agy.handle('POST', '/api/settings', { settings: { fontSizeDelta: 2 } }),
+        agy.handle('POST', '/api/settings', { settings: { lineHeightDelta: -0.3 } }),
+        oc.handle('POST', '/api/settings', { settings: { fontSizeDelta: -1, showExited: false } }),
+        dsh.handle('POST', '/api/settings', { settings: { fontSizeDelta: 999, lineHeightDelta: 0.1 } }),
+      ]);
+
+      // 模拟重启（新建实例从文件读回）
+      const agyReloaded = await createBackend({ rexBin: '/mock/rex', execute: mock.execute, settingsPath: settingsFile, hostName: 'antigravity' });
+      const agyGot = JSON.parse((await agyReloaded.handle('GET', '/api/settings')).body);
+      assert.equal(agyGot.host, 'antigravity');
+      assert.deepEqual(agyGot.settings, { fontSizeDelta: 2, lineHeightDelta: -0.3, showExited: true });
+
+      const ocGot = JSON.parse((await oc.handle('GET', '/api/settings')).body);
+      assert.equal(ocGot.host, 'opencode');
+      assert.deepEqual(ocGot.settings, { fontSizeDelta: -1, lineHeightDelta: 0.2, showExited: false });
+
+      const dshGot = JSON.parse((await dsh.handle('GET', '/api/settings')).body);
+      assert.equal(dshGot.host, 'dsh');
+      assert.deepEqual(dshGot.settings, { fontSizeDelta: 66, lineHeightDelta: 0.1, showExited: true });
+
+      // 重置为 0 时覆盖写入而不是丢失
+      const resetRes = JSON.parse((await agyReloaded.handle('POST', '/api/settings', {
+        settings: { fontSizeDelta: 0, lineHeightDelta: 0 },
+      })).body);
+      assert.deepEqual(resetRes.settings, { fontSizeDelta: 0, lineHeightDelta: 0, showExited: true });
+      const agyAfterReset = JSON.parse((await agyReloaded.handle('GET', '/api/settings')).body);
+      assert.deepEqual(agyAfterReset.settings, { fontSizeDelta: 0, lineHeightDelta: 0, showExited: true });
+    } finally {
+      await rm(settingsDir, { recursive: true, force: true });
     }
   });
 

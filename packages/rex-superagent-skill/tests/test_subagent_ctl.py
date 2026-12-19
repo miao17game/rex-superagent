@@ -424,6 +424,38 @@ class AgentConfigTests(unittest.TestCase):
             self.assertEqual(payload["options"]["theme"]["background"], "#f9f5d7")
             self.assertEqual(len(payload["options"]["theme"]["palette"]), 16)
 
+    def test_resolve_spawn_theme_supports_dsh_key_and_legacy_alias(self):
+        theme_path = self.root / "state" / "host-theme.json"
+        theme_path.parent.mkdir(parents=True, exist_ok=True)
+        base = {
+            "scheme": "light",
+            "foreground": "#1d1f21",
+            "background": "#ffffff",
+            "palette": [f"{i}=#112233" for i in range(16)],
+        }
+        theme_path.write_text(json.dumps({
+            "version": 1,
+            "default": {**base, "background": "#dddddd"},
+            "hosts": {
+                "dsh": {**base, "background": "#eef1f5"},
+                "deepseek-harness": {**base, "background": "#cccccc"},
+            },
+        }), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"REX_SUPERAGENT_THEME_PATH": str(theme_path), "DSH_SESSION_ID": "dsh-sess-1"}, clear=False):
+            resolved = controller.resolve_spawn_theme()
+            self.assertEqual(resolved["background"], "#eef1f5")
+
+        theme_path.write_text(json.dumps({
+            "version": 1,
+            "default": {**base, "background": "#dddddd"},
+            "hosts": {
+                "deepseek-harness": {**base, "background": "#cccccc"},
+            },
+        }), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"REX_SUPERAGENT_THEME_PATH": str(theme_path), "DSH_SESSION_ID": "dsh-sess-2"}, clear=False):
+            resolved = controller.resolve_spawn_theme()
+            self.assertEqual(resolved["background"], "#cccccc")
+
     def test_stop_close_forwards_session_and_marks_registry_closed(self):
         reg_path = self.root / "state" / "registry.json"
         snap_dir = self.root / "state" / "snapshots"

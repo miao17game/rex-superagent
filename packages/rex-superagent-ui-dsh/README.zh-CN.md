@@ -51,7 +51,7 @@ packages/rex-superagent-ui-dsh/
 - 仅监听 `127.0.0.1` 的随机端口，Host 头只接受 loopback（`127.0.0.1` / `localhost` / `[::1]`，可带端口），防止 DNS rebinding。
 - 页面：`GET /` 或 `/full?token=<hex48>&conversationId=<sessionId>&hostLocale=<lang>`。缺失或错误的 token 返回 `403` 静态提示页；正确时在后端返回的 HTML 中注入 `window.__REX_BOARD_TOKEN__`。
 - 静态资源（`/app.js`、`/styles.css`、`/preload.js`、`/vendor/*`）无需 token；`/api/*` 必须携带 `x-rex-board-token` 请求头，否则返回 `401`；`app.js` 的 `apiFetch` 会自动补该请求头。
-- `GET /api/health`、`/api/board`、`/api/capture`、`/api/stream`，以及 `POST /api/action`、`/api/input`、`/api/resize`、`/api/theme` 均经由带 token 的校验转发给共享后端；请求体上限 256 KB。
+- `GET /api/health`、`/api/board`、`/api/capture`、`/api/stream`、`GET/POST /api/settings`，以及 `POST /api/action`、`/api/input`、`/api/resize`、`/api/theme` 均经由带 token 的校验转发给共享后端；请求体上限 256 KB。
 - 每次插件激活生成新的随机 token（24 字节 hex）。
 
 ### Client 端（`dist/client.js`）

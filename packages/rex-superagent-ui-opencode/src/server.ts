@@ -219,6 +219,7 @@ function getOrStartSharedBoardHost(): Promise<SharedBoardHost> {
         rexBin: undefined,
         staticAssets,
         fontDir: resolveHostFontDir,
+        hostName: "opencode",
       });
       const server = await startStandaloneServer({ port: 0, backend });
       const addr = server.address();
