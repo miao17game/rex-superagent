@@ -859,6 +859,128 @@ class EventBusAndWatchTests(unittest.TestCase):
         self.assertTrue(s_out["task_sent"])
         self.assertEqual(s_out["events"][0]["done_payload"], "combo-ok")
 
+    def test_idle_without_done_fires_once_per_snapshot_and_stays_active(self):
+        import time as _time
+        done_file = self.root / "idle.done.json"
+        controller.record_block_event(
+            "block:idle1", last_action="spawn", session_id="ses:1", label="Cdx - Idle",
+            agent_type="codex", cwd=str(self.root), task_text="Task with done_file", done_file=str(done_file),
+        )
+        idle_state = {
+            "block_id": "block:idle1", "session_id": "ses:1", "agent_type": "codex",
+            "status": "idle", "child_pids": [], "tail_preview": ["Question 1?", "› "],
+        }
+        with mock.patch.object(controller, "get_block_details", return_value=idle_state):
+            # First poll seeds last_output_sig and idle_since_ms
+            evs1, active1, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05)
+            self.assertEqual(evs1, [])
+            self.assertEqual(active1, ["block:idle1"])
+            _time.sleep(0.08)
+            evs2, active2, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05)
+            self.assertEqual(len(evs2), 1)
+            self.assertEqual(evs2[0]["event"], "idle")
+            self.assertEqual(evs2[0]["reason"], "idle_without_done")
+            self.assertFalse(evs2[0]["completed"])
+            # Non-terminal: block stays active
+            self.assertEqual(active2, ["block:idle1"])
+            # Same unchanged idle snapshot must not fire again
+            _time.sleep(0.08)
+            evs3, active3, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05)
+            self.assertEqual(evs3, [])
+            self.assertEqual(active3, ["block:idle1"])
+
+        # After new output/activity and returning to idle, a fresh idle event may fire once
+        busy_state = {**idle_state, "status": "busy", "tail_preview": ["Working again..."]}
+        idle_state_2 = {**idle_state, "tail_preview": ["Question 2?", "› "]}
+        with mock.patch.object(controller, "get_block_details", return_value=busy_state):
+            evs_b, _, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05)
+            self.assertEqual(evs_b, [])
+        with mock.patch.object(controller, "get_block_details", return_value=idle_state_2):
+            evs_i1, _, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05)
+            self.assertEqual(evs_i1, [])
+            _time.sleep(0.08)
+            evs_i2, active_i2, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05)
+            self.assertEqual(len(evs_i2), 1)
+            self.assertEqual(evs_i2[0]["event"], "idle")
+            self.assertEqual(active_i2, ["block:idle1"])
+
+    def test_idle_without_done_disabled_when_idle_timeout_zero(self):
+        import time as _time
+        done_file = self.root / "idle-off.done.json"
+        controller.record_block_event(
+            "block:idle0", last_action="spawn", session_id="ses:1", label="Cdx - IdleOff",
+            agent_type="codex", cwd=str(self.root), task_text="Task with idle disabled", done_file=str(done_file),
+        )
+        idle_state = {
+            "block_id": "block:idle0", "session_id": "ses:1", "agent_type": "codex",
+            "status": "idle", "child_pids": [], "tail_preview": ["› "],
+        }
+        with mock.patch.object(controller, "get_block_details", return_value=idle_state):
+            controller.poll_scope_once("conv-bus-1", idle_timeout=0.0)
+            _time.sleep(0.06)
+            evs, active, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.0)
+        self.assertEqual(evs, [])
+        self.assertEqual(active, ["block:idle0"])
+
+    def test_error_status_and_unknown_stall_detection(self):
+        import time as _time
+        done_err = self.root / "err.done.json"
+        done_unk = self.root / "unk.done.json"
+        controller.record_block_event(
+            "block:err", last_action="spawn", session_id="ses:1", label="Cdx - Err",
+            agent_type="codex", cwd=str(self.root), task_text="Error task", done_file=str(done_err),
+        )
+        controller.record_block_event(
+            "block:unk", last_action="spawn", session_id="ses:1", label="Cdx - Unk",
+            agent_type="codex", cwd=str(self.root), task_text="Unknown task", done_file=str(done_unk),
+        )
+
+        def fake_details(bid, **kw):
+            if bid == "block:err":
+                return {
+                    "block_id": "block:err", "session_id": "ses:1", "agent_type": "codex",
+                    "status": "error", "child_pids": [], "tail_preview": ["Unable to complete action"],
+                }
+            return {
+                "block_id": "block:unk", "session_id": "ses:1", "agent_type": "codex",
+                "status": "unknown", "child_pids": [], "tail_preview": ["ambiguous screen"],
+            }
+
+        with mock.patch.object(controller, "get_block_details", side_effect=fake_details):
+            # 1st poll: error hits=1 (no event yet), unknown records activity timestamp
+            evs1, active1, _ = controller.poll_scope_once("conv-bus-1", stall_timeout=0.05)
+            self.assertEqual(evs1, [])
+            self.assertEqual(set(active1), {"block:err", "block:unk"})
+            _time.sleep(0.08)
+            # 2nd poll: error hits=2 -> emits error; unknown silent >= 0.05s -> emits stalled
+            evs2, active2, _ = controller.poll_scope_once("conv-bus-1", stall_timeout=0.05)
+        by_block = {ev["block_id"]: ev for ev in evs2}
+        self.assertEqual(by_block["block:err"]["event"], "error")
+        self.assertEqual(by_block["block:err"]["reason"], "error")
+        self.assertEqual(by_block["block:unk"]["event"], "stalled")
+        self.assertEqual(by_block["block:unk"]["reason"], "stalled")
+        self.assertEqual(set(active2), {"block:err", "block:unk"})
+
+    def test_notify_progress_queues_non_terminal_event_without_dedup(self):
+        done_file = self.root / "prog.done.json"
+        controller.record_block_event(
+            "block:prog", last_action="spawn", session_id="ses:1", label="OC - Prog",
+            agent_type="opencode", cwd=str(self.root), task_text="Progress task", done_file=str(done_file),
+        )
+        rc1, out1 = self._run_ctl("notify", "--block", "block:prog", "--event", "progress", "--message", "step-1", "--json")
+        rc2, out2 = self._run_ctl("notify", "--block", "block:prog", "--event", "progress", "--message", "step-2", "--json")
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out1["queued_event"]["event"], "progress")
+        self.assertEqual(out1["queued_event"]["message"], "step-1")
+        self.assertEqual(out2["queued_event"]["event"], "progress")
+        self.assertEqual(out2["queued_event"]["message"], "step-2")
+
+        rc_a, res_a = self._run_ctl("await", "--conv", "--json")
+        self.assertEqual(rc_a, 0)
+        self.assertEqual([ev["message"] for ev in res_a["events"]], ["step-1", "step-2"])
+        self.assertEqual(res_a["still_running"], ["block:prog"])
+
 
 class WatcherDaemonIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -1054,6 +1176,105 @@ class WatcherDaemonIntegrationTests(unittest.TestCase):
             _time.sleep(0.05)
         self.assertFalse(os.path.exists(paths["socket_path"]))
         self.assertFalse(os.path.exists(paths["pid_path"]))
+
+    def test_daemon_notify_progress_and_dynamic_idle_timeout_override(self):
+        import time as _time
+        done_file = self.root / "daemon-idle.done.json"
+        # Use a mock rex that reports codex idle prompt with no child_pids
+        idle_rex = self.root / "bin" / "rex-idle"
+        idle_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['block', 'inspect']:\n"
+            "    print(json.dumps({'block_id': args[-1], 'session_id': 'ses:mock', 'label': 'Cdx - Idle', 'cwd': '/tmp', 'process': {'foreground': {'pid': 99999, 'name': 'codex', 'argv0': 'codex'}, 'last_exit': None}}))\n"
+            "elif args[:2] == ['block', 'call']:\n"
+            "    if 'title' in args:\n"
+            "        print(json.dumps({'title': 'idle'}))\n"
+            "    else:\n"
+            "        print(json.dumps({'foreground': {'pid': 99999, 'name': 'codex', 'argv0': 'codex'}, 'last_exit': None}))\n"
+            "elif args[:1] == ['capture']:\n"
+            "    print('Paused at prompt\\n› ')\n"
+            "elif args[:2] == ['session', 'inspect']:\n"
+            "    print(json.dumps({'session_id': 'ses:mock', 'windows': [{'window_id': 'win:1', 'label': 'Cdx - Idle', 'blocks': [{'block_id': 'block:di1', 'label': 'Cdx - Idle'}]}]}))\n"
+            "else:\n"
+            "    print('{}')\n",
+            encoding="utf-8",
+        )
+        idle_rex.chmod(0o755)
+        env = {**self.base_env, "REX_BIN": str(idle_rex), "REX_SUPERAGENT_CONVERSATION_ID": "conv-daemon-idle"}
+
+        def _stop_idle_daemon():
+            subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "daemon", "stop", "--conv-id", "conv-daemon-idle", "--json"],
+                env=env, capture_output=True, text=True,
+            )
+            with mock.patch.dict(os.environ, env, clear=True):
+                paths = controller.resolve_watcher_paths("conv-daemon-idle")
+            for _ in range(40):
+                if not os.path.exists(paths["socket_path"]):
+                    break
+                _time.sleep(0.05)
+
+        self.addCleanup(_stop_idle_daemon)
+
+        with mock.patch.dict(os.environ, env, clear=True):
+            controller.record_block_event(
+                "block:di1", last_action="spawn", session_id="ses:mock", label="Cdx - Idle",
+                agent_type="codex", cwd=str(self.root), task_text="Daemon idle test", done_file=str(done_file),
+            )
+
+        # Start daemon with default 180s idle-timeout and fast poll interval
+        subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "daemon", "start",
+                "--conv-id", "conv-daemon-idle",
+                "--interval", "0.2",
+                "--idle-timeout", "180",
+                "--idle-ttl", "2.0",
+                "--json",
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+
+        # 1) notify --event progress wakes await immediately and keeps block active
+        await_p = subprocess.Popen(
+            [
+                sys.executable, str(SCRIPT_PATH), "await", "--conv",
+                "--conv-id", "conv-daemon-idle", "--idle-timeout", "180", "--timeout", "10", "--json",
+            ],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        _time.sleep(0.2)
+        subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "notify",
+                "--block", "block:di1", "--event", "progress",
+                "--message", "checkpoint-1", "--conv-id", "conv-daemon-idle", "--json",
+            ],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        stdout_p, stderr_p = await_p.communicate(timeout=5)
+        self.assertEqual(await_p.returncode, 0, stderr_p)
+        data_p = json.loads(stdout_p)
+        self.assertEqual(data_p["events"][0]["event"], "progress")
+        self.assertEqual(data_p["events"][0]["message"], "checkpoint-1")
+        self.assertEqual(data_p["still_running"], ["block:di1"])
+
+        # 2) Passing --idle-timeout 0.15 on await dynamically overrides running daemon's 180s threshold
+        await_i = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "await", "--conv",
+                "--conv-id", "conv-daemon-idle", "--idle-timeout", "0.15", "--timeout", "5", "--json",
+            ],
+            env=env, capture_output=True, text=True, timeout=6,
+        )
+        self.assertEqual(await_i.returncode, 0, await_i.stderr)
+        data_i = json.loads(await_i.stdout)
+        self.assertEqual(data_i["status"], "events")
+        self.assertEqual(data_i["events"][0]["event"], "idle")
+        self.assertEqual(data_i["events"][0]["reason"], "idle_without_done")
+        self.assertEqual(data_i["still_running"], ["block:di1"])
 
     def test_find_session_and_list_distinguish_missing_session_from_rex_error(self):
         import argparse

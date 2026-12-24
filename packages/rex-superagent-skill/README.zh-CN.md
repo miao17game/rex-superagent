@@ -116,12 +116,12 @@ python3 -m py_compile scripts/subagent_ctl.py \
 | `spawn` | 创建受控子代理并可选下发首个任务 | 必填 `--agent`；常用 `--cwd`、`--topic` / `--label`、`--model`（优先级：`--model` > 配置 `default_model` > 默认）、`--yolo`（仅支持配置了 `yolo_cli` 的 Agent，默认仅 `codex`）、`--allow-disabled`（放行任意禁用 Agent，兼容 `--allow-dsh` / `--allow-antigravity`）、`--conv-id`、`--wait-ready`（`--ready-timeout` 默认 30s）、`--task` / `--task-file`、`--auto-done` / `--done-file`、`--await`（`--watch`）、`--wait`（`--timeout` 默认 180s）。布局默认在当前 Rex 桌面打开可见 Tab（等价于 `--window`）；仅当明确希望后台隐藏运行不改动桌面布局时显式传 `--detached`（`--cols` 120，`--rows` 36，不可与 `--window`/`--split` 混用）；也可用 `--split right\|left\|above\|below --target-block <id>` 分屏 |
 | `send <block_id>` | 向已有的 `idle` 受控子代理追加任务 | `--task` / `--task-file`、`--auto-done` / `--done-file`、`--conv-id`、`--force`（跳过忙碌状态检查）、`--await`（`--watch`）、`--wait`（`--timeout` 默认 180s）、`--allow-unmanaged` |
 | `wait <block_id>` | 同步轮询短任务直到 `idle` 或 `exited`（不检查完成标记文件） | `--timeout`（默认 180s）、`--interval`（默认 2s）、`--lines`（默认 40） |
-| `await` | 基于按会话事件总线阻塞等待下一个回调事件或全部完成（推荐） | `--conv`（默认开启）、`--block <id>`（可多次指定）、`--conv-id`、`--timeout`（默认 0 不限时）、`--stall-timeout`（默认 900s 僵死检测）、`--no-ack`、`--no-daemon`、`--callback-cmd`、`--lines`（40）。收到事件或 `all_done` 返回 `0`，显式 `--timeout` 超时返回 `2` |
-| `watch [block_id]` | 监听单个块（或传 `--conv` 聚合全会话）真实完成，接入持久化事件队列 | `--conv`、`--done-file`、`--timeout`（默认 0 不限时）、`--stall-timeout`（默认 900s）、`--interval`（默认 2s）、`--debounce`（默认 6s）、`--ignore-children`、`--no-daemon`、`--lines`（40）。完成返回 `0`，未完成/审批/异常返回 `2` |
+| `await` | 基于按会话事件总线阻塞等待下一个回调事件或全部完成（推荐） | `--conv`（默认开启）、`--block <id>`（可多次指定）、`--conv-id`、`--timeout`（默认 0 不限时）、`--idle-timeout`（默认 180s，带 `done_file` 时持续空闲兜底唤醒，`0` 关闭）、`--stall-timeout`（默认 900s 僵死检测）、`--no-ack`、`--no-daemon`、`--callback-cmd`、`--lines`（40）。收到事件或 `all_done` 返回 `0`，显式 `--timeout` 超时返回 `2` |
+| `watch [block_id]` | 监听单个块（或传 `--conv` 聚合全会话）真实完成，接入持久化事件队列 | `--conv`、`--done-file`、`--timeout`（默认 0 不限时）、`--idle-timeout`（默认 180s，`0` 关闭）、`--stall-timeout`（默认 900s）、`--interval`（默认 2s）、`--debounce`（默认 6s）、`--ignore-children`、`--no-daemon`、`--lines`（40）。完成返回 `0`，未完成/审批/异常返回 `2` |
 | `notify` | 从子代理或 Hook 主动推送回调事件到监听守护进程 | `--block <id>`（必填）、`--event done\|approval\|error\|progress`、`--file <path>`、`--message <text>`、`--conv-id`、`--callback-cmd` |
 | `events` | 查看持久化的事件队列与当前会话 `orchestration` 编排状态 | `--conv-id`、`--unacked`、`--limit`（默认 20） |
 | `ack` | 显式确认已消费的回调事件游标 | `--seq <N>`、`--block <id>`、`--conv-id` |
-| `daemon <action>` | 管理或查看按会话独立的后台 Watcher Daemon（`start\|stop\|status\|run`） | `--conv-id`、`--interval`、`--debounce`、`--stall-timeout`、`--idle-ttl`（120s）、`--callback-cmd` |
+| `daemon <action>` | 管理或查看按会话独立的后台 Watcher Daemon（`start\|stop\|status\|run`） | `--conv-id`、`--interval`、`--debounce`、`--idle-timeout`（180s）、`--stall-timeout`（900s）、`--idle-ttl`（120s）、`--callback-cmd` |
 | `approve <block_id>` | 放行 `waiting_approval` 权限或信任目录弹窗 | `--text`（按键前先输入的文本，如 `y`）、`--key`（默认 `enter`）、`--await`（`--watch`，放行后直接续等回调）、`--allow-unmanaged` |
 | `temp-dir` | 解析并创建工作区被 `.gitignore` 忽略的临时目录 | `--cwd`；按 `.tmp` > `.temp` > `logs` > `tmp` > `temp` 优先级检查。Git 仓库中 5 个均未被忽略时直接报错 |
 | `stop [block_ids...]` | 中断（发送 `Ctrl+C`）或关闭一个或多个受控块 | `--close`（关闭块而非发 Ctrl+C）、`--all`、`--agent`、`--idle-only`、`--session`、`--cwd`、`--allow-unmanaged` |
@@ -141,8 +141,8 @@ python3 -m py_compile scripts/subagent_ctl.py \
 ### 2. 按会话 Watcher Daemon 与持久化事件队列
 
 - **零外部依赖事件总线**：事件队列存储在状态目录的 `watchers/<scope_hash>.events.json`（受 `.events.lock` 文件锁与原子写保护），并由按对话按需拉起、全部任务收口且超过 `--idle-ttl`（默认 120s）后自动退出的纯 Python stdlib 后台进程（经 `AF_UNIX` Unix Domain Socket 通信）持续维护。
-- **至少一次投递（At-Least-Once）**：状态跃迁（`completed`、`waiting_approval`、`exited`、`stalled`、`error`）先分配单调递增 `seq` 落盘，再唤醒等待端；在被 `await` 确认收妥或显式 `ack` 前始终处于 `unacked` 状态，即使发生上下文 Compact 或宿主强制终止了后台命令，事件也不会丢失。
-- **取消 600s 假超时**：`await` 与 `watch` 默认 `--timeout 0`（任务存活期间不设总时长上限），改用 `--stall-timeout`（默认 `900s`）仅在 `busy`、无子进程且终端无新输出时识别真僵死。
+- **至少一次投递（At-Least-Once）**：状态跃迁（`completed`、`waiting_approval`、`idle`、`progress`、`exited`、`stalled`、`error`）先分配单调递增 `seq` 落盘，再唤醒等待端；在被 `await` 确认收妥或显式 `ack` 前始终处于 `unacked` 状态，即使发生上下文 Compact 或宿主强制终止了后台命令，事件也不会丢失。
+- **取消 600s 假超时**：`await` 与 `watch` 默认 `--timeout 0`（任务存活期间不设总时长上限）。带 `--done-file` 时，若终端无子进程且画面静止处于 `idle` 超过 `--idle-timeout`（默认 `180s`，`0` 关闭）仍未交付 `done_file`，会触发非终态 `idle` 事件（`reason: "idle_without_done"`）；`--stall-timeout`（默认 `900s`）则在 `busy`/`unknown`、无子进程且终端无新输出时识别真僵死。
 - **外部回调扩展口**：支持通过 `--callback-cmd <cmd>` 或 `REX_SUPERAGENT_CALLBACK_CMD` 配置异步回调命令，在每次新事件入队时接收事件 JSON（`stdin` + `REX_SUPERAGENT_EVENT_*` 环境变量）。
 
 ### 3. 完成契约（`done_file` + `notify`）

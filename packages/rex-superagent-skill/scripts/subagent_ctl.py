@@ -2141,7 +2141,12 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 
     scope_id = normalize_scope_id(getattr(args, "conv_id", None))
     if result.get("task_sent") or done_file:
-        ensure_watcher_daemon_if_active(scope_id, callback_cmd=getattr(args, "callback_cmd", None))
+        ensure_watcher_daemon_if_active(
+            scope_id,
+            stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
+            callback_cmd=getattr(args, "callback_cmd", None),
+        )
 
     if getattr(args, "await_after", False) and (result.get("task_sent") or done_file):
         await_res = _await_via_daemon_or_local(
@@ -2149,6 +2154,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             block_ids=[block_id],
             timeout=getattr(args, "await_timeout", 0.0),
             stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
             lines=args.lines,
             auto_ack=True,
             use_daemon=not getattr(args, "no_daemon", False),
@@ -2258,13 +2264,19 @@ def cmd_send(args: argparse.Namespace) -> int:
         if isinstance(reg_rec, dict) and str(reg_rec.get("conversation_id") or "").strip():
             scope_id = str(reg_rec["conversation_id"]).strip()
 
-    ensure_watcher_daemon_if_active(scope_id, callback_cmd=getattr(args, "callback_cmd", None))
+    ensure_watcher_daemon_if_active(
+        scope_id,
+        stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+        idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
+        callback_cmd=getattr(args, "callback_cmd", None),
+    )
 
     if getattr(args, "await_after", False):
         await_res = _await_via_daemon_or_local(
             scope_id,
             timeout=getattr(args, "await_timeout", 0.0),
             stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
             lines=args.lines,
             auto_ack=True,
             use_daemon=not getattr(args, "no_daemon", False),
@@ -2320,6 +2332,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 EVENTS_VERSION = 1
 MAX_EVENT_HISTORY = 50
 DEFAULT_STALL_TIMEOUT = 900.0
+DEFAULT_IDLE_TIMEOUT = 180.0
 DEFAULT_DAEMON_IDLE_TTL = 120.0
 DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_DEBOUNCE = 6.0
@@ -2712,6 +2725,32 @@ def get_unacked_events(
         return out, ack_seq, next_seq
 
 
+def _resolve_notify_event(
+    event_kind: str,
+    rec: dict[str, Any],
+    *,
+    done_file: str | None = None,
+    message: str | None = None,
+) -> tuple[str, str | None, Any]:
+    """Map an explicit notify event kind to (event_type, dedup_key, payload)."""
+    if event_kind == "poke":
+        return "", None, None
+    payload_val: Any = message
+    if done_file and os.path.isfile(done_file) and os.path.getsize(done_file) > 0:
+        payload_val = read_done_payload(done_file)
+    gen = int(rec.get("task_generation") or 0)
+    app_epoch = int(rec.get("approval_epoch") or 0)
+    if event_kind == "done" and (payload_val is not None or message is not None or not done_file):
+        return "completed", f"gen:{gen}:completed", payload_val
+    if event_kind == "approval":
+        return "waiting_approval", f"gen:{gen}:app:{app_epoch}:waiting_approval", payload_val
+    if event_kind == "error":
+        return "error", f"gen:{gen}:error", payload_val
+    if event_kind == "progress":
+        return "progress", None, payload_val
+    return "", None, None
+
+
 def poll_scope_once(
     scope_id: str,
     *,
@@ -2719,6 +2758,7 @@ def poll_scope_once(
     ad_hoc_blocks: dict[str, dict[str, Any]] | None = None,
     debounce: float = DEFAULT_DEBOUNCE,
     stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
     ignore_children: bool = False,
     lines: int = 40,
     callback_cmd: str | None = None,
@@ -2765,7 +2805,10 @@ def poll_scope_once(
             if tracker.get("generation") != gen:
                 tracker["generation"] = gen
                 tracker["idle_since_ms"] = None
+                tracker["idle_epoch"] = 0
                 tracker["approval_hits"] = 0
+                tracker["error_hits"] = 0
+                tracker["error_epoch"] = 0
                 tracker["last_activity_ms"] = now_mono_ms
                 tracker["stall_epoch"] = 0
             if tracker.get("approval_epoch") != app_epoch:
@@ -2815,6 +2858,8 @@ def poll_scope_once(
             if status == "waiting_approval":
                 hits = int(tracker.get("approval_hits") or 0) + 1
                 tracker["approval_hits"] = hits
+                tracker["error_hits"] = 0
+                tracker["idle_since_ms"] = None
                 tracker["last_activity_ms"] = now_mono_ms
                 waiting_approval_ids.append(bid)
                 if hits >= 2:
@@ -2835,6 +2880,35 @@ def poll_scope_once(
                 continue
 
             tracker["approval_hits"] = 0
+
+            if status == "error":
+                err_hits = int(tracker.get("error_hits") or 0) + 1
+                tracker["error_hits"] = err_hits
+                tracker["idle_since_ms"] = None
+                tracker["last_activity_ms"] = now_mono_ms
+                if err_hits >= 2:
+                    err_epoch = int(tracker.get("error_epoch") or 0)
+                    ev = _append_event_locked(
+                        ev_state,
+                        scope_id=scope_id,
+                        block_id=bid,
+                        dedup_key=f"gen:{gen}:err:{err_epoch}:error",
+                        event_type="error",
+                        reason="error",
+                        rec=rec,
+                        done_file=done_file,
+                        block_state=details,
+                    )
+                    if ev:
+                        new_events.append(ev)
+                active_block_ids.append(bid)
+                continue
+
+            if int(tracker.get("error_hits") or 0) > 0:
+                err_epoch = int(tracker.get("error_epoch") or 0)
+                if f"gen:{gen}:err:{err_epoch}:error" in (tracker.get("emitted_keys") or []):
+                    tracker["error_epoch"] = err_epoch + 1
+                tracker["error_hits"] = 0
 
             if done_file:
                 if os.path.exists(done_file) and os.path.getsize(done_file) > 0:
@@ -2871,6 +2945,37 @@ def poll_scope_once(
                     if ev:
                         new_events.append(ev)
                     continue
+                if status == "idle" and not has_children and idle_timeout and idle_timeout > 0:
+                    if tail_sig == tracker.get("last_output_sig"):
+                        idle_since = tracker.get("idle_since_ms")
+                        if idle_since is None:
+                            tracker["idle_since_ms"] = now_mono_ms
+                        elif (now_mono_ms - int(idle_since)) >= int(idle_timeout * 1000):
+                            idle_epoch = int(tracker.get("idle_epoch") or 0)
+                            ev = _append_event_locked(
+                                ev_state,
+                                scope_id=scope_id,
+                                block_id=bid,
+                                dedup_key=f"gen:{gen}:idle:{idle_epoch}:idle",
+                                event_type="idle",
+                                reason="idle_without_done",
+                                rec=rec,
+                                done_file=done_file,
+                                block_state=details,
+                                message=f"Idle without done_file for >= {idle_timeout:g}s",
+                            )
+                            if ev:
+                                new_events.append(ev)
+                    else:
+                        idle_epoch = int(tracker.get("idle_epoch") or 0)
+                        if f"gen:{gen}:idle:{idle_epoch}:idle" in (tracker.get("emitted_keys") or []):
+                            tracker["idle_epoch"] = idle_epoch + 1
+                        tracker["idle_since_ms"] = now_mono_ms
+                else:
+                    idle_epoch = int(tracker.get("idle_epoch") or 0)
+                    if f"gen:{gen}:idle:{idle_epoch}:idle" in (tracker.get("emitted_keys") or []):
+                        tracker["idle_epoch"] = idle_epoch + 1
+                    tracker["idle_since_ms"] = None
             else:
                 if status == "exited":
                     ev = _append_event_locked(
@@ -2889,7 +2994,9 @@ def poll_scope_once(
                 if status == "idle" and not has_children:
                     if tail_sig == tracker.get("last_output_sig"):
                         idle_since = tracker.get("idle_since_ms")
-                        if idle_since is not None and (now_mono_ms - int(idle_since)) >= int(debounce * 1000):
+                        if idle_since is None:
+                            tracker["idle_since_ms"] = now_mono_ms
+                        elif (now_mono_ms - int(idle_since)) >= int(debounce * 1000):
                             ev = _append_event_locked(
                                 ev_state,
                                 scope_id=scope_id,
@@ -2908,12 +3015,12 @@ def poll_scope_once(
                 else:
                     tracker["idle_since_ms"] = None
 
-            # Activity & stall tracking (only fire stalled if busy without child_pids and silent >= stall_timeout)
+            # Activity & stall tracking (fire stalled when busy/unknown without child_pids and silent >= stall_timeout)
             prev_sig = tracker.get("last_output_sig")
-            if tail_sig != prev_sig or has_children or status != "busy":
+            if tail_sig != prev_sig or has_children or status not in ("busy", "unknown"):
                 tracker["last_output_sig"] = tail_sig
                 tracker["last_activity_ms"] = now_mono_ms
-                if status != "busy" or tail_sig != prev_sig or has_children:
+                if status not in ("busy", "unknown") or tail_sig != prev_sig or has_children:
                     tracker["stall_epoch"] = int(tracker.get("stall_epoch") or 0) + (
                         1 if f"gen:{gen}:stall:{int(tracker.get('stall_epoch') or 0)}:stalled" in (tracker.get("emitted_keys") or []) else 0
                     )
@@ -2931,7 +3038,7 @@ def poll_scope_once(
                         rec=rec,
                         done_file=done_file,
                         block_state=details,
-                        message=f"No output or child process activity for >= {int(stall_timeout)}s",
+                        message=f"No output or child process activity for >= {stall_timeout:g}s",
                     )
                     if ev:
                         new_events.append(ev)
@@ -3019,6 +3126,7 @@ def ensure_watcher_daemon(
     interval: float = DEFAULT_POLL_INTERVAL,
     debounce: float = DEFAULT_DEBOUNCE,
     stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
     idle_ttl: float = DEFAULT_DAEMON_IDLE_TTL,
     callback_cmd: str | None = None,
     wait_ready_secs: float = 2.5,
@@ -3044,6 +3152,8 @@ def ensure_watcher_daemon(
         str(debounce),
         "--stall-timeout",
         str(stall_timeout),
+        "--idle-timeout",
+        str(idle_timeout),
         "--idle-ttl",
         str(idle_ttl),
     ]
@@ -3089,6 +3199,7 @@ def run_watcher_daemon(
     interval: float = DEFAULT_POLL_INTERVAL,
     debounce: float = DEFAULT_DEBOUNCE,
     stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
     idle_ttl: float = DEFAULT_DAEMON_IDLE_TTL,
     callback_cmd: str | None = None,
 ) -> int:
@@ -3132,6 +3243,9 @@ def run_watcher_daemon(
     latest_active_ids: list[str] = []
     last_activity_mono = time.monotonic()
     pending_notify_hints: list[dict[str, Any]] = []
+    cur_debounce = debounce
+    cur_stall_timeout = stall_timeout
+    cur_idle_timeout = idle_timeout
 
     def _select_unacked(block_ids: list[str] | None) -> tuple[list[dict[str, Any]], int, int]:
         return get_unacked_events(scope_id, block_ids=block_ids)
@@ -3161,7 +3275,7 @@ def run_watcher_daemon(
         }
 
     def _handle_await_connection(conn: socket.socket, req: dict[str, Any]) -> None:
-        nonlocal active_waiters, last_activity_mono
+        nonlocal active_waiters, last_activity_mono, cur_debounce, cur_stall_timeout, cur_idle_timeout
         raw_block_ids = req.get("block_ids")
         block_ids = [str(b) for b in raw_block_ids] if isinstance(raw_block_ids, list) and raw_block_ids else None
         req_timeout = float(req.get("timeout") or 0.0)
@@ -3171,8 +3285,26 @@ def run_watcher_daemon(
 
         deadline = (time.monotonic() + req_timeout) if req_timeout > 0 else None
         with cond:
+            updated_thresholds = False
+            if req.get("debounce") is not None:
+                val = float(req["debounce"])
+                if val != cur_debounce:
+                    cur_debounce = val
+                    updated_thresholds = True
+            if req.get("stall_timeout") is not None:
+                val = float(req["stall_timeout"])
+                if val != cur_stall_timeout:
+                    cur_stall_timeout = val
+                    updated_thresholds = True
+            if req.get("idle_timeout") is not None:
+                val = float(req["idle_timeout"])
+                if val != cur_idle_timeout:
+                    cur_idle_timeout = val
+                    updated_thresholds = True
             active_waiters += 1
             last_activity_mono = time.monotonic()
+            if updated_thresholds:
+                cond.notify_all()
         try:
             while True:
                 unacked, ack_seq, next_seq = _select_unacked(block_ids)
@@ -3301,26 +3433,14 @@ def run_watcher_daemon(
                 hint_ev = str(hint.get("event") or "done").strip()
                 hint_file = str(hint.get("file") or "").strip() or None
                 hint_msg = str(hint.get("message") or "").strip() or None
-                if hint_bid and hint_ev in ("done", "error", "approval"):
+                if hint_bid and hint_ev in ("done", "error", "approval", "progress"):
                     registry = _load_registry()
                     rec = (registry.get("blocks") or {}).get(hint_bid)
                     if isinstance(rec, dict) and _record_matches_scope(rec, scope_id):
                         done_path = hint_file or rec.get("done_file")
-                        payload_val: Any = hint_msg
-                        if done_path and os.path.isfile(done_path) and os.path.getsize(done_path) > 0:
-                            payload_val = read_done_payload(done_path)
-                        if hint_ev == "done" and (payload_val is not None or hint_msg is not None or not done_path):
-                            ev_type = "completed"
-                            dedup = f"gen:{int(rec.get('task_generation') or 0)}:completed"
-                        elif hint_ev == "approval":
-                            ev_type = "waiting_approval"
-                            dedup = f"gen:{int(rec.get('task_generation') or 0)}:app:{int(rec.get('approval_epoch') or 0)}:waiting_approval"
-                        elif hint_ev == "error":
-                            ev_type = "error"
-                            dedup = f"gen:{int(rec.get('task_generation') or 0)}:error"
-                        else:
-                            ev_type = ""
-                            dedup = None
+                        ev_type, dedup, payload_val = _resolve_notify_event(
+                            hint_ev, rec, done_file=done_path, message=hint_msg
+                        )
                         if ev_type:
                             with _events_lock(scope_id):
                                 ev_state = _load_events_state(scope_id)
@@ -3348,10 +3468,16 @@ def run_watcher_daemon(
                     cond.notify_all()
                 break
 
+            with cond:
+                scan_debounce = cur_debounce
+                scan_stall_timeout = cur_stall_timeout
+                scan_idle_timeout = cur_idle_timeout
+
             new_events, active_ids, _ = poll_scope_once(
                 scope_id,
-                debounce=debounce,
-                stall_timeout=stall_timeout,
+                debounce=scan_debounce,
+                stall_timeout=scan_stall_timeout,
+                idle_timeout=scan_idle_timeout,
                 callback_cmd=callback_cmd,
             )
 
@@ -3408,6 +3534,7 @@ def _await_via_daemon_or_local(
     interval: float = DEFAULT_POLL_INTERVAL,
     debounce: float = DEFAULT_DEBOUNCE,
     stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
     ignore_children: bool = False,
     lines: int = 40,
     auto_ack: bool = True,
@@ -3421,6 +3548,7 @@ def _await_via_daemon_or_local(
             interval=interval,
             debounce=debounce,
             stall_timeout=stall_timeout,
+            idle_timeout=idle_timeout,
             callback_cmd=callback_cmd,
         )
         if info:
@@ -3432,6 +3560,9 @@ def _await_via_daemon_or_local(
                         "op": "await",
                         "block_ids": block_ids,
                         "timeout": timeout,
+                        "debounce": debounce,
+                        "stall_timeout": stall_timeout,
+                        "idle_timeout": idle_timeout,
                     },
                     timeout=(timeout + 5.0) if timeout > 0 else None,
                 )
@@ -3479,6 +3610,7 @@ def _await_via_daemon_or_local(
             ad_hoc_blocks=ad_hoc_blocks,
             debounce=debounce,
             stall_timeout=stall_timeout,
+            idle_timeout=idle_timeout,
             ignore_children=ignore_children,
             lines=lines,
             callback_cmd=callback_cmd,
@@ -3542,6 +3674,7 @@ def cmd_await(args: argparse.Namespace) -> int:
         interval=args.interval,
         debounce=args.debounce,
         stall_timeout=args.stall_timeout,
+        idle_timeout=args.idle_timeout,
         ignore_children=args.ignore_children,
         lines=args.lines,
         auto_ack=not args.no_ack,
@@ -3601,22 +3734,9 @@ def cmd_notify(args: argparse.Namespace) -> int:
 
     emitted_ev: dict[str, Any] | None = None
     if not delivered_to_daemon:
-        payload_val: Any = message
-        if done_file and os.path.isfile(done_file) and os.path.getsize(done_file) > 0:
-            payload_val = read_done_payload(done_file)
-        if event_kind == "done" and (payload_val is not None or message is not None or not done_file):
-            ev_type = "completed"
-            dedup = f"gen:{int(rec.get('task_generation') or 0)}:completed"
-        elif event_kind == "approval":
-            ev_type = "waiting_approval"
-            dedup = f"gen:{int(rec.get('task_generation') or 0)}:app:{int(rec.get('approval_epoch') or 0)}:waiting_approval"
-        elif event_kind == "error":
-            ev_type = "error"
-            dedup = f"gen:{int(rec.get('task_generation') or 0)}:error"
-        else:
-            ev_type = ""
-            dedup = None
-
+        ev_type, dedup, payload_val = _resolve_notify_event(
+            event_kind, rec, done_file=done_file, message=message
+        )
         if ev_type:
             with _events_lock(scope_id):
                 ev_state = _load_events_state(scope_id)
@@ -3720,6 +3840,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             interval=args.interval,
             debounce=args.debounce,
             stall_timeout=args.stall_timeout,
+            idle_timeout=args.idle_timeout,
             idle_ttl=args.idle_ttl,
             callback_cmd=args.callback_cmd,
         )
@@ -3730,6 +3851,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             interval=args.interval,
             debounce=args.debounce,
             stall_timeout=args.stall_timeout,
+            idle_timeout=args.idle_timeout,
             idle_ttl=args.idle_ttl,
             callback_cmd=args.callback_cmd,
         )
@@ -3790,6 +3912,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             interval=args.interval,
             debounce=args.debounce,
             stall_timeout=args.stall_timeout,
+            idle_timeout=args.idle_timeout,
             ignore_children=args.ignore_children,
             lines=args.lines,
             auto_ack=not getattr(args, "no_ack", False),
@@ -3848,6 +3971,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         interval=args.interval,
         debounce=args.debounce,
         stall_timeout=args.stall_timeout,
+        idle_timeout=args.idle_timeout,
         ignore_children=args.ignore_children,
         lines=args.lines,
         auto_ack=not getattr(args, "no_ack", False),
@@ -3952,9 +4076,14 @@ def cmd_approve(args: argparse.Namespace) -> int:
         paths = resolve_watcher_paths(scope_id)
         if os.path.exists(paths["socket_path"]):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                _unix_rpc(paths["socket_path"], {"op": "notify", "block_id": args.block_id, "event": "progress"}, timeout=1.0)
+                _unix_rpc(paths["socket_path"], {"op": "notify", "block_id": args.block_id, "event": "poke"}, timeout=1.0)
         else:
-            ensure_watcher_daemon_if_active(scope_id, callback_cmd=getattr(args, "callback_cmd", None))
+            ensure_watcher_daemon_if_active(
+                scope_id,
+                stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+                idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
+                callback_cmd=getattr(args, "callback_cmd", None),
+            )
 
     out: dict[str, Any] = {"block_id": args.block_id, "approved": True, "key": args.key, "text": args.text}
     if getattr(args, "await_after", False):
@@ -3963,6 +4092,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
             scope_id,
             timeout=getattr(args, "await_timeout", 0.0),
             stall_timeout=getattr(args, "stall_timeout", DEFAULT_STALL_TIMEOUT),
+            idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT),
             lines=getattr(args, "lines", 40),
             auto_ack=True,
             use_daemon=not getattr(args, "no_daemon", False),
@@ -4110,7 +4240,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
             sock = resolve_watcher_paths(sc)["socket_path"]
             if os.path.exists(sock):
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    _unix_rpc(sock, {"op": "notify", "block_id": succeeded[0], "event": "progress"}, timeout=1.0)
+                    _unix_rpc(sock, {"op": "notify", "block_id": succeeded[0], "event": "poke"}, timeout=1.0)
 
     if args.json:
         payload_out: dict[str, Any] = {
@@ -4472,6 +4602,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--await", "--watch", dest="await_after", action="store_true", help="Immediately enter event-bus callback wait after dispatching")
     p_spawn.add_argument("--await-timeout", type=float, default=0.0, help="Await timeout in seconds (default: 0 = unlimited)")
     p_spawn.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall detection window in seconds when awaiting (default: 900)")
+    p_spawn.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="Idle-without-done-file wakeup threshold in seconds when awaiting (default: 180; 0 disables)")
     p_spawn.add_argument("--no-daemon", action="store_true", help="Run in-process without starting background watcher daemon")
     p_spawn.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_spawn.add_argument("--timeout", type=float, default=180.0, help="Task wait timeout in seconds (default: 180)")
@@ -4522,6 +4653,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--await", "--watch", dest="await_after", action="store_true", help="Immediately enter event-bus callback wait after sending")
     p_send.add_argument("--await-timeout", type=float, default=0.0, help="Await timeout in seconds (default: 0 = unlimited)")
     p_send.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall detection window in seconds when awaiting (default: 900)")
+    p_send.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="Idle-without-done-file wakeup threshold in seconds when awaiting (default: 180; 0 disables)")
     p_send.add_argument("--no-daemon", action="store_true", help="Run in-process without starting background watcher daemon")
     p_send.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_send.add_argument("--timeout", type=float, default=180.0, help="Wait timeout in seconds (default: 180)")
@@ -4564,6 +4696,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--done-file", help="Sentinel file path to wait for (recommended)")
     p_watch.add_argument("--timeout", type=float, default=0.0, help="Hard timeout in seconds (default: 0 = unlimited)")
     p_watch.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Silent hang threshold in seconds (default: 900; 0 disables)")
+    p_watch.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="Idle-without-done-file wakeup threshold in seconds (default: 180; 0 disables)")
     p_watch.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Polling interval in seconds (default: 2)")
     p_watch.add_argument("--debounce", type=float, default=DEFAULT_DEBOUNCE, help="Idle stability window in seconds in fallback mode (default: 6)")
     p_watch.add_argument("--ignore-children", action="store_true", help="Ignore child PIDs in fallback mode")
@@ -4579,7 +4712,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Wait via per-conversation event bus for next subagent callback or all-done",
         description=(
             "Connect to (or auto-start) the per-conversation watcher daemon and block until an unacknowledged\n"
-            "subagent event arrives (completed, waiting_approval, exited, stalled, error) or all active tasks finish.\n"
+            "subagent event arrives (completed, waiting_approval, idle, progress, exited, stalled, error) or all active tasks finish.\n"
             "Default --timeout is 0 (no artificial cutoff while agents are active)."
         ),
         epilog=(
@@ -4594,6 +4727,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_await.add_argument("--conv-id", help="Explicit conversation ID override")
     p_await.add_argument("--timeout", type=float, default=0.0, help="Hard timeout in seconds (default: 0 = unlimited)")
     p_await.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Silent hang threshold in seconds (default: 900; 0 disables)")
+    p_await.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="Idle-without-done-file wakeup threshold in seconds (default: 180; 0 disables)")
     p_await.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Polling interval in seconds (default: 2)")
     p_await.add_argument("--debounce", type=float, default=DEFAULT_DEBOUNCE, help="Idle stability window in seconds without done-file (default: 6)")
     p_await.add_argument("--ignore-children", action="store_true", help="Ignore child PIDs in fallback mode")
@@ -4655,6 +4789,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Polling interval in seconds (default: 2)")
     p_daemon.add_argument("--debounce", type=float, default=DEFAULT_DEBOUNCE, help="Debounce window in seconds (default: 6)")
     p_daemon.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall threshold in seconds (default: 900)")
+    p_daemon.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="Idle-without-done-file wakeup threshold in seconds (default: 180; 0 disables)")
     p_daemon.add_argument("--idle-ttl", type=float, default=DEFAULT_DAEMON_IDLE_TTL, help="Auto-exit seconds after all tasks finish (default: 120)")
     p_daemon.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_daemon.add_argument("--json", action="store_true", help="Output JSON")
@@ -4680,6 +4815,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--await", "--watch", dest="await_after", action="store_true", help="Continue waiting on event bus immediately after approving")
     p_approve.add_argument("--await-timeout", type=float, default=0.0, help="Await timeout in seconds (default: 0 = unlimited)")
     p_approve.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, help="Stall detection window in seconds when awaiting (default: 900)")
+    p_approve.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="Idle-without-done-file wakeup threshold in seconds when awaiting (default: 180; 0 disables)")
     p_approve.add_argument("--no-daemon", action="store_true", help="Poll in-process without background watcher daemon")
     p_approve.add_argument("--callback-cmd", help="External shell command invoked asynchronously on watcher events")
     p_approve.add_argument("--lines", type=int, default=40, help="Tail lines in block_state when awaiting (default: 40)")
