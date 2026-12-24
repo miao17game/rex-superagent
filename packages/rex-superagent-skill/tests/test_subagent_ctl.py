@@ -345,6 +345,26 @@ class AgentConfigTests(unittest.TestCase):
                 )
                 self.assertEqual(rec_explicit["conversation_id"], "conv_explicit")
 
+            for env_key in controller.CONV_ID_ENV_VARS:
+                os.environ.pop(env_key, None)
+            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "codex_thread_1"}):
+                self.assertEqual(controller.resolve_effective_conv_id(), "codex_thread_1")
+            with mock.patch.dict(os.environ, {
+                "CODEX_THREAD_ID": "codex_thread_1",
+                "CLAUDE_SESSION_ID": "claude_ses_1",
+            }):
+                self.assertEqual(controller.resolve_effective_conv_id(), "claude_ses_1")
+            with mock.patch.dict(os.environ, {
+                "CLAUDE_SESSION_ID": "claude_ses_1",
+                "BOTMUX_CONVERSATION_ID": "botmux_conv_1",
+            }):
+                self.assertEqual(controller.resolve_effective_conv_id(), "botmux_conv_1")
+            with mock.patch.dict(os.environ, {
+                "BOTMUX_CONVERSATION_ID": "botmux_conv_1",
+                "BOTMUX_SESSION_ID": "botmux_ses_1",
+            }):
+                self.assertEqual(controller.resolve_effective_conv_id(), "botmux_ses_1")
+
     def test_skill_frontmatter_parses_cleanly(self):
         skill_path = SKILL_ROOT / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8")
@@ -981,6 +1001,141 @@ class EventBusAndWatchTests(unittest.TestCase):
         self.assertEqual([ev["message"] for ev in res_a["events"]], ["step-1", "step-2"])
         self.assertEqual(res_a["still_running"], ["block:prog"])
 
+    def test_idle_without_done_and_stall_work_with_persistent_child_pids(self):
+        import time as _time
+        done_idle = self.root / "pers-idle.done.json"
+        done_stall = self.root / "pers-stall.done.json"
+        # Simulate wrapper supervisor holding persistent claude + auth-rpc child PIDs
+        persistent_pids = [4101, 4102]
+        controller.record_block_event(
+            "block:pidle", last_action="spawn", session_id="ses:1", label="CC - Idle",
+            agent_type="claude-code", cwd=str(self.root), task_text="Clarification task",
+            done_file=str(done_idle), baseline_child_pids=persistent_pids,
+        )
+        controller.record_block_event(
+            "block:pstall", last_action="spawn", session_id="ses:1", label="CC - Stall",
+            agent_type="claude-code", cwd=str(self.root), task_text="Stuck busy task",
+            done_file=str(done_stall), baseline_child_pids=persistent_pids,
+        )
+
+        stall_pids = {"current": list(persistent_pids)}
+        def fake_details(bid, **kw):
+            if bid == "block:pidle":
+                return {
+                    "block_id": bid, "session_id": "ses:1", "agent_type": "claude-code",
+                    "status": "idle", "child_pids": list(persistent_pids),
+                    "tail_preview": ["Need clarification before editing", "❯ "],
+                }
+            return {
+                "block_id": bid, "session_id": "ses:1", "agent_type": "claude-code",
+                "status": "busy", "child_pids": list(stall_pids["current"]),
+                "tail_preview": ["Thinking..."],
+            }
+
+        with mock.patch.object(controller, "get_block_details", side_effect=fake_details):
+            # Seed signatures and child_pids
+            evs1, _, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05, stall_timeout=0.08)
+            self.assertEqual(evs1, [])
+            # Changing child PID set refreshes stall activity, while idle_without_done still fires
+            _time.sleep(0.06)
+            stall_pids["current"] = [4101, 4102, 5555]
+            evs2, _, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05, stall_timeout=0.08)
+            self.assertEqual([ev["block_id"] for ev in evs2], ["block:pidle"])
+            self.assertEqual(evs2[0]["event"], "idle")
+            self.assertEqual(evs2[0]["reason"], "idle_without_done")
+            # Now keep stall child PIDs constant for >= stall_timeout -> stalled fires despite non-empty child_pids
+            _time.sleep(0.10)
+            evs3, _, _ = controller.poll_scope_once("conv-bus-1", idle_timeout=0.05, stall_timeout=0.08)
+            self.assertEqual([ev["block_id"] for ev in evs3], ["block:pstall"])
+            self.assertEqual(evs3[0]["event"], "stalled")
+            self.assertEqual(evs3[0]["reason"], "stalled")
+
+    def test_idle_debounced_respects_baseline_children_and_falls_back_on_static_extra_children(self):
+        import time as _time
+        # Block with baseline persistent children [3001, 3002] and no done_file
+        controller.record_block_event(
+            "block:base", last_action="spawn", session_id="ses:1", label="CC - Base",
+            agent_type="claude-code", cwd=str(self.root), task_text="Reply OK",
+            baseline_child_pids=[3001, 3002],
+        )
+        # Block without baseline that has a lingering extra child PID
+        controller.record_block_event(
+            "block:extra", last_action="spawn", session_id="ses:1", label="CC - Extra",
+            agent_type="claude-code", cwd=str(self.root), task_text="Lingering child",
+        )
+
+        base_pids = {"current": [3001, 3002, 9999]}  # 9999 is an active tool child
+        def fake_details(bid, **kw):
+            if bid == "block:base":
+                return {
+                    "block_id": bid, "session_id": "ses:1", "agent_type": "claude-code",
+                    "status": "idle", "child_pids": list(base_pids["current"]),
+                    "tail_preview": ["OK", "❯ "],
+                }
+            return {
+                "block_id": bid, "session_id": "ses:1", "agent_type": "claude-code",
+                "status": "idle", "child_pids": [7777],
+                "tail_preview": ["Done", "❯ "],
+            }
+
+        with mock.patch.object(controller, "get_block_details", side_effect=fake_details):
+            # Seed poll
+            evs1, _, _ = controller.poll_scope_once("conv-bus-1", debounce=0.04, idle_timeout=0.08)
+            self.assertEqual(evs1, [])
+            # While extra tool PID 9999 is still running, block:base must NOT emit completed after debounce
+            _time.sleep(0.05)
+            evs2, _, _ = controller.poll_scope_once("conv-bus-1", debounce=0.04, idle_timeout=0.08)
+            self.assertEqual(evs2, [])
+            # Tool PID 9999 exits leaving only baseline [3001, 3002]; child change resets debounce window once
+            base_pids["current"] = [3001, 3002]
+            evs3, _, _ = controller.poll_scope_once("conv-bus-1", debounce=0.04, idle_timeout=0.08)
+            self.assertEqual(evs3, [])
+            # After debounce + idle_timeout: block:base completes; block:extra wakes via idle_with_children
+            _time.sleep(0.09)
+            evs4, active4, _ = controller.poll_scope_once("conv-bus-1", debounce=0.04, idle_timeout=0.08)
+
+        by_block = {ev["block_id"]: ev for ev in evs4}
+        self.assertEqual(by_block["block:base"]["event"], "completed")
+        self.assertEqual(by_block["block:base"]["reason"], "idle_debounced")
+        self.assertEqual(by_block["block:extra"]["event"], "idle")
+        self.assertEqual(by_block["block:extra"]["reason"], "idle_with_children")
+        self.assertEqual(active4, ["block:extra"])
+
+    def test_filtered_await_acks_only_delivered_seqs_without_swallowing_other_blocks(self):
+        done_a = self.root / "exact-a.done.json"
+        done_b = self.root / "exact-b.done.json"
+        controller.record_block_event(
+            "block:xa", last_action="spawn", session_id="ses:1", label="Cdx - XA",
+            agent_type="codex", cwd=str(self.root), task_text="Task XA", done_file=str(done_a),
+        )
+        controller.record_block_event(
+            "block:xb", last_action="spawn", session_id="ses:1", label="Cdx - XB",
+            agent_type="codex", cwd=str(self.root), task_text="Task XB", done_file=str(done_b),
+        )
+        # Interleaved events in the same scope: seq 1 (XA), seq 2 (XB), seq 3 (XA)
+        self._run_ctl("notify", "--block", "block:xa", "--event", "progress", "--message", "a1", "--json")
+        self._run_ctl("notify", "--block", "block:xb", "--event", "progress", "--message", "b1", "--json")
+        self._run_ctl("notify", "--block", "block:xa", "--event", "progress", "--message", "a2", "--json")
+
+        # Waiting only on block:xa delivers seqs [1, 3] and must NOT ack seq 2 (block:xb)
+        rc_a, res_a = self._run_ctl("await", "--block", "block:xa", "--json")
+        self.assertEqual(rc_a, 0)
+        self.assertEqual([ev["seq"] for ev in res_a["events"]], [1, 3])
+        self.assertEqual(res_a["ack_seq"], 1)
+
+        # Unacked queue still preserves seq 2 for block:xb
+        _, ev_after_a = self._run_ctl("events", "--unacked", "--json")
+        self.assertEqual([(ev["seq"], ev["block_id"]) for ev in ev_after_a["events"]], [(2, "block:xb")])
+
+        # Waiting on block:xb delivers seq 2 and advances contiguous ack_seq all the way to 3
+        rc_b, res_b = self._run_ctl("await", "--block", "block:xb", "--json")
+        self.assertEqual(rc_b, 0)
+        self.assertEqual([ev["seq"] for ev in res_b["events"]], [2])
+        self.assertEqual(res_b["ack_seq"], 3)
+
+        _, ev_final = self._run_ctl("events", "--unacked", "--json")
+        self.assertEqual(ev_final["events"], [])
+
 
 class WatcherDaemonIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -1275,6 +1430,50 @@ class WatcherDaemonIntegrationTests(unittest.TestCase):
         self.assertEqual(data_i["events"][0]["event"], "idle")
         self.assertEqual(data_i["events"][0]["reason"], "idle_without_done")
         self.assertEqual(data_i["still_running"], ["block:di1"])
+
+        # 3) Filtered await via daemon uses exact ack_seqs and never swallows another block's interleaved event
+        done_file_2 = self.root / "daemon-idle-2.done.json"
+        with mock.patch.dict(os.environ, env, clear=True):
+            controller.record_block_event(
+                "block:di2", last_action="spawn", session_id="ses:mock", label="Cdx - Idle2",
+                agent_type="codex", cwd=str(self.root), task_text="Daemon idle test 2", done_file=str(done_file_2),
+            )
+        for bid, msg in (("block:di1", "m1"), ("block:di2", "m2"), ("block:di1", "m3")):
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_PATH), "notify",
+                    "--block", bid, "--event", "progress",
+                    "--message", msg, "--conv-id", "conv-daemon-idle", "--json",
+                ],
+                env=env, capture_output=True, text=True, check=True,
+            )
+        _time.sleep(0.35)
+        await_d1 = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "await", "--block", "block:di1",
+                "--conv-id", "conv-daemon-idle", "--idle-timeout", "180", "--timeout", "5", "--json",
+            ],
+            env=env, capture_output=True, text=True, timeout=6,
+        )
+        self.assertEqual(await_d1.returncode, 0, await_d1.stderr)
+        data_d1 = json.loads(await_d1.stdout)
+        d1_progress = [ev for ev in data_d1["events"] if ev["event"] == "progress"]
+        self.assertEqual([ev["message"] for ev in d1_progress], ["m1", "m3"])
+
+        await_d2 = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "await", "--block", "block:di2",
+                "--conv-id", "conv-daemon-idle", "--idle-timeout", "180", "--timeout", "5", "--json",
+            ],
+            env=env, capture_output=True, text=True, timeout=6,
+        )
+        self.assertEqual(await_d2.returncode, 0, await_d2.stderr)
+        data_d2 = json.loads(await_d2.stdout)
+        d2_progress = [ev for ev in data_d2["events"] if ev["event"] == "progress"]
+        self.assertEqual([ev["message"] for ev in d2_progress], ["m2"])
+        # Confirm m2's seq sits strictly between m1 and m3 and survived block:di1's auto-ack
+        self.assertLess(d1_progress[0]["seq"], d2_progress[0]["seq"])
+        self.assertLess(d2_progress[0]["seq"], d1_progress[1]["seq"])
 
     def test_find_session_and_list_distinguish_missing_session_from_rex_error(self):
         import argparse

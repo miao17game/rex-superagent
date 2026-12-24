@@ -490,6 +490,24 @@ def detect_status(agent_type: str, proc_info: dict[str, Any], capture_text: str)
     return "unknown"
 
 
+def _normalize_pids(raw: Any) -> list[int]:
+    """Normalize a collection of process IDs to a sorted, deduplicated list of ints."""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            if item > 0:
+                out.add(item)
+        elif isinstance(item, str) and item.strip().isdigit():
+            val = int(item.strip())
+            if val > 0:
+                out.add(val)
+    return sorted(out)
+
+
 def get_child_pids(pid: int | None) -> list[int]:
     """Return direct child PIDs of the given process ID using pgrep."""
     if not pid:
@@ -606,13 +624,7 @@ def resolve_spawn_theme(conv_id: str | None = None) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
 
-    resolved_conv = (
-        (conv_id or "").strip()
-        or (os.environ.get("REX_SUPERAGENT_CONVERSATION_ID") or "").strip()
-        or (os.environ.get("DSH_SESSION_ID") or "").strip()
-        or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
-        or (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
-    )
+    resolved_conv = resolve_effective_conv_id(conv_id)
     conversations = data.get("conversations")
     if resolved_conv and isinstance(conversations, dict):
         theme = _sanitize_theme_entry(conversations.get(resolved_conv))
@@ -1088,17 +1100,27 @@ def summarize_task_text(task_text: str | None) -> str:
     return re.sub(r"\s+", " ", task_text).strip()[:TASK_SUMMARY_LIMIT]
 
 
+CONV_ID_ENV_VARS = (
+    "REX_SUPERAGENT_CONVERSATION_ID",
+    "DSH_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "OPENCODE_SESSION_ID",
+    "BOTMUX_SESSION_ID",
+    "BOTMUX_CONVERSATION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_THREAD_ID",
+)
+
+
 def resolve_effective_conv_id(explicit_conv_id: str | None = None) -> str:
     """Resolve conversation ID by priority: explicit > REX_SUPERAGENT_CONVERSATION_ID > host envs."""
     if explicit_conv_id is not None and explicit_conv_id.strip():
         return explicit_conv_id.strip()
-    return (
-        os.environ.get("REX_SUPERAGENT_CONVERSATION_ID")
-        or os.environ.get("DSH_SESSION_ID")
-        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-        or os.environ.get("OPENCODE_SESSION_ID")
-        or ""
-    ).strip()
+    for env_name in CONV_ID_ENV_VARS:
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val
+    return ""
 
 
 def record_block_event(
@@ -1128,6 +1150,7 @@ def record_block_event(
     restored_from: str | None = None,
     restored_to: str | None = None,
     restored_at: int | None = None,
+    baseline_child_pids: list[int] | None = None,
     conv_id_override: str | None = None,
     use_env_conv: bool = True,
     created_at_override: int | None = None,
@@ -1199,6 +1222,7 @@ def record_block_event(
             "restored_from": restored_from,
             "restored_to": restored_to,
             "restored_at": restored_at,
+            "baseline_child_pids": _normalize_pids(baseline_child_pids) if baseline_child_pids is not None else None,
         }
         for key, value in updates.items():
             if value is None:
@@ -2088,6 +2112,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         consecutive_idle = 0
         consecutive_approval = 0
         last_status = "unknown"
+        ready_child_pids: list[int] | None = None
         while time.monotonic() < deadline:
             try:
                 details = get_block_details(block_id, session_id=session_id, capture_lines=15)
@@ -2097,6 +2122,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                     consecutive_approval = 0
                     if consecutive_idle >= 2:
                         ready = True
+                        ready_child_pids = _normalize_pids(details.get("child_pids"))
                         break
                 elif last_status == "waiting_approval":
                     consecutive_idle = 0
@@ -2123,6 +2149,14 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             raise RuntimeError(
                 f"Spawned {agent} ({block_id}) did not become ready (status={last_status}) within {args.ready_timeout}s; "
                 f"inspect with `inspect {block_id}` or close with `stop {block_id} --close`."
+            )
+
+        if ready_child_pids is not None:
+            record_block_event_safe(
+                block_id,
+                last_action="spawn",
+                baseline_child_pids=ready_child_pids,
+                preserve_updated_at=True,
             )
 
         if task_text:
@@ -2246,6 +2280,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         done_file=done_file,
         clear_done_file=True,
         status_hint=details.get("status"),
+        baseline_child_pids=_normalize_pids(details.get("child_pids")) if details.get("status") == "idle" else None,
     )
 
     if args.wait:
@@ -2655,36 +2690,54 @@ def _append_event_locked(
     return ev
 
 
+def _advance_contiguous_ack_seq(events: list[dict[str, Any]], current_ack: int) -> int:
+    """Advance ack_seq across a contiguous prefix of already-acked events."""
+    target = current_ack
+    for ev in sorted(events, key=lambda item: int(item.get("seq") or 0)):
+        ev_seq = int(ev.get("seq") or 0)
+        if ev_seq <= target:
+            continue
+        if ev.get("acked"):
+            target = ev_seq
+        else:
+            break
+    return target
+
+
 def ack_events(
     scope_id: str,
     *,
     up_to_seq: int | None = None,
     block_id: str | None = None,
+    seqs: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Advance ack_seq (and optionally filter by block_id) in the persistent event queue."""
+    """Advance ack state in the persistent event queue.
+
+    When `seqs` is supplied, only those exact event sequence numbers are marked
+    acked and `ack_seq` only advances across a contiguous acked prefix, so
+    filtered waiters never swallow unrelated blocks' events in a shared scope.
+    """
     with _events_lock(scope_id):
         state = _load_events_state(scope_id)
         events = state.get("events") or []
         prev_ack = int(state.get("ack_seq") or 0)
         target_seq = prev_ack
-        if up_to_seq is not None:
+        if seqs is not None:
+            seq_set = {int(s) for s in seqs if int(s) > 0}
+            if seq_set:
+                for ev in events:
+                    if int(ev.get("seq") or 0) in seq_set:
+                        ev["acked"] = True
+                target_seq = _advance_contiguous_ack_seq(events, target_seq)
+        elif up_to_seq is not None:
             target_seq = max(prev_ack, int(up_to_seq))
         elif block_id:
             matching = [int(ev.get("seq") or 0) for ev in events if ev.get("block_id") == block_id]
             if matching:
-                # Mark only matching contiguous/individual events via acked_blocks or advance when safe
                 for ev in events:
                     if ev.get("block_id") == block_id:
                         ev["acked"] = True
-                while True:
-                    next_unacked = [
-                        ev for ev in events
-                        if int(ev.get("seq") or 0) > target_seq
-                    ]
-                    if next_unacked and next_unacked[0].get("acked"):
-                        target_seq = int(next_unacked[0].get("seq") or target_seq)
-                    else:
-                        break
+                target_seq = _advance_contiguous_ack_seq(events, target_seq)
         else:
             if events:
                 target_seq = max(prev_ack, max(int(ev.get("seq") or 0) for ev in events))
@@ -2810,6 +2863,7 @@ def poll_scope_once(
                 tracker["error_hits"] = 0
                 tracker["error_epoch"] = 0
                 tracker["last_activity_ms"] = now_mono_ms
+                tracker["last_child_pids"] = None
                 tracker["stall_epoch"] = 0
             if tracker.get("approval_epoch") != app_epoch:
                 tracker["approval_epoch"] = app_epoch
@@ -2853,7 +2907,12 @@ def poll_scope_once(
 
             status = details["status"]
             tail_sig = "\n".join(details.get("tail_preview") or [])
-            has_children = bool(details.get("child_pids")) and not ignore_children
+            child_pids = _normalize_pids(details.get("child_pids"))
+            baseline_pids = _normalize_pids(rec.get("baseline_child_pids"))
+            baseline_set = set(baseline_pids)
+            active_child_pids = [] if ignore_children else [p for p in child_pids if p not in baseline_set]
+            has_active_children = bool(active_child_pids)
+            prev_child_pids = tracker.get("last_child_pids")
 
             if status == "waiting_approval":
                 hits = int(tracker.get("approval_hits") or 0) + 1
@@ -2945,7 +3004,7 @@ def poll_scope_once(
                     if ev:
                         new_events.append(ev)
                     continue
-                if status == "idle" and not has_children and idle_timeout and idle_timeout > 0:
+                if status == "idle" and idle_timeout and idle_timeout > 0:
                     if tail_sig == tracker.get("last_output_sig"):
                         idle_since = tracker.get("idle_since_ms")
                         if idle_since is None:
@@ -2991,8 +3050,9 @@ def poll_scope_once(
                     if ev:
                         new_events.append(ev)
                     continue
-                if status == "idle" and not has_children:
-                    if tail_sig == tracker.get("last_output_sig"):
+                if status == "idle" and not has_active_children:
+                    children_stable = ignore_children or prev_child_pids is None or child_pids == prev_child_pids
+                    if tail_sig == tracker.get("last_output_sig") and children_stable:
                         idle_since = tracker.get("idle_since_ms")
                         if idle_since is None:
                             tracker["idle_since_ms"] = now_mono_ms
@@ -3012,36 +3072,68 @@ def poll_scope_once(
                             continue
                     else:
                         tracker["idle_since_ms"] = now_mono_ms
+                elif status == "idle" and has_active_children and idle_timeout and idle_timeout > 0:
+                    if tail_sig == tracker.get("last_output_sig") and child_pids == prev_child_pids:
+                        idle_since = tracker.get("idle_since_ms")
+                        if idle_since is None:
+                            tracker["idle_since_ms"] = now_mono_ms
+                        elif (now_mono_ms - int(idle_since)) >= int(idle_timeout * 1000):
+                            idle_epoch = int(tracker.get("idle_epoch") or 0)
+                            ev = _append_event_locked(
+                                ev_state,
+                                scope_id=scope_id,
+                                block_id=bid,
+                                dedup_key=f"gen:{gen}:idle:{idle_epoch}:idle",
+                                event_type="idle",
+                                reason="idle_with_children",
+                                rec=rec,
+                                block_state=details,
+                                message=f"Idle with unchanged child process(es) {active_child_pids} for >= {idle_timeout:g}s",
+                            )
+                            if ev:
+                                new_events.append(ev)
+                    else:
+                        idle_epoch = int(tracker.get("idle_epoch") or 0)
+                        if f"gen:{gen}:idle:{idle_epoch}:idle" in (tracker.get("emitted_keys") or []):
+                            tracker["idle_epoch"] = idle_epoch + 1
+                        tracker["idle_since_ms"] = now_mono_ms
                 else:
+                    idle_epoch = int(tracker.get("idle_epoch") or 0)
+                    if f"gen:{gen}:idle:{idle_epoch}:idle" in (tracker.get("emitted_keys") or []):
+                        tracker["idle_epoch"] = idle_epoch + 1
                     tracker["idle_since_ms"] = None
 
-            # Activity & stall tracking (fire stalled when busy/unknown without child_pids and silent >= stall_timeout)
+            # Activity & stall tracking (fire stalled when busy/unknown with unchanged output and child PID set >= stall_timeout)
             prev_sig = tracker.get("last_output_sig")
-            if tail_sig != prev_sig or has_children or status not in ("busy", "unknown"):
+            children_changed = (not ignore_children) and prev_child_pids is not None and child_pids != prev_child_pids
+            if tail_sig != prev_sig or children_changed or status not in ("busy", "unknown"):
                 tracker["last_output_sig"] = tail_sig
+                tracker["last_child_pids"] = child_pids
                 tracker["last_activity_ms"] = now_mono_ms
-                if status not in ("busy", "unknown") or tail_sig != prev_sig or has_children:
+                if status not in ("busy", "unknown") or tail_sig != prev_sig or children_changed:
                     tracker["stall_epoch"] = int(tracker.get("stall_epoch") or 0) + (
                         1 if f"gen:{gen}:stall:{int(tracker.get('stall_epoch') or 0)}:stalled" in (tracker.get("emitted_keys") or []) else 0
                     )
-            elif stall_timeout and stall_timeout > 0:
-                last_act = int(tracker.get("last_activity_ms") or now_mono_ms)
-                if (now_mono_ms - last_act) >= int(stall_timeout * 1000):
-                    stall_epoch = int(tracker.get("stall_epoch") or 0)
-                    ev = _append_event_locked(
-                        ev_state,
-                        scope_id=scope_id,
-                        block_id=bid,
-                        dedup_key=f"gen:{gen}:stall:{stall_epoch}:stalled",
-                        event_type="stalled",
-                        reason="stalled",
-                        rec=rec,
-                        done_file=done_file,
-                        block_state=details,
-                        message=f"No output or child process activity for >= {stall_timeout:g}s",
-                    )
-                    if ev:
-                        new_events.append(ev)
+            else:
+                tracker["last_child_pids"] = child_pids
+                if stall_timeout and stall_timeout > 0:
+                    last_act = int(tracker.get("last_activity_ms") or now_mono_ms)
+                    if (now_mono_ms - last_act) >= int(stall_timeout * 1000):
+                        stall_epoch = int(tracker.get("stall_epoch") or 0)
+                        ev = _append_event_locked(
+                            ev_state,
+                            scope_id=scope_id,
+                            block_id=bid,
+                            dedup_key=f"gen:{gen}:stall:{stall_epoch}:stalled",
+                            event_type="stalled",
+                            reason="stalled",
+                            rec=rec,
+                            done_file=done_file,
+                            block_state=details,
+                            message=f"No output or child process activity for >= {stall_timeout:g}s",
+                        )
+                        if ev:
+                            new_events.append(ev)
 
             active_block_ids.append(bid)
 
@@ -3392,11 +3484,18 @@ def run_watcher_daemon(
                         last_activity_mono = time.monotonic()
                         cond.notify_all()
                     resp = {"ok": True, "accepted": True}
-                elif op == "ack":
+                elif op in ("ack", "ack_seqs"):
+                    raw_seqs = req.get("seqs")
+                    parsed_seqs = (
+                        [int(s) for s in raw_seqs if int(s) > 0]
+                        if isinstance(raw_seqs, list)
+                        else None
+                    )
                     ack_res = ack_events(
                         scope_id,
-                        up_to_seq=req.get("seq"),
-                        block_id=req.get("block_id"),
+                        up_to_seq=None if op == "ack_seqs" else req.get("seq"),
+                        block_id=None if op == "ack_seqs" else req.get("block_id"),
+                        seqs=parsed_seqs,
                     )
                     with cond:
                         last_activity_mono = time.monotonic()
@@ -3568,13 +3667,26 @@ def _await_via_daemon_or_local(
                 )
                 events_list = list(resp.get("events") or [])
                 if auto_ack and events_list:
-                    max_seq = int(resp.get("delivered_max_seq") or 0)
-                    if max_seq > 0:
+                    delivered_seqs = [
+                        int(ev.get("seq") or 0)
+                        for ev in events_list
+                        if int(ev.get("seq") or 0) > 0
+                    ]
+                    if delivered_seqs:
+                        acked_via_daemon = False
                         try:
-                            ack_res = _unix_rpc(paths["socket_path"], {"op": "ack", "seq": max_seq}, timeout=2.0)
-                            resp["ack_seq"] = ack_res.get("ack_seq", max_seq)
+                            ack_res = _unix_rpc(
+                                paths["socket_path"],
+                                {"op": "ack_seqs", "seqs": delivered_seqs},
+                                timeout=2.0,
+                            )
+                            if ack_res.get("ok"):
+                                resp["ack_seq"] = ack_res.get("ack_seq", resp.get("ack_seq", 0))
+                                acked_via_daemon = True
                         except (OSError, RuntimeError, ValueError):
-                            ack_res = ack_events(scope_id, up_to_seq=max_seq)
+                            acked_via_daemon = False
+                        if not acked_via_daemon:
+                            ack_res = ack_events(scope_id, seqs=delivered_seqs)
                             resp["ack_seq"] = ack_res["ack_seq"]
                         resp["orchestration"] = build_orchestration_summary(
                             None if scope_id == "_default" else scope_id
@@ -3588,9 +3700,14 @@ def _await_via_daemon_or_local(
     while True:
         unacked, ack_seq, next_seq = get_unacked_events(scope_id, block_ids=block_ids)
         if unacked:
-            delivered_max = max(int(ev.get("seq") or 0) for ev in unacked)
-            if auto_ack:
-                ack_seq = ack_events(scope_id, up_to_seq=delivered_max)["ack_seq"]
+            delivered_seqs = [
+                int(ev.get("seq") or 0)
+                for ev in unacked
+                if int(ev.get("seq") or 0) > 0
+            ]
+            delivered_max = max(delivered_seqs, default=ack_seq)
+            if auto_ack and delivered_seqs:
+                ack_seq = ack_events(scope_id, seqs=delivered_seqs)["ack_seq"]
             summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
             return {
                 "ok": True,
@@ -3617,15 +3734,21 @@ def _await_via_daemon_or_local(
         )
         if new_events:
             unacked, ack_seq, next_seq = get_unacked_events(scope_id, block_ids=block_ids)
-            delivered_max = max((int(ev.get("seq") or 0) for ev in unacked), default=ack_seq)
-            if auto_ack and delivered_max > 0:
-                ack_seq = ack_events(scope_id, up_to_seq=delivered_max)["ack_seq"]
+            returned_events = unacked or new_events
+            delivered_seqs = [
+                int(ev.get("seq") or 0)
+                for ev in returned_events
+                if int(ev.get("seq") or 0) > 0
+            ]
+            delivered_max = max(delivered_seqs, default=ack_seq)
+            if auto_ack and delivered_seqs:
+                ack_seq = ack_events(scope_id, seqs=delivered_seqs)["ack_seq"]
             summary = build_orchestration_summary(None if scope_id == "_default" else scope_id)
             return {
                 "ok": True,
                 "status": "events",
                 "scope_id": scope_id,
-                "events": unacked or new_events,
+                "events": returned_events,
                 "delivered_max_seq": delivered_max,
                 "ack_seq": ack_seq,
                 "next_seq": next_seq,

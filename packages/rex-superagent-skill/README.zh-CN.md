@@ -135,14 +135,14 @@ python3 -m py_compile scripts/subagent_ctl.py \
 - 默认路径：`~/.local/state/rex-superagent/registry.json`（可通过环境变量 `REX_SUPERAGENT_REGISTRY` 覆盖）。
 - 并发安全：写入时通过 `<registry>.lock` 加 `fcntl.flock` 排他锁，并经临时文件 `fsync` + `os.replace` 原子替换；单次更新失败仅向 stderr 打印警告，不中断主命令。
 - 触发时机：`spawn`、`send`、`watch`、`await`、`notify`、`approve`、`stop`（`interrupt` / `close`）都会以增量合并方式更新对应 `block_id` 记录，不会在局部事件里覆盖早期写入的 `cwd`、`topic` 等身份信息。其中 `send` 会递增 `task_generation` 并清理上一轮遗留的 `done_file` 绑定；`approve` 会递增 `approval_epoch`。
-- 关键字段：`block_id`、`session_id`、`window_id`、`placement`、`label`、`topic`、`agent_type`、`cwd`、`model`、`conversation_id`（取 `--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID`）、`task_summary`（截断至 240 字符）、`task_generation`、`approval_epoch`、`done_file`、`done_detected`、`last_action`、`status_hint`、`created_at`、`updated_at`、`closed`。
+- 关键字段：`block_id`、`session_id`、`window_id`、`placement`、`label`、`topic`、`agent_type`、`cwd`、`model`、`conversation_id`（取 `--conv-id` > `REX_SUPERAGENT_CONVERSATION_ID` > `DSH_SESSION_ID` > `ANTIGRAVITY_CONVERSATION_ID` > `OPENCODE_SESSION_ID` > `BOTMUX_SESSION_ID` > `BOTMUX_CONVERSATION_ID` > `CLAUDE_SESSION_ID` > `CODEX_THREAD_ID`）、`baseline_child_pids`、`task_summary`（截断至 240 字符）、`task_generation`、`approval_epoch`、`done_file`、`done_detected`、`last_action`、`status_hint`、`created_at`、`updated_at`、`closed`。
 - 宿主 UI 看板直接读取这份文件，用来关联「当前对话」任务、展示任务摘要和判断完成标记是否落盘。
 
 ### 2. 按会话 Watcher Daemon 与持久化事件队列
 
 - **零外部依赖事件总线**：事件队列存储在状态目录的 `watchers/<scope_hash>.events.json`（受 `.events.lock` 文件锁与原子写保护），并由按对话按需拉起、全部任务收口且超过 `--idle-ttl`（默认 120s）后自动退出的纯 Python stdlib 后台进程（经 `AF_UNIX` Unix Domain Socket 通信）持续维护。
-- **至少一次投递（At-Least-Once）**：状态跃迁（`completed`、`waiting_approval`、`idle`、`progress`、`exited`、`stalled`、`error`）先分配单调递增 `seq` 落盘，再唤醒等待端；在被 `await` 确认收妥或显式 `ack` 前始终处于 `unacked` 状态，即使发生上下文 Compact 或宿主强制终止了后台命令，事件也不会丢失。
-- **取消 600s 假超时**：`await` 与 `watch` 默认 `--timeout 0`（任务存活期间不设总时长上限）。带 `--done-file` 时，若终端无子进程且画面静止处于 `idle` 超过 `--idle-timeout`（默认 `180s`，`0` 关闭）仍未交付 `done_file`，会触发非终态 `idle` 事件（`reason: "idle_without_done"`）；`--stall-timeout`（默认 `900s`）则在 `busy`/`unknown`、无子进程且终端无新输出时识别真僵死。
+- **至少一次投递与按 `seqs` 精确确认**：状态跃迁（`completed`、`waiting_approval`、`idle`、`progress`、`exited`、`stalled`、`error`）先分配单调递增 `seq` 落盘，再唤醒等待端；`await` 自动确认仅精确标记本次交付的事件序号（队头连续已确认才推进 `ack_seq`），即使多个调用方在共享 scope 下按 `--block` 并发等待也不会误吞其他块事件。
+- **取消 600s 假超时并兼容常驻子进程**：`await` 与 `watch` 默认 `--timeout 0`（任务存活期间不设总时长上限）。带 `--done-file` 时，只要界面处于 `idle` 且画面静止超过 `--idle-timeout`（默认 `180s`，`0` 关闭）仍未交付 `done_file`，即使存在常驻包装器 / MCP / 认证子进程也会触发非终态 `idle` 事件（`reason: "idle_without_done"`）；`--stall-timeout`（默认 `900s`）则在 `busy`/`unknown` 下终端无新输出且子进程 PID 集合无变化时识别真僵死。
 - **外部回调扩展口**：支持通过 `--callback-cmd <cmd>` 或 `REX_SUPERAGENT_CALLBACK_CMD` 配置异步回调命令，在每次新事件入队时接收事件 JSON（`stdin` + `REX_SUPERAGENT_EVENT_*` 环境变量）。
 
 ### 3. 完成契约（`done_file` + `notify`）
@@ -153,4 +153,4 @@ python3 -m py_compile scripts/subagent_ctl.py \
 2. 控制器在 Prompt 末尾自动附加 `[Completion Contract]`，明确要求子代理只在所有任务、构建、测试和后台进程完全结束后写入简短 JSON 或文本摘要到该路径，并尽力执行一次 `subagent_ctl.py notify --block <block_id> --event done --file <done_file>` 实现毫秒级推送唤醒。
 3. 主代理用 `await --conv --json` 后台单路等待（或直接在 `spawn`/`send`/`approve` 时加 `--await` 一步完成）：
    - 队列中有未确认事件时立即返回；无未确认事件时阻塞直到下一个真实事件或全部任务收口（`all_done`）。
-   - 若未传 `--done-file`，退回到启发式判定：需同时满足 `status == "idle"`、无活跃子进程（除非 `--ignore-children`）且尾部输出连续稳定超过 `--debounce` 秒（`reason: "idle_debounced"`）。
+   - 若未传 `--done-file`，退回到基于常驻子进程基线（`baseline_child_pids`）的启发式判定：需同时满足 `status == "idle"`、无相对基线新派生的活跃子进程（除非 `--ignore-children`）且尾部输出连续稳定超过 `--debounce` 秒（`reason: "idle_debounced"`）；若存在未入基线的静止子进程持续超过 `--idle-timeout`，会发出非终态 `idle` 事件（`reason: "idle_with_children"`）兜底唤醒。
