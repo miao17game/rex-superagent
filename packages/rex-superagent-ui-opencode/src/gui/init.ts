@@ -869,7 +869,10 @@ const windowHalf = plugin.defineWindow((ctx) => {
     order: 35,
     width: 680,
     fallback: true,
-    launcher: true,
+    // Launcher entry is contributed via `AddMenuItem({ menu: "session.panel" })` below
+    // (for shortcut badge, count detail, and hover prewarm); keep `launcher: false`
+    // so the host does not render a duplicate launcher row.
+    launcher: false,
     mobile: {
       title: "Rex Subagents",
       order: 35,
@@ -983,6 +986,9 @@ const windowHalf = plugin.defineWindow((ctx) => {
     menu: "session.panel",
     id: "open",
     title: "Rex Subagents",
+    description: isZh()
+      ? "实时监控并交互受控 CLI 子代理终端"
+      : "Monitor and interact with managed CLI subagent terminals",
     icon: "console",
     keybind: `${PLUGIN_ID}.toggle`,
     order: 25,

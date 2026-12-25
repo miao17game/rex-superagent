@@ -805,8 +805,16 @@ async function testGuiPanelEmbedLocaleThemeAndContributions() {
     assert.equal(harness.contributions.linkHandlers.length, 1);
 
     const panel = harness.contributions.panels[0];
+    const menuItem = harness.contributions.menuItems[0];
     const pill = harness.contributions.pills[0];
     const linkHandler = harness.contributions.linkHandlers[0];
+
+    // Panel must disable the auto-generated launcher because `session.panel` menuItem
+    // already provides the single launcher row (with keybind, count detail & hover prewarm).
+    assert.equal(panel.launcher, false);
+    assert.equal(menuItem.menu, 'session.panel');
+    assert.equal(menuItem.keybind, 'rex-superagent-ui.toggle');
+    assert.ok(typeof menuItem.description === 'string' && menuItem.description.length > 0);
 
     // Composer pill reflects live board summary and follows host locale
     assert.equal(pill.show({ sessionId: 'ses_1', directory: '/proj/demo' }).label, '1 subagent running');
