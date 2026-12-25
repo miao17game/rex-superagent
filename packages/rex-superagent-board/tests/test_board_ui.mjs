@@ -757,3 +757,366 @@ test('DSH 无 sidecar 时依据 /api/board hostName 识别宿主，避免设置�
     assert.equal(board.themeReqs[0].body.host, 'dsh');
   }
 });
+
+test('终端 IME 支持聚焦隐藏 textarea、定位光标预编辑并正确处理 CEF/Rune 直接提交与去重', async () => {
+  assert.match(styles, /\.terminal-ime-preedit\s*\{[^}]*text-decoration:\s*underline/, '样式需包含终端内联 IME 预编辑浮层样式');
+
+  const inputPayloads = [];
+  const timers = [];
+  let activeElement = null;
+  const makeDomNode = (tagName = 'DIV', className = '') => {
+    const attrs = new Map();
+    const listeners = { capture: new Map(), bubble: new Map() };
+    const node = {
+      tagName: tagName.toUpperCase(),
+      nodeType: 1,
+      className,
+      children: [],
+      childNodes: [],
+      parentNode: null,
+      dataset: {},
+      value: '',
+      tabIndex: 0,
+      clientWidth: 640,
+      clientHeight: 360,
+      offsetLeft: 0,
+      offsetTop: 0,
+      style: {
+        getPropertyValue: () => '',
+        setProperty() {},
+      },
+      getContext: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 360 }),
+      hasAttribute: name => attrs.has(name),
+      getAttribute: name => attrs.get(name) ?? null,
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+        this[name] = String(value);
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+        delete this[name];
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      closest() { return node; },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        this.childNodes.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        const cIdx = this.childNodes.indexOf(child);
+        if (cIdx >= 0) this.childNodes.splice(cIdx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.childNodes = [];
+        for (const item of items) {
+          const list = item?.isFragment ? item.children : [item];
+          for (const child of list) {
+            if (child) this.appendChild(child);
+          }
+        }
+      },
+      remove() {
+        this.parentNode?.removeChild(this);
+      },
+      querySelector(selector) {
+        const queue = [...this.children];
+        while (queue.length) {
+          const cur = queue.shift();
+          if (selector === 'textarea' && cur.tagName === 'TEXTAREA') return cur;
+          if (selector.startsWith('.') && cur.classList?.contains(selector.slice(1))) return cur;
+          queue.push(...cur.children);
+        }
+        return null;
+      },
+      addEventListener(type, fn, opts) {
+        const bucket = (typeof opts === 'boolean' ? opts : opts?.capture) ? listeners.capture : listeners.bubble;
+        if (!bucket.has(type)) bucket.set(type, new Set());
+        bucket.get(type).add(fn);
+      },
+      removeEventListener(type, fn, opts) {
+        const bucket = (typeof opts === 'boolean' ? opts : opts?.capture) ? listeners.capture : listeners.bubble;
+        bucket.get(type)?.delete(fn);
+      },
+      dispatchEvent(event) {
+        const path = [];
+        for (let cur = this; cur; cur = cur.parentNode) path.push(cur);
+        const bubbles = event.bubbles !== false;
+        let stopped = false;
+        let immediateStopped = false;
+        event.target = this;
+        event.defaultPrevented = false;
+        event.preventDefault = () => { event.defaultPrevented = true; };
+        event.stopPropagation = () => { stopped = true; };
+        event.stopImmediatePropagation = () => { stopped = true; immediateStopped = true; };
+        for (let i = path.length - 1; i >= 0 && !stopped; i--) {
+          const cur = path[i];
+          if (cur === this && !bubbles) continue;
+          event.currentTarget = cur;
+          for (const fn of [...(cur._listeners.capture.get(event.type) || [])]) {
+            fn(event);
+            if (immediateStopped) break;
+          }
+        }
+        if (!stopped) {
+          const end = bubbles ? path.length : 1;
+          for (let i = 0; i < end && !stopped; i++) {
+            const cur = path[i];
+            event.currentTarget = cur;
+            for (const fn of [...(cur._listeners.bubble.get(event.type) || [])]) {
+              fn(event);
+              if (immediateStopped) break;
+            }
+          }
+        }
+        return !event.defaultPrevented;
+      },
+      focus() {
+        const prev = activeElement;
+        activeElement = this;
+        if (prev !== this) {
+          this.dispatchEvent({ type: 'focus', bubbles: false });
+        }
+      },
+      blur() {
+        if (activeElement === this) activeElement = null;
+      },
+      _listeners: listeners,
+    };
+    const apply = (update) => {
+      const classes = new Set(node.className.split(/\s+/).filter(Boolean));
+      update(classes);
+      node.className = [...classes].join(' ');
+    };
+    node.classList = {
+      add: name => apply(classes => classes.add(name)),
+      remove: name => apply(classes => classes.delete(name)),
+      contains: name => node.className.split(/\s+/).includes(name),
+      toggle: (name, enabled = !node.classList.contains(name)) => enabled ? node.classList.add(name) : node.classList.remove(name),
+    };
+    return node;
+  };
+
+  const nodes = new Map([...html.matchAll(/<[a-z][^>]*\bid="([\w-]+)"[^>]*>/g)]
+    .map(([tag, id]) => [id, makeDomNode('div', tag.match(/\bclass="([^"]+)"/)?.[1] || '')]));
+  const scopes = [...html.matchAll(/\bdata-scope="(\w+)"/g)].map(([, scope]) =>
+    Object.assign(makeDomNode('button'), { dataset: { scope } }));
+  const document = {
+    documentElement: makeDomNode('html'),
+    get activeElement() { return activeElement; },
+    getElementById: id => nodes.get(id),
+    querySelector: () => makeDomNode('div'),
+    querySelectorAll: selector => selector === '.scope-btn' ? scopes : [],
+    createElement: tag => makeDomNode(tag),
+    createDocumentFragment: () => Object.assign(makeDomNode('#fragment'), { isFragment: true }),
+    addEventListener() {},
+    removeEventListener() {},
+    hidden: false,
+  };
+
+  let createdTerm = null;
+  let ghosttyBeforeInputPrevented = false;
+  class FakeGhostty {
+    static async load() { return new FakeGhostty(); }
+  }
+  class FakeTerminal {
+    constructor(opts) {
+      this.options = { fontSize: 13, fontFamily: 'monospace', smoothScrollDuration: 0, ...opts };
+      this.cols = 80;
+      this.rows = 24;
+      this.buffer = { active: { type: 'normal' } };
+      this._dataListeners = new Set();
+      this._cursorListeners = new Set();
+      this._renderListeners = new Set();
+      this._resizeListeners = new Set();
+      this._scrollListeners = new Set();
+      this._selectionListeners = new Set();
+      this._isComposing = false;
+      this.wasmTerm = {
+        getCursor: () => ({ x: 5, y: 2, visible: true }),
+        isAlternateScreen: () => false,
+      };
+      createdTerm = this;
+    }
+    open(parent) {
+      this.element = parent;
+      // Mirror ghostty-web@0.4.0 open() quirks: contenteditable on container + blind beforeinput preventDefault
+      parent.setAttribute('contenteditable', 'true');
+      parent.addEventListener('beforeinput', (e) => {
+        ghosttyBeforeInputPrevented = true;
+        e.preventDefault();
+      });
+      const canvas = document.createElement('canvas');
+      parent.appendChild(canvas);
+      const textarea = document.createElement('textarea');
+      textarea.style.position = 'absolute';
+      textarea.style.clipPath = 'inset(50%)';
+      parent.appendChild(textarea);
+      this.textarea = textarea;
+      this.renderer = {
+        getCanvas: () => canvas,
+        getMetrics: () => ({ width: 8, height: 16, baseline: 12 }),
+        measureFont: () => ({ width: 8, height: 16, baseline: 12 }),
+        remeasureFont() {},
+      };
+      // Mirror ghostty-web@0.4.0 InputHandler on container
+      parent.addEventListener('keydown', (e) => {
+        if (this._isComposing || e.isComposing || e.keyCode === 229) return;
+        if (e.key && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+          e.preventDefault();
+          for (const fn of this._dataListeners) fn(e.key);
+        }
+      });
+      parent.addEventListener('compositionstart', () => { this._isComposing = true; });
+      parent.addEventListener('compositionend', (e) => {
+        this._isComposing = false;
+        if (e.data) for (const fn of this._dataListeners) fn(e.data);
+      });
+    }
+    focus() { this.element.focus(); }
+    blur() { this.element.blur(); }
+    handleFontChange() {}
+    smoothScrollTo() {}
+    resize(cols, rows) { this.cols = cols; this.rows = rows; }
+    write() {}
+    paste(text) { for (const fn of this._dataListeners) fn(text); }
+    hasSelection() { return false; }
+    getSelection() { return ''; }
+    clearSelection() {}
+    hasMouseTracking() { return false; }
+    getMode() { return false; }
+    getViewportY() { return 0; }
+    getScrollbackLength() { return 0; }
+    attachCustomKeyEventHandler() {}
+    attachCustomWheelEventHandler() {}
+    loadAddon() {}
+    onData(fn) { this._dataListeners.add(fn); return { dispose: () => this._dataListeners.delete(fn) }; }
+    onCursorMove(fn) { this._cursorListeners.add(fn); return { dispose: () => this._cursorListeners.delete(fn) }; }
+    onRender(fn) { this._renderListeners.add(fn); return { dispose: () => this._renderListeners.delete(fn) }; }
+    onResize(fn) { this._resizeListeners.add(fn); return { dispose: () => this._resizeListeners.delete(fn) }; }
+    onScroll(fn) { this._scrollListeners.add(fn); return { dispose: () => this._scrollListeners.delete(fn) }; }
+    onSelectionChange(fn) { this._selectionListeners.add(fn); return { dispose: () => this._selectionListeners.delete(fn) }; }
+  }
+
+  const window = Object.assign(new EventTarget(), {
+    GhosttyWeb: { Ghostty: FakeGhostty, Terminal: FakeTerminal },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  class Observer { observe() {} }
+  const boardRequests = [];
+  runInNewContext(script, {
+    window, document, URLSearchParams, queueMicrotask, performance,
+    navigator: { language: 'zh-CN', languages: ['zh-CN'] },
+    location: { pathname: '/', search: '?conversationId=conv-a' },
+    fetch: (url, options = {}) => {
+      if (url === '/api/input') {
+        const body = JSON.parse(options.body || '{}');
+        inputPayloads.push(body.data);
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+      }
+      if (url === '/api/resize' || url === '/api/theme') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, applied: false, saved: false }) });
+      }
+      if (url === '/api/settings' || url.startsWith('/api/settings?')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, host: 'opencode', settings: {} }) });
+      }
+      if (url.startsWith('/api/capture?') || url.startsWith('/api/stream?')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ supported: false, vt: 'hi', cols: 80, rows: 24, lineCount: 1 }) });
+      }
+      if (url === '/vendor/ghostty-vt.wasm') {
+        return Promise.resolve({ ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) });
+      }
+      return new Promise((resolve) => boardRequests.push({ url, resolve }));
+    },
+    MutationObserver: Observer, ResizeObserver: Observer,
+    matchMedia: () => new EventTarget(),
+    getComputedStyle: element => element.style,
+    requestAnimationFrame() {},
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    setInterval() {},
+  }, { filename: 'web/app.js' });
+
+  boardRequests[0].resolve({
+    ok: true,
+    json: async () => ({
+      agents: [{ ...active, sessionId: 'session:s1', conversationId: 'conv-a', agentType: 'claude-code' }],
+      counts: { conv: 1, managed: 1, all: 1, activeConv: 1, activeManaged: 1 },
+      etag: 'e1',
+    }),
+  });
+  for (let i = 0; i < 6; i++) await setImmediate();
+  assert.ok(createdTerm, '应初始化终端实例');
+
+  const surface = createdTerm.element;
+  const textarea = createdTerm.textarea;
+  const preedit = surface.querySelector('.terminal-ime-preedit');
+  assert.equal(surface.hasAttribute('contenteditable'), false, '应移除容器 contenteditable，避免嵌套编辑宿主导致 CEF/Chromium 丢弃 IME composition');
+  assert.equal(textarea.style.clipPath, 'none', 'textarea 不应被 clip-path 裁切，确保 CEF 可计算 IME 光标区域');
+  assert.equal(textarea.style.left, '40px', 'textarea 应锚定在终端光标列 (5 * 8px)');
+  assert.equal(textarea.style.top, '32px', 'textarea 应锚定在终端光标行 (2 * 16px)');
+
+  // 1) term.focus() 与 surface.focus() 均聚焦到 textarea
+  createdTerm.focus();
+  assert.equal(document.activeElement, textarea);
+  surface.focus();
+  assert.equal(document.activeElement, textarea);
+
+  // 2) CEF/Rune 直接 ImeCommitText（不经过 compositionstart/end）与连续相同中文标点
+  inputPayloads.length = 0;
+  textarea.dispatchEvent({ type: 'beforeinput', inputType: 'insertText', data: '你好', isComposing: false });
+  textarea.dispatchEvent({ type: 'beforeinput', inputType: 'insertText', data: '，', isComposing: false });
+  textarea.dispatchEvent({ type: 'beforeinput', inputType: 'insertText', data: '，', isComposing: false });
+  await setImmediate();
+  assert.equal(inputPayloads.join(''), '你好，，');
+
+  // 3) 标准 IME composition 流程：不触发 ghostty-web 冒泡层的 beforeinput preventDefault，预编辑显示与隐藏正常，提交后清空 textarea.value
+  inputPayloads.length = 0;
+  ghosttyBeforeInputPrevented = false;
+  textarea.value = 'nihao';
+  textarea.dispatchEvent({ type: 'compositionstart', data: '' });
+  textarea.dispatchEvent({ type: 'compositionupdate', data: 'nihao' });
+  textarea.dispatchEvent({ type: 'beforeinput', inputType: 'insertCompositionText', data: 'nihao', isComposing: true });
+  assert.equal(ghosttyBeforeInputPrevented, false, '组合态 beforeinput 不应冒泡到 ghostty-web 的 preventDefault');
+  assert.equal(preedit.classList.contains('hidden'), false, '组合期间应展示光标处内联 preedit');
+  assert.equal(preedit.textContent, 'nihao');
+  textarea.value = '测试';
+  textarea.dispatchEvent({ type: 'compositionend', data: '测试' });
+  // 若宿主在 compositionend 后附带重复 beforeinput，不应双发
+  textarea.dispatchEvent({ type: 'beforeinput', inputType: 'insertText', data: '测试', isComposing: false });
+  for (const fn of timers.splice(0)) fn();
+  await setImmediate();
+  assert.equal(inputPayloads.join(''), '测试');
+  assert.equal(preedit.classList.contains('hidden'), true, '组合结束后应隐藏 preedit');
+  assert.equal(textarea.value, '', '组合结束后应清空 textarea.value，防止上下文污染后续输入');
+
+  // 4) 普通 ASCII 键盘输入 + 重复 beforeinput 去重，以及连续相同按键不误去重
+  inputPayloads.length = 0;
+  textarea.dispatchEvent({ type: 'keydown', key: 'a', code: 'KeyA', keyCode: 65, isComposing: false });
+  textarea.dispatchEvent({ type: 'beforeinput', inputType: 'insertText', data: 'a', isComposing: false });
+  textarea.dispatchEvent({ type: 'keydown', key: 'a', code: 'KeyA', keyCode: 65, isComposing: false });
+  await setImmediate();
+  assert.equal(inputPayloads.join(''), 'aa');
+
+  // 5) 浏览器跳过 beforeinput 直接派发 input 的兜底路径
+  inputPayloads.length = 0;
+  textarea.value = '兜底';
+  textarea.dispatchEvent({ type: 'input', inputType: 'insertText', data: '兜底', isComposing: false });
+  await setImmediate();
+  assert.equal(inputPayloads.join(''), '兜底');
+  assert.equal(textarea.value, '');
+});

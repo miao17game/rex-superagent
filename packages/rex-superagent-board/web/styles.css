@@ -857,6 +857,21 @@ button { cursor: pointer; }
 .terminal-surface:focus-visible {
   outline: none;
 }
+.terminal-ime-preedit {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 4;
+  display: inline-block;
+  padding: 0 2px;
+  color: var(--term-fg);
+  background: var(--term-bg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: pre;
+  pointer-events: none;
+  user-select: none;
+}
 .terminal-empty {
   position: absolute; inset: 0;
   z-index: 2;

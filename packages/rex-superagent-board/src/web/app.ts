@@ -19,6 +19,7 @@ interface FontMetrics {
 
 type BoardTerminal = Omit<GhosttyTerminal, 'element' | 'renderer' | 'wasmTerm'> & {
   element: HTMLElement;
+  textarea?: HTMLTextAreaElement;
   renderer: Pick<NonNullable<GhosttyTerminal['renderer']>, 'getCanvas' | 'getMetrics' | 'remeasureFont'> & { measureFont: () => FontMetrics };
   wasmTerm: NonNullable<GhosttyTerminal['wasmTerm']>;
   handleFontChange(): void;
@@ -1344,6 +1345,7 @@ function ensureTerminal() {
   term.handleFontChange();
   state.term = term;
 
+  installTerminalImeSupport(term);
   attachTerminalMouse(term);
 
   term.attachCustomKeyEventHandler((ev) => {
@@ -1360,16 +1362,6 @@ function ensureTerminal() {
     if (!selection || !event.clipboardData) return;
     event.clipboardData.setData('text/plain', selection);
     event.preventDefault();
-  });
-  surface.addEventListener('paste', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const data = event.clipboardData?.getData('text/plain');
-    if (data) term.paste(data);
-  }, { capture: true });
-
-  term.onData((data) => {
-    sendTerminalInput(data);
   });
 
   term.onScroll(() => {
@@ -1392,6 +1384,390 @@ function ensureTerminal() {
   });
 
   return term;
+}
+
+function installTerminalImeSupport(term: BoardTerminal) {
+  const surface = term.element;
+  const textarea = term.textarea ?? surface.querySelector<HTMLTextAreaElement>('textarea') ?? null;
+  const canvas = term.renderer.getCanvas();
+  const DEDUP_WINDOW_MS = 100;
+  const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+
+  // Avoid a nested contenteditable editing host wrapping <canvas> + <textarea>:
+  // Chromium/CEF drops or mishandles IME compositions on contenteditable containers
+  // containing an absolutely positioned textarea, while <textarea> itself is a native
+  // editable input target that works reliably across Electron, CEF OSR (OpenCode Rune),
+  // and browsers.
+  surface.removeAttribute('contenteditable');
+  if (textarea) {
+    textarea.tabIndex = -1;
+  }
+
+  const preeditEl = document.createElement('span');
+  preeditEl.className = 'terminal-ime-preedit hidden';
+  preeditEl.setAttribute('aria-hidden', 'true');
+  surface.appendChild(preeditEl);
+
+  let isComposing = false;
+  let activePreedit = '';
+  let inKeyDown = false;
+  let inCompositionEnd = false;
+  let clearTextareaTimer = 0;
+
+  type RecentData = { data: string; at: number } | null;
+  let lastKeyDown: RecentData = null;
+  let lastBeforeInput: RecentData = null;
+  let lastComposition: RecentData = null;
+  let lastPaste: RecentData = null;
+
+  const isDuplicateOf = (slot: RecentData, data: string) => slot !== null && slot.data === data && (now() - slot.at) < DEDUP_WINDOW_MS;
+  const isContextMenuTextarea = () => !!textarea && textarea.style.pointerEvents === 'auto' && textarea.style.zIndex === '1000';
+
+  const cleanupSurfaceTextNodes = () => {
+    for (let i = surface.childNodes.length - 1; i >= 0; i--) {
+      const child = surface.childNodes[i];
+      if (child.nodeType === 3) surface.removeChild(child);
+    }
+  };
+
+  const scheduleClearTextarea = () => {
+    if (!textarea) return;
+    if (clearTextareaTimer) clearTimeout(clearTextareaTimer);
+    clearTextareaTimer = setTimeout(() => {
+      clearTextareaTimer = 0;
+      if (!isComposing && !isContextMenuTextarea() && textarea.value) {
+        textarea.value = '';
+      }
+    }, 0);
+  };
+
+  const syncImeAnchor = () => {
+    const metrics = term.renderer.getMetrics();
+    const cursor = term.wasmTerm?.getCursor?.() ?? { x: 0, y: 0 };
+    const col = Math.min(Math.max(cursor.x || 0, 0), Math.max(term.cols - 1, 0));
+    const row = Math.min(Math.max(cursor.y || 0, 0), Math.max(term.rows - 1, 0));
+    const leftPx = (canvas.offsetLeft || 0) + col * metrics.width;
+    const topPx = (canvas.offsetTop || 0) + row * metrics.height;
+    const cellHeightPx = `${metrics.height}px`;
+    const fontSizePx = `${term.options.fontSize}px`;
+    const fontFamily = term.options.fontFamily;
+
+    if (textarea && !isContextMenuTextarea()) {
+      const taWidth = Math.max(metrics.width, 16);
+      const maxLeft = Math.max(0, (surface.clientWidth || 0) - taWidth);
+      textarea.style.position = 'absolute';
+      textarea.style.left = `${Math.min(leftPx, maxLeft)}px`;
+      textarea.style.top = `${topPx}px`;
+      textarea.style.width = `${taWidth}px`;
+      textarea.style.height = cellHeightPx;
+      textarea.style.lineHeight = cellHeightPx;
+      textarea.style.fontSize = fontSizePx;
+      textarea.style.fontFamily = fontFamily;
+      textarea.style.opacity = '0';
+      textarea.style.color = 'transparent';
+      textarea.style.background = 'transparent';
+      textarea.style.caretColor = 'transparent';
+      textarea.style.clipPath = 'none';
+      textarea.style.pointerEvents = 'none';
+      textarea.style.zIndex = '-1';
+    }
+
+    const maxPreeditLeft = Math.max(0, (surface.clientWidth || 0) - metrics.width);
+    preeditEl.style.left = `${Math.min(leftPx, maxPreeditLeft)}px`;
+    preeditEl.style.top = `${topPx}px`;
+    preeditEl.style.height = cellHeightPx;
+    preeditEl.style.lineHeight = cellHeightPx;
+    preeditEl.style.fontSize = fontSizePx;
+    preeditEl.style.fontFamily = fontFamily;
+  };
+
+  const updatePreedit = (text: string) => {
+    activePreedit = text;
+    if (isComposing && text) {
+      syncImeAnchor();
+      preeditEl.textContent = text;
+      preeditEl.classList.remove('hidden');
+    } else {
+      preeditEl.textContent = '';
+      preeditEl.classList.add('hidden');
+    }
+  };
+
+  const focusInput = () => {
+    if (!textarea) {
+      surface.focus({ preventScroll: true });
+      return;
+    }
+    if (!isComposing && !isContextMenuTextarea() && textarea.value) {
+      textarea.value = '';
+    }
+    syncImeAnchor();
+    if (document.activeElement !== textarea) {
+      textarea.focus({ preventScroll: true });
+    }
+  };
+
+  term.focus = () => {
+    focusInput();
+  };
+  term.blur = () => {
+    textarea?.blur();
+    surface.blur();
+  };
+
+  const onSurfaceFocus = (event: FocusEvent) => {
+    if (event.target === surface && textarea && !isContextMenuTextarea()) {
+      focusInput();
+    }
+  };
+  const onSurfaceMouseDown = (event: MouseEvent) => {
+    if (event.target === surface) {
+      event.preventDefault();
+      focusInput();
+    }
+  };
+  const onSurfaceClick = () => {
+    // Re-sync after ghostty-web SelectionManager's document click handler collapses the
+    // right-click context-menu textarea back to fixed 0x0.
+    setTimeout(() => {
+      if (!isContextMenuTextarea()) syncImeAnchor();
+    }, 0);
+  };
+  const onSurfaceFocusOut = (event: FocusEvent) => {
+    const next = event.relatedTarget as Node | null;
+    if (next && surface.contains(next)) return;
+    isComposing = false;
+    updatePreedit('');
+    scheduleClearTextarea();
+  };
+
+  const onKeyDownCapture = (event: KeyboardEvent) => {
+    // Any fresh key press (including IME keyCode 229) starts new input so identical
+    // consecutive characters are never treated as cross-event duplicates.
+    lastKeyDown = null;
+    lastComposition = null;
+    lastBeforeInput = null;
+    if (textarea && textarea.style.position !== 'absolute' && !isContextMenuTextarea()) {
+      syncImeAnchor();
+    }
+    if (!isComposing && !event.isComposing && event.keyCode !== 229) {
+      inKeyDown = true;
+      queueMicrotask(() => {
+        inKeyDown = false;
+      });
+    }
+  };
+
+  const onPasteCapture = (event: ClipboardEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const data = event.clipboardData?.getData('text/plain');
+    if (data) {
+      lastPaste = { data, at: now() };
+      term.paste(data);
+    }
+  };
+
+  const onCompositionStartCapture = (event: CompositionEvent) => {
+    isComposing = true;
+    lastComposition = null;
+    syncImeAnchor();
+    updatePreedit(event.data || '');
+  };
+
+  const onCompositionUpdateCapture = (event: CompositionEvent) => {
+    isComposing = true;
+    syncImeAnchor();
+    updatePreedit(event.data || '');
+  };
+
+  const onCompositionEndCapture = () => {
+    isComposing = false;
+    updatePreedit('');
+    inCompositionEnd = true;
+    queueMicrotask(() => {
+      inCompositionEnd = false;
+    });
+    scheduleClearTextarea();
+    cleanupSurfaceTextNodes();
+  };
+
+  const onBeforeInputCapture = (event: Event) => {
+    const inputEvent = event as InputEvent;
+    const inputType = inputEvent.inputType || '';
+
+    // Let active IME composition run natively on <textarea> without hitting
+    // ghostty-web 0.4.0's bubble-phase `beforeinput` preventDefault() on `surface`.
+    if (isComposing || inputEvent.isComposing || inputType === 'insertCompositionText' || inputType === 'deleteCompositionText') {
+      if (inputEvent.target === textarea) {
+        inputEvent.stopPropagation();
+      }
+      return;
+    }
+
+    if (inputType === 'insertFromPaste') {
+      const pasted = inputEvent.data ?? inputEvent.dataTransfer?.getData('text/plain') ?? '';
+      inputEvent.preventDefault();
+      inputEvent.stopPropagation();
+      if (!pasted) return;
+      if (isDuplicateOf(lastPaste, pasted)) {
+        lastPaste = null;
+        return;
+      }
+      lastPaste = { data: pasted, at: now() };
+      term.paste(pasted);
+      scheduleClearTextarea();
+      return;
+    }
+
+    let output: string | null = null;
+    switch (inputType) {
+      case 'insertText':
+      case 'insertReplacementText':
+      case 'insertFromComposition': {
+        const text = inputEvent.data ?? inputEvent.dataTransfer?.getData('text/plain') ?? '';
+        output = text.length > 0 ? text.replace(/\r?\n/g, '\r') : null;
+        break;
+      }
+      case 'insertLineBreak':
+      case 'insertParagraph':
+        output = '\r';
+        break;
+      case 'deleteContentBackward':
+        output = '\x7F';
+        break;
+      case 'deleteContentForward':
+        output = '\x1B[3~';
+        break;
+      default:
+        if (inputEvent.target === textarea) {
+          inputEvent.preventDefault();
+          inputEvent.stopPropagation();
+        }
+        return;
+    }
+
+    inputEvent.preventDefault();
+    inputEvent.stopPropagation();
+    if (!output) return;
+
+    if (isDuplicateOf(lastKeyDown, output)) {
+      lastKeyDown = null;
+      return;
+    }
+    if (isDuplicateOf(lastComposition, output)) {
+      lastComposition = null;
+      return;
+    }
+
+    lastBeforeInput = { data: output, at: now() };
+    sendTerminalInput(output);
+    scheduleClearTextarea();
+  };
+
+  const onInputFallback = (event: Event) => {
+    const inputEvent = event as InputEvent;
+    const inputType = inputEvent.inputType || '';
+    if (isComposing || inputEvent.isComposing || inputType === 'insertCompositionText' || inputType === 'deleteCompositionText') {
+      return;
+    }
+    if (isContextMenuTextarea()) return;
+
+    const text = (typeof inputEvent.data === 'string' && inputEvent.data)
+      ? inputEvent.data
+      : (inputEvent.target === textarea && textarea ? textarea.value : '');
+    const acceptableType = !inputType
+      || inputType === 'insertText'
+      || inputType === 'insertReplacementText'
+      || inputType === 'insertFromComposition';
+
+    if (acceptableType && text.length > 0) {
+      const output = text.replace(/\r?\n/g, '\r');
+      if (isDuplicateOf(lastKeyDown, output)) {
+        lastKeyDown = null;
+      } else if (isDuplicateOf(lastBeforeInput, output)) {
+        lastBeforeInput = null;
+      } else if (isDuplicateOf(lastComposition, output)) {
+        lastComposition = null;
+      } else if (isDuplicateOf(lastPaste, text)) {
+        lastPaste = null;
+      } else {
+        lastBeforeInput = { data: output, at: now() };
+        sendTerminalInput(output);
+      }
+    }
+
+    if (textarea && !isComposing && !isContextMenuTextarea()) {
+      textarea.value = '';
+    }
+    cleanupSurfaceTextNodes();
+  };
+
+  surface.addEventListener('focus', onSurfaceFocus);
+  surface.addEventListener('mousedown', onSurfaceMouseDown);
+  surface.addEventListener('click', onSurfaceClick);
+  surface.addEventListener('focusout', onSurfaceFocusOut);
+  surface.addEventListener('keydown', onKeyDownCapture, { capture: true });
+  surface.addEventListener('paste', onPasteCapture, { capture: true });
+  surface.addEventListener('compositionstart', onCompositionStartCapture, { capture: true });
+  surface.addEventListener('compositionupdate', onCompositionUpdateCapture, { capture: true });
+  surface.addEventListener('compositionend', onCompositionEndCapture, { capture: true });
+  surface.addEventListener('beforeinput', onBeforeInputCapture, { capture: true });
+  surface.addEventListener('input', onInputFallback);
+  textarea?.addEventListener('focus', syncImeAnchor);
+
+  const dataDisp = term.onData((data) => {
+    if (inKeyDown) {
+      lastKeyDown = { data, at: now() };
+      sendTerminalInput(data);
+      return;
+    }
+    if (inCompositionEnd) {
+      const normalized = data.replace(/\r?\n/g, '\r');
+      if (isDuplicateOf(lastBeforeInput, normalized)) {
+        lastBeforeInput = null;
+        return;
+      }
+      lastComposition = { data: normalized, at: now() };
+      sendTerminalInput(data);
+      return;
+    }
+    sendTerminalInput(data);
+  });
+
+  const cursorDisp = term.onCursorMove(() => syncImeAnchor());
+  const renderDisp = term.onRender(() => {
+    if (activePreedit || document.activeElement === textarea) syncImeAnchor();
+  });
+  const resizeDisp = term.onResize(() => syncImeAnchor());
+  const scrollDisp = term.onScroll(() => syncImeAnchor());
+
+  syncImeAnchor();
+
+  term.loadAddon({
+    activate() {},
+    dispose() {
+      if (clearTextareaTimer) clearTimeout(clearTextareaTimer);
+      dataDisp.dispose();
+      cursorDisp.dispose();
+      renderDisp.dispose();
+      resizeDisp.dispose();
+      scrollDisp.dispose();
+      surface.removeEventListener('focus', onSurfaceFocus);
+      surface.removeEventListener('mousedown', onSurfaceMouseDown);
+      surface.removeEventListener('click', onSurfaceClick);
+      surface.removeEventListener('focusout', onSurfaceFocusOut);
+      surface.removeEventListener('keydown', onKeyDownCapture, { capture: true });
+      surface.removeEventListener('paste', onPasteCapture, { capture: true });
+      surface.removeEventListener('compositionstart', onCompositionStartCapture, { capture: true });
+      surface.removeEventListener('compositionupdate', onCompositionUpdateCapture, { capture: true });
+      surface.removeEventListener('compositionend', onCompositionEndCapture, { capture: true });
+      surface.removeEventListener('beforeinput', onBeforeInputCapture, { capture: true });
+      surface.removeEventListener('input', onInputFallback);
+      textarea?.removeEventListener('focus', syncImeAnchor);
+      preeditEl.remove();
+    },
+  });
 }
 
 function attachTerminalMouse(term: BoardTerminal) {
