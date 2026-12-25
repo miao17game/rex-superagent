@@ -1,6 +1,6 @@
 {
   "name": "@bigmogician/rex-superagent-ui-opencode",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "OpenCode Desktop V2 plugin for rex-superagent CLI subagents.",
