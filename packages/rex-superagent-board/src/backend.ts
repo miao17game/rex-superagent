@@ -857,15 +857,24 @@ export async function createBackend({ conversationId, getConversationId = () => 
   let discoverGen = 0;
   let rpcInstance = injectedRpc ?? null;
   let rpcResolved = injectedRpc !== undefined;
+  let rpcRetryAfter = 0;
 
   async function getRpc() {
     if (rpcResolved) return rpcInstance;
-    rpcResolved = true;
     const allowDefaultSocket = !rexBin && (!process.env.REX_BIN || process.env.REX_BIN.includes('Rex Server') || path.basename(process.env.REX_BIN) === 'rex');
-    if (execute !== executeFile || (!process.env.REX_UNIX_SOCKET && !allowDefaultSocket)) return null;
+    if (execute !== executeFile || (!process.env.REX_UNIX_SOCKET && !allowDefaultSocket)) {
+      rpcResolved = true;
+      return null;
+    }
+    if (Date.now() < rpcRetryAfter) return null;
     const sockPath = await resolveRexSocketPath();
-    if (sockPath) rpcInstance = createRexRpc({ socketPath: sockPath });
-    return rpcInstance;
+    if (sockPath) {
+      rpcInstance = createRexRpc({ socketPath: sockPath });
+      rpcResolved = true;
+      return rpcInstance;
+    }
+    rpcRetryAfter = Date.now() + 5_000;
+    return null;
   }
 
   async function command(file: string | null, args: string[], sessionId = '') {

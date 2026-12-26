@@ -10,6 +10,8 @@ const DESKTOP_HEARTBEAT_INTERVAL_MS = 15_000;
 const DESKTOP_SESSION_TTL_MS = 45_000;
 const RPC_TIMEOUT_S = 5;
 const CLEANUP_TIMEOUT_S = 2;
+const ENDPOINT_RECHECK_MIN_INTERVAL_MS = 5_000;
+const ENDPOINT_RETRY_DELAYS_S = [0.25, 0.6, 1.2];
 
 const GENERIC_LABELS = new Set(["shell", "bash", "zsh", "sh", "terminal", "main", "window"]);
 
@@ -387,9 +389,13 @@ const windowHalf = plugin.defineWindow((ctx) => {
   let snapshot: BoardSnapshot | null = null;
   let lastBoardKey = "";
   let embedId: string | null = null;
+  let embedBaseUrl = "";
   let embedStatus: EmbedState["status"] | "idle" = "idle";
   let embedError = "";
   let embedCreating = false;
+  let lastEndpointCheckAt = 0;
+  let endpointCheckInFlight = false;
+  let summaryHadFailure = false;
   let lastPanelWidth = 680;
   let lastPanelHeight = 720;
   let pendingFocus: FocusTarget | null = null;
@@ -521,6 +527,93 @@ const windowHalf = plugin.defineWindow((ctx) => {
     });
   }
 
+  function isTransientRpcFailure(
+    res: ServerResponse | null,
+    data: BoardEndpointInfo | null,
+  ): boolean {
+    if (data && data.ok === false) return true;
+    if (!res) return true;
+    if (res.status === 0 || res.status === 400 || res.status === 404 || res.status === 408 || res.status === 429) {
+      return true;
+    }
+    return res.status >= 500;
+  }
+
+  async function requestBoardEndpoint(withRetry: boolean): Promise<{
+    ok: boolean;
+    data: BoardEndpointInfo | null;
+    res: ServerResponse | null;
+  }> {
+    const locale = uiLocale();
+    const maxAttempts = withRetry ? ENDPOINT_RETRY_DELAYS_S.length + 1 : 1;
+    let lastResult: { ok: boolean; data: BoardEndpointInfo | null; res: ServerResponse | null } = {
+      ok: false,
+      data: null,
+      res: null,
+    };
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (disposed) return lastResult;
+      lastResult = await callPluginRpc<BoardEndpointInfo>(
+        "boardEndpoint",
+        { route: "/", ...(locale ? { locale } : {}) },
+        activeRpcOptions(),
+      );
+      if (lastResult.ok && lastResult.data?.ok && lastResult.data?.url) {
+        return lastResult;
+      }
+      const canRetry =
+        attempt < maxAttempts - 1 &&
+        isTransientRpcFailure(lastResult.res, lastResult.data) &&
+        typeof task?.wait === "function";
+      if (!canRetry) break;
+      await task.wait(ENDPOINT_RETRY_DELAYS_S[attempt]);
+    }
+    return lastResult;
+  }
+
+  async function verifyOrReconnectEmbed(force = false) {
+    if (disposed || !isDesktop || embedCreating || endpointCheckInFlight) return;
+    if (!embedId) {
+      if (embedStatus === "error") {
+        await ensureEmbedCreated(true);
+      }
+      return;
+    }
+    const st = Embeds.State(embedId);
+    if (st.status === "closed" || st.status === "unavailable") return;
+    const now = Date.now();
+    if (!force && now - lastEndpointCheckAt < ENDPOINT_RECHECK_MIN_INTERVAL_MS) return;
+
+    endpointCheckInFlight = true;
+    try {
+      const { ok, data } = await requestBoardEndpoint(false);
+      if (disposed || !embedId) return;
+      if (!ok || !data || !data.ok || !data.url || !data.baseUrl) return;
+      lastEndpointCheckAt = Date.now();
+      const portChanged = Boolean(embedBaseUrl && data.baseUrl !== embedBaseUrl);
+      const needsRecover = st.status === "error" || embedStatus === "error";
+      if (portChanged || needsRecover) {
+        embedBaseUrl = data.baseUrl;
+        embedError = "";
+        embedStatus = "loading";
+        notifyPanelChanged();
+        if (typeof Embeds.Navigate === "function") {
+          Embeds.Navigate(embedId, data.url);
+        } else {
+          await ensureEmbedCreated(true);
+        }
+        return;
+      }
+      if (!embedBaseUrl) {
+        embedBaseUrl = data.baseUrl;
+      }
+    } catch {
+      // keep current embed state; next focus/reconnect/poll recovery will retry
+    } finally {
+      endpointCheckInFlight = false;
+    }
+  }
+
   async function ensureEmbedCreated(forceRetry = false) {
     if (disposed || !isDesktop) return;
     if (!Embeds.Available()) {
@@ -540,11 +633,13 @@ const windowHalf = plugin.defineWindow((ctx) => {
         if (st.status === "ready") {
           await pushContextToEmbed();
         }
+        void verifyOrReconnectEmbed(false);
         return;
       }
     }
     if (previousId) {
       embedId = null;
+      embedBaseUrl = "";
       try {
         Embeds.Close(previousId);
       } catch {
@@ -558,12 +653,7 @@ const windowHalf = plugin.defineWindow((ctx) => {
     notifyPanelChanged();
 
     try {
-      const locale = uiLocale();
-      const { ok, data, res } = await callPluginRpc<BoardEndpointInfo>(
-        "boardEndpoint",
-        { route: "/", ...(locale ? { locale } : {}) },
-        activeRpcOptions(),
-      );
+      const { ok, data, res } = await requestBoardEndpoint(true);
       if (disposed) return;
 
       if (!ok || !data || !data.ok || !data.url) {
@@ -591,6 +681,8 @@ const windowHalf = plugin.defineWindow((ctx) => {
         return;
       }
       embedId = newEmbedId;
+      embedBaseUrl = nextEndpoint.baseUrl;
+      lastEndpointCheckAt = Date.now();
       const st = Embeds.State(newEmbedId);
       embedStatus = st.status;
       embedError = st.error || "";
@@ -620,7 +712,13 @@ const windowHalf = plugin.defineWindow((ctx) => {
         { scope: "conv", conversationId: convId },
         activeRpcOptions(sess),
       );
-      if (disposed || !ok || !data || !data.ok) return;
+      if (disposed) return;
+      if (!ok || !data || !data.ok) {
+        summaryHadFailure = true;
+        return;
+      }
+      const recovered = summaryHadFailure;
+      summaryHadFailure = false;
       const next = data;
       const nextKey = `${next.conversationId}|${next.etag || ""}|${next.counts.conv}:${next.counts.managed}:${next.counts.all}|${next.agents.map((a: BoardAgent) => `${a.blockId}:${a.status}:${a.alive ? 1 : 0}`).join(",")}`;
       if (nextKey !== lastBoardKey) {
@@ -628,8 +726,11 @@ const windowHalf = plugin.defineWindow((ctx) => {
         snapshot = next;
         notifySummaryChanged();
       }
+      if (recovered && (embedId || embedStatus === "error")) {
+        void verifyOrReconnectEmbed(true);
+      }
     } catch {
-      // ignore transient RPC polling failures
+      summaryHadFailure = true;
     } finally {
       pollInFlight = false;
     }
@@ -729,9 +830,13 @@ const windowHalf = plugin.defineWindow((ctx) => {
     } else if (focus?.blockId || focus?.scope) {
       task.spawn(async () => {
         await pushContextToEmbed(targetSessionId, focus);
+        await verifyOrReconnectEmbed(false);
       });
     } else {
       scheduleContextSync(targetSessionId);
+      task.spawn(async () => {
+        await verifyOrReconnectEmbed(false);
+      });
     }
   }
 
@@ -752,6 +857,7 @@ const windowHalf = plugin.defineWindow((ctx) => {
     const st = Embeds.State(changedId);
     if (st.status === "closed") {
       embedId = null;
+      embedBaseUrl = "";
       embedStatus = "idle";
       embedError = "";
       notifyPanelChanged();
@@ -803,6 +909,7 @@ const windowHalf = plugin.defineWindow((ctx) => {
     triggerDesktopSessionSync();
     task.spawn(async () => {
       await refreshBoardSummary();
+      await verifyOrReconnectEmbed(true);
     });
   });
 
@@ -888,6 +995,9 @@ const windowHalf = plugin.defineWindow((ctx) => {
         });
       } else {
         scheduleContextSync(props.sessionId);
+        task.spawn(async () => {
+          await verifyOrReconnectEmbed(false);
+        });
       }
     },
     render: (view, props) => {

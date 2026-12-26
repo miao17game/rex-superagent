@@ -311,6 +311,81 @@ async function testServerAndRpcBundleExportsAndHooks() {
     cleanup = cleanup2;
     const stillAlive = await fetch(`${ep.baseUrl}/api/health`).then((r) => r.json());
     assert.equal(stillAlive.ok, true);
+
+    // Grace period reuses the exact same loopback port across quick dispose + re-setup (hot reload)
+    await cleanup();
+    cleanup = undefined;
+    let reloadedPort = 0;
+    cleanup = await serverPlugin.setup({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => undefined,
+      },
+      shell: {
+        hook: async () => ({ dispose: async () => {} }),
+      },
+      rpc: {
+        register: async (_def, handlers) => {
+          const ep3 = await handlers.boardEndpoint({ route: '/' });
+          reloadedPort = ep3.port;
+          return { dispose: async () => {} };
+        },
+      },
+    });
+    assert.equal(reloadedPort, ep.port, 'hot reload within grace period must reuse the same port');
+
+    // If the underlying loopback server stops listening unexpectedly, boardEndpoint restarts it cleanly
+    const sharedState = globalThis[Symbol.for('rex-superagent-ui.board-host.v2')];
+    const oldHost = await sharedState.promise;
+    oldHost.server.closeIdleConnections?.();
+    await new Promise((resolve) => oldHost.server.close(resolve));
+    const recoveredHandlers = await new Promise((resolve) => {
+      serverPlugin
+        .setup({
+          session: {
+            hook: async () => ({ dispose: async () => {} }),
+            get: async () => undefined,
+          },
+          shell: {
+            hook: async () => ({ dispose: async () => {} }),
+          },
+          rpc: {
+            register: async (_def, handlers) => {
+              resolve(handlers);
+              return { dispose: async () => {} };
+            },
+          },
+        })
+        .then(async (nextCleanup) => {
+          await cleanup?.();
+          cleanup = nextCleanup;
+        });
+    });
+    const epRecovered = await recoveredHandlers.boardEndpoint({ route: '/' });
+    assert.equal(epRecovered.ok, true);
+    assert.ok(epRecovered.port > 0);
+    const recoveredHealth = await fetch(`${epRecovered.baseUrl}/api/health`).then((r) => r.json());
+    assert.equal(recoveredHealth.ok, true);
+
+    // Failed setup rolls back activeSetups counter instead of leaking it
+    const activeBeforeFail = sharedState.activeSetups;
+    await assert.rejects(() =>
+      serverPlugin.setup({
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          get: async () => undefined,
+        },
+        shell: {
+          hook: async () => {
+            throw new Error('simulated shell hook failure');
+          },
+        },
+        rpc: {
+          register: async () => ({ dispose: async () => {} }),
+        },
+      }),
+    );
+    assert.equal(sharedState.activeSetups, activeBeforeFail, 'failed setup must roll back activeSetups');
   } finally {
     process.chdir(prevCwd);
     await cleanup?.();
@@ -367,6 +442,7 @@ function createPsychoscriptHarness({
   const embedStates = new Map();
   const embedMessages = [];
   const embedEvals = [];
+  const embedNavigations = [];
   let embedSeq = 0;
   const panelStateBySession = new Map();
 
@@ -471,6 +547,11 @@ function createPsychoscriptHarness({
         const prev = embedStates.get(id);
         if (prev) embedStates.set(id, { ...prev, status: 'closed', loading: false });
       },
+      Navigate: (id, url) => {
+        embedNavigations.push({ id, url });
+        const prev = embedStates.get(id);
+        if (prev) embedStates.set(id, { ...prev, url, status: 'loading', loading: true });
+      },
       PostMessage: (id, payload) => {
         embedMessages.push({ id, payload });
         return true;
@@ -559,6 +640,7 @@ function createPsychoscriptHarness({
     embedStates,
     embedMessages,
     embedEvals,
+    embedNavigations,
     drain,
     setLocale(next) {
       currentLocale = next;
@@ -1012,12 +1094,165 @@ async function testComposerPillMenu() {
   }
 }
 
+async function testGuiReconnectAndPortChangeRecovery() {
+  const code = await readFile(path.join(DIST_DIR, 'init.js'), 'utf8');
+  const sessions = [{ id: 'ses_1', serverId: 'local', directory: '/proj/demo' }];
+
+  // 1) Transient 400 on boardEndpoint during reload retries automatically and succeeds
+  let epCalls = 0;
+  let currentPort = 4100;
+  let summaryFail = false;
+
+  const harness = createPsychoscriptHarness({
+    platform: 'macos',
+    locale: 'zh-CN',
+    sessions,
+    rpcImpl: async (_rpcId, method) => {
+      if (method === 'syncDesktopSessions') {
+        return { ok: true, status: 200, text: '{}', json: { ok: true, activeCount: 1 } };
+      }
+      if (method === 'boardEndpoint') {
+        epCalls += 1;
+        if (epCalls === 1) {
+          return { ok: false, status: 400, text: 'RPC unavailable', error: 'RPC unavailable' };
+        }
+        const baseUrl = `http://127.0.0.1:${currentPort}`;
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            port: currentPort,
+            baseUrl,
+            url: `${baseUrl}/?hostLocale=zh-CN`,
+            rexAvailable: true,
+          },
+        };
+      }
+      if (method === 'boardSummary') {
+        if (summaryFail) {
+          return { ok: false, status: 400, text: 'reloading', error: 'reloading' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            rexAvailable: true,
+            etag: `etag-${currentPort}`,
+            conversationId: 'ses_1',
+            counts: { conv: 0, managed: 0, all: 0 },
+            agents: [],
+          },
+        };
+      }
+      return { ok: false, status: 404, text: '' };
+    },
+  });
+
+  const { cleanupTimers } = await loadGuiWindowHalf(code, harness);
+  try {
+    await harness.drain();
+    const menuItem = harness.contributions.menuItems[0];
+    menuItem.run('ses_1');
+    await harness.drain();
+
+    assert.equal(epCalls, 2, 'boardEndpoint should retry after transient 400');
+    assert.equal(harness.embedStates.get('embed-1')?.url, 'http://127.0.0.1:4100/?hostLocale=zh-CN');
+
+    // 2) Server reload changes loopback port -> summary fails then recovers -> embed navigates to new port automatically
+    harness.setEmbedReady('embed-1');
+    await harness.drain();
+    summaryFail = true;
+    harness.signals.routedChanged.Fire(sessions[0]);
+    await harness.drain();
+
+    currentPort = 4200;
+    summaryFail = false;
+    harness.signals.routedChanged.Fire(sessions[0]);
+    await harness.drain();
+
+    assert.equal(harness.embedNavigations.length, 1, 'should navigate existing embed to updated loopback port');
+    assert.deepEqual(harness.embedNavigations[0], {
+      id: 'embed-1',
+      url: 'http://127.0.0.1:4200/?hostLocale=zh-CN',
+    });
+  } finally {
+    cleanupTimers();
+  }
+
+  // 3) Exhausted initial failure recovers automatically on Server.Connected(true)
+  let failEndpoint = true;
+  const harness2 = createPsychoscriptHarness({
+    platform: 'macos',
+    locale: 'zh-CN',
+    sessions,
+    rpcImpl: async (_rpcId, method) => {
+      if (method === 'syncDesktopSessions') {
+        return { ok: true, status: 200, text: '{}', json: { ok: true, activeCount: 1 } };
+      }
+      if (method === 'boardEndpoint') {
+        if (failEndpoint) {
+          return { ok: false, status: 503, text: 'down', error: 'down' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            port: 4300,
+            baseUrl: 'http://127.0.0.1:4300',
+            url: 'http://127.0.0.1:4300/?hostLocale=zh-CN',
+            rexAvailable: true,
+          },
+        };
+      }
+      if (method === 'boardSummary') {
+        return {
+          ok: true,
+          status: 200,
+          text: '{}',
+          json: {
+            ok: true,
+            rexAvailable: true,
+            etag: 'etag-ok',
+            conversationId: 'ses_1',
+            counts: { conv: 0, managed: 0, all: 0 },
+            agents: [],
+          },
+        };
+      }
+      return { ok: false, status: 404, text: '' };
+    },
+  });
+
+  const { cleanupTimers: cleanupTimers2 } = await loadGuiWindowHalf(code, harness2);
+  try {
+    await harness2.drain();
+    harness2.contributions.menuItems[0].run('ses_1');
+    await harness2.drain();
+    assert.equal(harness2.embedStates.size, 0, 'should not create embed while server is down');
+
+    failEndpoint = false;
+    harness2.signals.serverConnected.Fire(true);
+    await harness2.drain();
+
+    assert.equal(harness2.embedStates.get('embed-1')?.url, 'http://127.0.0.1:4300/?hostLocale=zh-CN');
+  } finally {
+    cleanupTimers2();
+  }
+}
+
 async function run() {
   const tests = [
     ['build artifacts & plugin.toml manifest', testBuildArtifactsAndManifest],
     ['server & rpc hooks, boardEndpoint, and in-memory assets', testServerAndRpcBundleExportsAndHooks],
     ['gui desktop session sync lifecycle', testGuiDesktopSessionSyncLifecycle],
     ['gui panel embed, locale, theme, pill & link handler', testGuiPanelEmbedLocaleThemeAndContributions],
+    ['gui reconnect retry, port change navigation & error recovery', testGuiReconnectAndPortChangeRecovery],
     ['composer pill renderMenu opens agents and closes popover', testComposerPillMenu],
   ];
   for (const [name, fn] of tests) {

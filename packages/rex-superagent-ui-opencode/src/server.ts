@@ -26,6 +26,7 @@ const DEFAULT_DESKTOP_SESSION_TTL_MS = 45_000;
 const MIN_DESKTOP_SESSION_TTL_MS = 5_000;
 const MAX_DESKTOP_SESSION_TTL_MS = 300_000;
 const MAX_PARENT_TRACE_DEPTH = 16;
+const STOP_GRACE_MS = 2_500;
 
 export interface DesktopSessionRegistry {
   sync(clientId: string, sessionIds: readonly string[], ttlMs?: number, now?: number): number;
@@ -196,6 +197,7 @@ interface SharedBoardHost {
 interface SharedBoardHostState {
   promise: Promise<SharedBoardHost> | null;
   activeSetups: number;
+  stopTimer?: ReturnType<typeof setTimeout> | null;
 }
 
 const SHARED_BOARD_HOST_KEY = Symbol.for("rex-superagent-ui.board-host.v2");
@@ -204,14 +206,37 @@ function sharedBoardState(): SharedBoardHostState {
   const holder = globalThis as unknown as Record<symbol, SharedBoardHostState | undefined>;
   let state = holder[SHARED_BOARD_HOST_KEY];
   if (!state) {
-    state = { promise: null, activeSetups: 0 };
+    state = { promise: null, activeSetups: 0, stopTimer: null };
     holder[SHARED_BOARD_HOST_KEY] = state;
   }
   return state;
 }
 
-function getOrStartSharedBoardHost(): Promise<SharedBoardHost> {
+function cancelScheduledStop(state: SharedBoardHostState): void {
+  if (state.stopTimer) {
+    clearTimeout(state.stopTimer);
+    state.stopTimer = null;
+  }
+}
+
+async function getOrStartSharedBoardHost(): Promise<SharedBoardHost> {
   const state = sharedBoardState();
+  cancelScheduledStop(state);
+  if (state.promise) {
+    const current = state.promise;
+    const existing = await current.catch(() => null);
+    if (existing && existing.server.listening) {
+      return existing;
+    }
+    if (state.promise === current) {
+      state.promise = null;
+    }
+    if (existing) {
+      existing.server.closeIdleConnections?.();
+      await new Promise<void>((resolve) => existing.server.close(() => resolve()));
+      existing.backend.close?.();
+    }
+  }
   if (!state.promise) {
     state.promise = (async () => {
       const staticAssets = decodeWebAssets();
@@ -245,6 +270,8 @@ function getOrStartSharedBoardHost(): Promise<SharedBoardHost> {
 
 async function stopSharedBoardHost(): Promise<void> {
   const state = sharedBoardState();
+  if (state.activeSetups > 0) return;
+  cancelScheduledStop(state);
   const current = state.promise;
   state.promise = null;
   if (!current) return;
@@ -255,127 +282,155 @@ async function stopSharedBoardHost(): Promise<void> {
   host.backend.close?.();
 }
 
+function scheduleStopSharedBoardHost(state: SharedBoardHostState): void {
+  cancelScheduledStop(state);
+  // Delay shutdown briefly so hot reloads reuse the same loopback port instead of stranding open embeds.
+  const timer = setTimeout(() => {
+    state.stopTimer = null;
+    if (state.activeSetups === 0) {
+      void stopSharedBoardHost();
+    }
+  }, STOP_GRACE_MS);
+  timer.unref?.();
+  state.stopTimer = timer;
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
     const boardState = sharedBoardState();
+    cancelScheduledStop(boardState);
     boardState.activeSetups += 1;
     let disposed = false;
     const desktopRegistry = createDesktopSessionRegistry();
+    const disposers: Array<{ dispose(): Promise<unknown> }> = [];
 
-    const regContext = await ctx.session.hook("context", async (input) => {
-      const fromDesktop = await isDesktopSession(input.sessionID, desktopRegistry, (id) =>
-        ctx.session.get({ sessionID: id as typeof input.sessionID }),
-      );
-      if (!fromDesktop) return;
-      injectContextGuide(input.system as Array<{ text: string }>);
-    });
+    try {
+      const regContext = await ctx.session.hook("context", async (input) => {
+        const fromDesktop = await isDesktopSession(input.sessionID, desktopRegistry, (id) =>
+          ctx.session.get({ sessionID: id as typeof input.sessionID }),
+        );
+        if (!fromDesktop) return;
+        injectContextGuide(input.system as Array<{ text: string }>);
+      });
+      disposers.push(regContext);
 
-    const regShell = await ctx.shell.hook("create.before", (input) => {
-      injectConversationEnv(input);
-    });
+      const regShell = await ctx.shell.hook("create.before", (input) => {
+        injectConversationEnv(input);
+      });
+      disposers.push(regShell);
 
-    const regRpc = await ctx.rpc.register(RexSubagentsRpc, {
-      async syncDesktopSessions(input) {
-        const activeCount = desktopRegistry.sync(input.clientId, input.sessionIds, input.ttlMs);
-        return { ok: true, activeCount };
-      },
+      const regRpc = await ctx.rpc.register(RexSubagentsRpc, {
+        async syncDesktopSessions(input) {
+          const activeCount = desktopRegistry.sync(input.clientId, input.sessionIds, input.ttlMs);
+          return { ok: true, activeCount };
+        },
 
-      async boardEndpoint(input) {
-        try {
-          const host = await getOrStartSharedBoardHost();
-          let rexAvailable = false;
+        async boardEndpoint(input) {
           try {
-            const healthRes = await host.backend.handle("GET", "/api/health");
-            const health = JSON.parse(String(healthRes.body || "{}")) as { rexAvailable?: boolean };
-            rexAvailable = Boolean(health.rexAvailable);
-          } catch {
-            rexAvailable = false;
+            const host = await getOrStartSharedBoardHost();
+            let rexAvailable = false;
+            try {
+              const healthRes = await host.backend.handle("GET", "/api/health");
+              const health = JSON.parse(String(healthRes.body || "{}")) as { rexAvailable?: boolean };
+              rexAvailable = Boolean(health.rexAvailable);
+            } catch {
+              rexAvailable = false;
+            }
+            return {
+              ok: true,
+              port: host.port,
+              baseUrl: host.baseUrl,
+              url: buildBoardUrl(host.baseUrl, input.route, input.locale),
+              rexAvailable,
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              port: 0,
+              baseUrl: "",
+              url: "",
+              rexAvailable: false,
+              error: err instanceof Error ? err.message : String(err),
+            };
           }
-          return {
-            ok: true,
-            port: host.port,
-            baseUrl: host.baseUrl,
-            url: buildBoardUrl(host.baseUrl, input.route, input.locale),
-            rexAvailable,
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            port: 0,
-            baseUrl: "",
-            url: "",
-            rexAvailable: false,
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      },
+        },
 
-      async boardSummary(input) {
-        try {
-          const host = await getOrStartSharedBoardHost();
-          const res = await host.backend.handle("GET", "/api/board", {
-            scope: input.scope ?? "conv",
-            conversationId: input.conversationId ?? "",
-          });
-          const data = JSON.parse(String(res.body || "{}")) as {
-            etag?: string;
-            rexAvailable?: boolean;
-            counts?: { conv?: number; managed?: number; all?: number };
-            agents?: Array<Record<string, unknown>>;
-            conversationId?: string;
-          };
-          const agents = Array.isArray(data.agents)
-            ? data.agents.map((a) => ({
-                blockId: String(a.blockId ?? ""),
-                sessionId: String(a.sessionId ?? ""),
-                agentType: String(a.agentType ?? ""),
-                status: String(a.status ?? "unknown"),
-                label: String(a.label ?? ""),
-                topic: String(a.topic ?? ""),
-                taskSummary: String(a.taskSummary ?? ""),
-                cwd: String(a.cwd ?? ""),
-                title: String(a.title ?? ""),
-                alive: Boolean(a.alive),
-                managed: Boolean(a.managed),
-                conversationId: String(a.conversationId ?? ""),
-                doneDetected: Boolean(a.doneDetected),
-                snapshotAvailable: Boolean(a.snapshotAvailable),
-              }))
-            : [];
-          return {
-            ok: true,
-            rexAvailable: data.rexAvailable !== false,
-            etag: String(data.etag ?? ""),
-            conversationId: String(data.conversationId ?? input.conversationId ?? ""),
-            counts: {
-              conv: Number(data.counts?.conv) || 0,
-              managed: Number(data.counts?.managed) || 0,
-              all: Number(data.counts?.all) || 0,
-            },
-            agents,
-          };
-        } catch {
-          return {
-            ok: false,
-            rexAvailable: false,
-            etag: "",
-            conversationId: input.conversationId ?? "",
-            counts: { conv: 0, managed: 0, all: 0 },
-            agents: [],
-          };
-        }
-      },
-    });
+        async boardSummary(input) {
+          try {
+            const host = await getOrStartSharedBoardHost();
+            const res = await host.backend.handle("GET", "/api/board", {
+              scope: input.scope ?? "conv",
+              conversationId: input.conversationId ?? "",
+            });
+            const data = JSON.parse(String(res.body || "{}")) as {
+              etag?: string;
+              rexAvailable?: boolean;
+              counts?: { conv?: number; managed?: number; all?: number };
+              agents?: Array<Record<string, unknown>>;
+              conversationId?: string;
+            };
+            const agents = Array.isArray(data.agents)
+              ? data.agents.map((a) => ({
+                  blockId: String(a.blockId ?? ""),
+                  sessionId: String(a.sessionId ?? ""),
+                  agentType: String(a.agentType ?? ""),
+                  status: String(a.status ?? "unknown"),
+                  label: String(a.label ?? ""),
+                  topic: String(a.topic ?? ""),
+                  taskSummary: String(a.taskSummary ?? ""),
+                  cwd: String(a.cwd ?? ""),
+                  title: String(a.title ?? ""),
+                  alive: Boolean(a.alive),
+                  managed: Boolean(a.managed),
+                  conversationId: String(a.conversationId ?? ""),
+                  doneDetected: Boolean(a.doneDetected),
+                  snapshotAvailable: Boolean(a.snapshotAvailable),
+                }))
+              : [];
+            return {
+              ok: true,
+              rexAvailable: data.rexAvailable !== false,
+              etag: String(data.etag ?? ""),
+              conversationId: String(data.conversationId ?? input.conversationId ?? ""),
+              counts: {
+                conv: Number(data.counts?.conv) || 0,
+                managed: Number(data.counts?.managed) || 0,
+                all: Number(data.counts?.all) || 0,
+              },
+              agents,
+            };
+          } catch {
+            return {
+              ok: false,
+              rexAvailable: false,
+              etag: "",
+              conversationId: input.conversationId ?? "",
+              counts: { conv: 0, managed: 0, all: 0 },
+              agents: [],
+            };
+          }
+        },
+      });
+      disposers.push(regRpc);
+    } catch (err) {
+      desktopRegistry.clear();
+      await Promise.allSettled(disposers.map((d) => d.dispose()));
+      boardState.activeSetups = Math.max(0, boardState.activeSetups - 1);
+      if (boardState.activeSetups === 0) {
+        scheduleStopSharedBoardHost(boardState);
+      }
+      throw err;
+    }
 
     return async () => {
       if (disposed) return;
       disposed = true;
       desktopRegistry.clear();
-      await Promise.allSettled([regContext.dispose(), regShell.dispose(), regRpc.dispose()]);
+      await Promise.allSettled(disposers.map((d) => d.dispose()));
       boardState.activeSetups = Math.max(0, boardState.activeSetups - 1);
       if (boardState.activeSetups === 0) {
-        await stopSharedBoardHost();
+        scheduleStopSharedBoardHost(boardState);
       }
     };
   },
